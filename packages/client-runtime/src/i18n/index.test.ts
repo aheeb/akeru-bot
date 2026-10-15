@@ -120,6 +120,24 @@ describe("Intl helpers", () => {
     expect(plural("invalid_locale", 2, forms)).toBe("2 chats");
   });
 
+  it("falls back to one/other when the engine has no Intl.PluralRules", () => {
+    // Hermes on iOS ships Intl without PluralRules.
+    const original = Intl.PluralRules;
+    Reflect.deleteProperty(Intl, "PluralRules");
+    try {
+      const forms = { one: "{count} bot", other: "{count} bots" };
+      const translator = createTranslator("en-NZ", testCatalog);
+      expect(translator.plural(1, forms)).toBe("1 bot");
+      expect(translator.plural(3, forms)).toBe("3 bots");
+    } finally {
+      Object.defineProperty(Intl, "PluralRules", {
+        value: original,
+        writable: true,
+        configurable: true,
+      });
+    }
+  });
+
   it("formats numbers and dates with caller options and explicit regions", () => {
     expect(formatNumber("zh-CN", 1234.5)).toBe("1,234.5");
     expect(formatNumber("en-GB", 12.5, { style: "currency", currency: "GBP" })).toBe("£12.50");

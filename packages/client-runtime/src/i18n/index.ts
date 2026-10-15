@@ -2768,8 +2768,16 @@ const dateFormatter = cachedFormatter(
   (locale: string, options?: Intl.DateTimeFormatOptions) =>
     new Intl.DateTimeFormat(locale, options),
 );
+// Hermes on iOS ships Intl without PluralRules, so `new Intl.PluralRules` throws there.
+// Both bundled locales (English and Simplified Chinese) only use "one" and "other".
 const pluralRules = cachedFormatter(
-  (locale: string, options?: Intl.PluralRulesOptions) => new Intl.PluralRules(locale, options),
+  (locale: string, options?: Intl.PluralRulesOptions): Pick<Intl.PluralRules, "select"> =>
+    typeof Intl.PluralRules === "function"
+      ? new Intl.PluralRules(locale, options)
+      : {
+          select: (count: number) =>
+            !locale.startsWith("zh") && Math.abs(count) === 1 ? "one" : "other",
+        },
 );
 
 export function formatNumber(
