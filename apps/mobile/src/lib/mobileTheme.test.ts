@@ -78,12 +78,12 @@ describe("mobile themes", () => {
     expect(getMobileThemeVariables(DEFAULT_MOBILE_THEME_ID, "dark")["--color-screen"]).toBe(
       "#0a0a0a",
     );
-    // Neutral user bubbles carry a readable skill accent per appearance.
+    // Grok Bot-style dark user bubbles carry a light skill accent in both appearances.
     expect(
       getMobileThemeVariables(DEFAULT_MOBILE_THEME_ID, "light")[
         "--color-user-bubble-skill-foreground"
       ],
-    ).toBe("#a21caf");
+    ).toBe("#f0abfc");
     expect(
       getMobileThemeVariables(DEFAULT_MOBILE_THEME_ID, "dark")[
         "--color-user-bubble-skill-foreground"
