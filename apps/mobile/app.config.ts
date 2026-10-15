@@ -15,6 +15,8 @@ const expoProjectId = repoEnv.AKERU_EXPO_PROJECT_ID?.trim();
 const expoOwner = repoEnv.AKERU_EXPO_OWNER?.trim();
 
 const personalTeamBundleIdentifier = repoEnv.T3CODE_IOS_PERSONAL_TEAM_BUNDLE_ID?.trim();
+// Lets a fork or self-builder sign the full-capability app under their own team.
+const iosBundleIdentifierOverride = repoEnv.AKERU_IOS_BUNDLE_ID?.trim();
 const IOS_BUNDLE_IDENTIFIER_PATTERN = /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/;
 const APPLE_TEAM_ID_PATTERN = /^[A-Z0-9]{10}$/;
 const EXPO_PROJECT_ID_PATTERN =
@@ -30,6 +32,15 @@ if (
 ) {
   throw new Error(
     "T3CODE_IOS_PERSONAL_TEAM_BUNDLE_ID must be a reverse-DNS identifier such as dev.example.akeru when T3CODE_IOS_PERSONAL_TEAM=1.",
+  );
+}
+
+if (
+  iosBundleIdentifierOverride &&
+  !IOS_BUNDLE_IDENTIFIER_PATTERN.test(iosBundleIdentifierOverride)
+) {
+  throw new Error(
+    "AKERU_IOS_BUNDLE_ID must be a reverse-DNS identifier such as dev.example.akeru.",
   );
 }
 
@@ -100,7 +111,7 @@ function resolveAppVariant(value: string | undefined): AppVariant {
 const variant = VARIANT_CONFIG[APP_VARIANT];
 const iosBundleIdentifier = isIosPersonalTeamBuild
   ? personalTeamBundleIdentifier!
-  : variant.iosBundleIdentifier;
+  : iosBundleIdentifierOverride || variant.iosBundleIdentifier;
 
 const dmSansFonts = {
   regular: "@expo-google-fonts/dm-sans/400Regular/DMSans_400Regular.ttf",
