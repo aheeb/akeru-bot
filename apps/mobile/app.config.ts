@@ -244,6 +244,8 @@ const config: ExpoConfig = {
     favicon: variant.assets.appIcon,
   },
   plugins: [
+    // Registered first so its Xcode project mod runs after the plugins that add targets.
+    "./plugins/withIosDevelopmentTeamOnAllTargets.cjs",
     "expo-asset",
     [
       "expo-font",
