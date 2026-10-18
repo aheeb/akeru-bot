@@ -28,6 +28,8 @@ import {
 
 export interface PendingUserInputCardProps {
   readonly pendingUserInput: PendingUserInput;
+  /** The bot asking, in bot and group chats; null keeps the generic heading. */
+  readonly botName?: string | null;
   /**
    * Constant while a request is pending (it reserves keyboard space), so the
    * keyboard transition is pure translation; changes only on rare discrete
@@ -89,6 +91,9 @@ const CARD_LAYOUT_TRANSITION = LinearTransition.duration(200);
 
 export function PendingUserInputCard(props: PendingUserInputCardProps) {
   const { t, plural } = useMobileI18n();
+  const heading = props.botName
+    ? t("{name} has a question", { name: props.botName })
+    : t("User input needed");
   const iconSubtle = useThemeColor("--color-icon-subtle");
   const questionCount = props.pendingUserInput.questions.length;
 
@@ -176,8 +181,8 @@ export function PendingUserInputCard(props: PendingUserInputCardProps) {
         onPress={props.onToggleCollapsed}
         className="min-h-10 flex-1 flex-row items-center gap-2 active:opacity-70"
       >
-        <Text className="font-t3-bold text-2xs uppercase tracking-[1.1px] text-sky-700 dark:text-sky-300">
-          {t("User input needed")}
+        <Text className="font-t3-bold text-2xs uppercase tracking-[1.1px] text-foreground-muted">
+          {heading}
         </Text>
         <Text className="font-sans text-xs text-neutral-500 dark:text-neutral-400">
           {plural(questionCount, { one: "{count} question", other: "{count} questions" })}
@@ -230,11 +235,11 @@ export function PendingUserInputCard(props: PendingUserInputCardProps) {
         className="flex-row items-start gap-2"
       >
         <View className="flex-1 gap-2.5">
-          <Text className="font-t3-bold text-2xs uppercase tracking-[1.1px] text-sky-700 dark:text-sky-300">
-            {t("User input needed")}
+          <Text className="font-t3-bold text-2xs uppercase tracking-[1.1px] text-foreground-muted">
+            {heading}
           </Text>
           <Text className="font-t3-bold text-lg text-neutral-950 dark:text-neutral-50">
-            {t("Fill in the pending answers")}
+            {props.botName ? t("Answer to keep going") : t("Fill in the pending answers")}
           </Text>
         </View>
         <View className="h-8 w-8 items-center justify-center rounded-full bg-neutral-200/70 dark:bg-white/8">
@@ -271,7 +276,7 @@ export function PendingUserInputCard(props: PendingUserInputCardProps) {
                       className={cn(
                         "min-h-12 w-full rounded-2xl border px-3.5 py-3",
                         selected
-                          ? "border-blue-300/50 bg-blue-50 dark:border-blue-400/28 dark:bg-blue-400/14"
+                          ? "border-primary bg-subtle-strong"
                           : "border-neutral-200 bg-white dark:border-white/6 dark:bg-neutral-950/70",
                       )}
                       onPress={() =>
@@ -286,9 +291,7 @@ export function PendingUserInputCard(props: PendingUserInputCardProps) {
                         <Text
                           className={cn(
                             "font-t3-bold text-sm",
-                            selected
-                              ? "text-sky-700 dark:text-sky-300"
-                              : "text-neutral-700 dark:text-neutral-200",
+                            selected ? "text-foreground" : "text-neutral-700 dark:text-neutral-200",
                           )}
                         >
                           {option.label}
@@ -319,15 +322,22 @@ export function PendingUserInputCard(props: PendingUserInputCardProps) {
       </ScrollView>
       <Pressable
         className={cn(
-          "items-center justify-center rounded-2xl px-4 py-3.5",
-          props.answers ? "bg-blue-500" : "bg-neutral-200 dark:bg-neutral-700/60",
+          "items-center justify-center rounded-full px-4 py-3.5",
+          props.answers ? "bg-primary" : "bg-neutral-200 dark:bg-neutral-700/60",
         )}
         disabled={
           props.answers === null || props.respondingUserInputId === props.pendingUserInput.requestId
         }
         onPress={() => void props.onSubmit()}
       >
-        <Text className="font-t3-extrabold text-sm text-white">{t("Submit answers")}</Text>
+        <Text
+          className={cn(
+            "font-t3-bold text-[15px]",
+            props.answers ? "text-primary-foreground" : "text-foreground-muted",
+          )}
+        >
+          {t("Submit answers")}
+        </Text>
       </Pressable>
     </Animated.View>
   ) : null;

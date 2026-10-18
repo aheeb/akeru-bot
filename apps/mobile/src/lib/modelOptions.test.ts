@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import { catalogRegistry, createTranslator } from "@akeru/client-runtime/i18n";
-import { ProviderInstanceId, type ServerConfig } from "@akeru/contracts";
+import { DEFAULT_SERVER_SETTINGS, ProviderInstanceId, type ServerConfig } from "@akeru/contracts";
 
 import {
   buildModelOptions,
@@ -39,6 +39,7 @@ describe("mobile model options", () => {
           ],
         },
       ],
+      settings: DEFAULT_SERVER_SETTINGS,
     } as unknown as ServerConfig;
 
     expect(groupByProvider(buildModelOptions(config, null))).toMatchObject([
@@ -73,6 +74,7 @@ describe("mobile model options", () => {
           models: [{ slug: "grok-build", name: "Grok Build", capabilities: null }],
         },
       ],
+      settings: DEFAULT_SERVER_SETTINGS,
     } as unknown as ServerConfig;
 
     const options = buildModelOptions(config, null, [
@@ -130,6 +132,7 @@ describe("mobile model options", () => {
           models: [{ slug: "grok-build", name: "Grok Build", capabilities: null }],
         },
       ],
+      settings: DEFAULT_SERVER_SETTINGS,
     } as unknown as ServerConfig;
 
     const options = buildModelOptions(config, null);
@@ -159,6 +162,7 @@ describe("mobile model options", () => {
           models: [{ slug: "gpt-5.6-sol", name: "GPT-5.6 Sol", capabilities: null }],
         },
       ],
+      settings: DEFAULT_SERVER_SETTINGS,
     } as unknown as ServerConfig;
 
     const saved = buildModelOptions(config, {
@@ -205,6 +209,7 @@ describe("mobile model options", () => {
           ],
         },
       ],
+      settings: DEFAULT_SERVER_SETTINGS,
     } as unknown as ServerConfig;
 
     const [option] = buildModelOptions(config, {
@@ -237,6 +242,7 @@ describe("mobile model options", () => {
           models: [],
         },
       ],
+      settings: DEFAULT_SERVER_SETTINGS,
     } as unknown as ServerConfig;
 
     const usable = {
@@ -281,6 +287,7 @@ describe("mobile model options", () => {
           ],
         },
       ],
+      settings: DEFAULT_SERVER_SETTINGS,
     } as unknown as ServerConfig;
 
     const current = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.6-sol" };
@@ -308,6 +315,7 @@ describe("resolveModelSendBlock", () => {
           ...patch,
         },
       ],
+      settings: DEFAULT_SERVER_SETTINGS,
     }) as unknown as ServerConfig;
   const selection = { instanceId: ProviderInstanceId.make("claudeAgent"), model: "claude-opus" };
 

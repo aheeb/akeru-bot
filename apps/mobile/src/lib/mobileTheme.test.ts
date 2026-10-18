@@ -62,6 +62,24 @@ describe("mobile themes", () => {
     );
   });
 
+  it("starts from the default theme's values before preferences apply", () => {
+    // The stylesheet paints the first frame and every reload; a drifted value flashes.
+    const stylesheet = NodeFS.readFileSync(new URL("../../global.css", import.meta.url), "utf8");
+    const variantValues = (variant: "light" | "dark") => {
+      const start = stylesheet.indexOf(`@variant ${variant} {`);
+      const end = stylesheet.indexOf("@variant", start + 1);
+      const block = stylesheet.slice(start, end === -1 ? undefined : end);
+      return Object.fromEntries(
+        Array.from(block.matchAll(/(--color-[a-z0-9-]+):\s*([^;]+);/g), ([, name, value]) => [
+          name,
+          value.trim(),
+        ]),
+      );
+    };
+    expect(variantValues("light")).toEqual(DEFAULT_MOBILE_THEME_VARIABLES.light);
+    expect(variantValues("dark")).toEqual(DEFAULT_MOBILE_THEME_VARIABLES.dark);
+  });
+
   it("shares all built-in desktop palettes", () => {
     expect(BUILT_IN_THEME_IDS).toContain("akeru-paper");
     expect(BUILT_IN_THEMES.map((theme) => theme.id)).toEqual(BUILT_IN_THEME_IDS);

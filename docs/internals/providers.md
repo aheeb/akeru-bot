@@ -52,6 +52,41 @@ All active provider paths receive bot-owned Markdown memory and participate in s
 review accounting. Mastra refreshes the files before turn admission; standard OpenCode carries
 them in its per-prompt system context. See [Memory architecture](memory.md).
 
+### Messages during a running turn
+
+A user message sent while a Mastra turn's model run is streaming is steered into that run with
+`Session.sendSignal(..., { requireDelivery: true })`, not queued. The agent loop drains pending
+signals after each step, adds the message to the transcript as an interjection, and continues, so
+`sendTurn` returns the running turn's id with `steered: true`. `ProviderCommandReactor` releases the
+steered message's usage reservation; the running turn's reservation covers the work. After a
+steer, AgentController publishes `session.state.changed` `running` for the same turn. The resulting
+`thread.session-set` makes the projection adopt the message's pending turn start into the running
+turn, so no pending row outlives the turn and a restart never replays the message. Each steer is
+tracked on the turn until its signal echo (`message_end` with role `signal`) arrives, which also
+counts it toward memory review cadence. Observational memory sees it because Mastra persists the
+signal to the thread like any other chat message.
+
+Rules that keep a message from being lost or answered twice:
+
+- Steering happens only while the turn is between `agent_start` and `agent_end`, is not waiting on
+  an approval, question, or routine review, has nothing queued, and the session passes the same
+  active-run check `sendSignal` uses. `sendSignal` declines a parked tool approval when it delivers
+  onto a run, so a waiting turn always queues. Hidden wakes and turns carrying delegated results
+  queue too, because their context is applied at admission.
+- `ifIdle: { behavior: "discard" }` (forwarded by the session even though its type omits
+  `behavior`) stops a signal that missed the run from starting an untracked run. A discarded or
+  rejected signal falls back to the queue.
+- A signal that lands after the run's last step stays queued on the Mastra thread, and Mastra
+  answers it in a follow-up run. A `complete` `agent_end` with unread steers keeps the Akeru turn
+  open; the follow-up run continues it and its own `agent_end` finishes it.
+- The user's Stop (`interruptTurn` with `runUnreadMessages`) keeps queued user messages and unread
+  steers, which run next in order; queued hidden wakes are dropped. Other interrupts (cancelled
+  delegated work, session cleanup, rollback) drop the queue as before. An aborted run drains a pending signal into its own transcript without answering it,
+  so an unread steer is sent again as the next turn. The next turn waits for the stopped run's late
+  `agent_end` (bounded at 6 seconds) so it is not taken for the new turn's end.
+
+Standard OpenCode on the legacy bridge keeps its own mid-turn handling.
+
 ### Runtime seam
 
 AgentController is an Effect layer, but Mastra, the tool runtime, delegation, and memory work are
@@ -91,14 +126,34 @@ Redirects are followed up to five times, and every hop is parsed and resolved ag
 with a 2 MB cap and end with a truncation marker when cut. Each request has an idle timeout and an
 overall deadline.
 
-WebSearch is advertised but reports `status: "unavailable"` with no results. The Mastra providers
-expose no native search call that Akeru can invoke, and Akeru has no search index of its own, so the
-tool says so and suggests WebFetch instead of inventing results.
+WebSearch runs on the provider when the chat's transport carries provider tools. Akeru has no
+search index of its own. `resolveAkeruTools` in `AkeruMastraHarness.ts` swaps the catalog WebSearch
+for the AI SDK provider tool under the same name, the way Mastra Code passes these tools through:
+
+- `anthropic/*` models get `anthropic.web_search_20250305` with at most five searches a turn. This
+  covers the Claude subscription (`opencodeClaudeMaxProvider`), API keys, and auth tokens, because
+  all three build `@ai-sdk/anthropic` models.
+- `openai/*` models get `openai.web_search` on the Responses API. This covers both the ChatGPT
+  subscription (`openaiCodexProvider` against the ChatGPT Codex backend) and OpenAI API keys.
+
+Grok, Kimi For Coding, and OpenCode Go keep the catalog tool. It reports `status: "unavailable"`
+and suggests WebFetch instead of inventing results. Grok's `xaiProvider` is an OpenAI-compatible
+chat model, and xAI's search tools need an `@ai-sdk/xai` Responses model that Akeru does not ship.
+
+The search is provider-executed, so Mastra never asks Akeru's approval review about it. A display
+transform on the tool shrinks the result shown to the work log to `{ query, sources }`. Encrypted
+page content stays in the model transcript and never reaches clients. Ingestion turns a WebSearch
+item into a `web_search` activity titled "Searched the web for “…”" with the source sites as
+detail. Claude and ChatGPT bots are told to cite the pages they used as markdown links. Provider
+citations are not rendered separately. `ProviderHistoryCompat` strips the provider-executed calls
+when a chat switches to another provider. With `store: false` on the ChatGPT backend, the AI SDK
+leaves earlier searches out of the next request.
 
 GenerateImage calls `runImageGenerationTool` in the image generation runtime, the same entry the
 `generate_image` MCP tool uses for legacy-bridge sessions. The tool is listed only when ChatGPT or
 Grok images are enabled in Settings. Images are saved as chat attachments and posted into the chat;
-the tool result carries artifact metadata only. GenerateImage needs production approval.
+the tool result carries artifact metadata only. GenerateImage never asks; the provider consent step
+(`needs-consent`) still goes through the user.
 
 SetMcpInstructions dispatches `mcp-server.instructions.set`. The guidance is stored on the MCP
 server record, is limited to 4,000 characters, and an empty string clears it. Mastra appends every
@@ -117,11 +172,58 @@ Akeru's provider-neutral catalog.
 
 Mastra keeps approval callbacks enabled in every runtime mode. `AgentController` auto-approves
 `ask_user`, then converts its suspension into a user-input request. In automatic mode, it approves
-only the routine actions allowed by the selected mode. It always asks before an MCP tool call or an action
-that can write through MCP, sends, pays, deletes, changes production, exposes secrets, publishes, signs, refunds, or changes
-an account. Unknown mutating intent also asks. The pending approval map binds the response to the
-exact tool-call ID, deletes that entry before execution, and treats session-wide or permanent answers
-as one-use approval.
+only the routine actions allowed by the selected mode. It always asks before an action that sends to
+other people, pays, deletes, changes production, exposes secrets, publishes, signs, refunds, or
+changes an account. The pending approval map binds the response to the exact tool-call ID, deletes
+that entry before execution, and treats session-wide or permanent answers as one-use approval.
+
+The action classifier (`inspectAkeruAction` in `AkeruMastraHarness.ts`) reads the tool name and the
+values of intent fields (`action`, `operation`, `method`, ...), a `command`, or a `*path`. Argument
+names are never judged, so `pageToken` or `removeLabelIds` cannot make a read ask. A tool the MCP
+server marks `readOnlyHint` is not judged by its name either (`get_post`, `retrieve_charge`).
+Unclassified intent (an unknown verb, or input past the 100-object inspection limit) asks only in
+modes that do not trust the user's computer; Auto and Full access stop only for named actions.
+Catalog tools that change nothing outside Akeru, such as ReactToMessage, GenerateImage,
+Test/ReconnectMcpServer, MessageAgent, SendToAgent, StopAgent, RenameMcpAccount, and
+SetMcpInstructions, declare approval `"none"`.
+
+Connected-app (MCP) writes reach the review through the harness's `connectorApproval` callback. A
+tool not marked read-only is reviewed when the `connected-apps` rule says ask, or with no rule in a
+mode that does not trust the user's computer (Supervised, Auto-accept edits). The
+`connected-apps` default is `allow`, so Auto and Full access run ordinary connector writes without a
+prompt. "Always allow in this chat" (`acceptForSession`) exempts the tool for the session. Akeru's own
+preview tools are found under their unprefixed names (`AkeruSessionResources.getMcpTool`) but are
+not connected apps.
+
+`request.opened` carries a real request type: `command_execution_approval` only for Shell,
+ExternalShell, and Mastra's `execute_command`; `file_read_approval` and `file_change_approval` for
+workspace file tools and the copy tools; `dynamic_tool_call` for everything else, with the protected
+`action` (`akeruApprovalAction`: a catalog tool's declared class wins) and the MCP server's name as
+`appName`. Clients map `dynamic_tool_call` to the `tool` kind and title every approval through
+`approvalHeadline` (`packages/client-runtime/src/approvalPresentation.ts`), keeping the raw command,
+path, or arguments for a collapsed details row (`approvalDetails`).
+
+Auto-review rules (`ServerSettings.approvalRules`, defined in `packages/contracts/src/approvalRules.ts`)
+override those defaults per action. `approvalRuleOverride` returns `"ask"` for a rule that asks in
+every mode, `"allow"` for a rule that allows in Auto or Full access, and nothing when the rule repeats
+the default or the mode does not trust the user's computer. Three places apply the same function:
+
+- `akeruToolRequiresApproval` decides whether an Akeru catalog tool opens an approval at all. A
+  local `Shell` call still goes to the controller, whose stricter command classifier sees it.
+- `AgentController` handles `tool_approval_required`. `akeruToolCallRuleAction` names the rule for
+  the call: a classified critical action first, then the catalog tool's approval class, then
+  `connected-apps` for a writable MCP tool, then `user-computer` for an execute-category tool outside
+  a cloud sandbox. `"allow"` approves the call (granting runtime tools their one-use grant); `"ask"`
+  opens a one-use request.
+- `permissionPolicy` keeps Mastra's `execute` category on `ask` when the user-computer rule asks, so
+  Mastra cannot auto-approve a command before the controller sees it.
+
+The controller caches the rules, refreshes them at session start, and follows settings changes,
+re-applying category policies to running sessions. Allow rules never apply in a chat that has a
+delegation or worker grant; only ask rules do, so a rule cannot widen a grant's approval ceiling.
+Signing, account changes, Computer Use, product feedback, and unclassified intent outside connected
+apps have no rule. Standard OpenCode on the legacy bridge ignores the rules: its permission system
+has no Akeru action classes, and Full access already replies to every OpenCode ask.
 
 Standard OpenCode is the sole compatibility runtime behind [`LegacyProviderBridge`][bridge]. Its
 server API exposes an OpenCode-owned agent session, not a raw model transport, so wrapping it would

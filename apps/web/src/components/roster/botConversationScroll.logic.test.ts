@@ -3,7 +3,9 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   isConversationAtEnd,
   didScrollAwayFromEnd,
+  nextFocusHistoryStep,
   reduceConversationFollowState,
+  visibleRowIndexes,
 } from "./botConversationScroll.logic";
 
 describe("isConversationAtEnd", () => {
@@ -90,5 +92,60 @@ describe("didScrollAwayFromEnd", () => {
 
   it("ignores scrolling toward the end", () => {
     expect(didScrollAwayFromEnd(base, { ...base, scrollTop: 810 })).toBe(false);
+  });
+});
+
+describe("visibleRowIndexes", () => {
+  const rows = [
+    { top: -300, bottom: -100 },
+    { top: -100, bottom: 40 },
+    { top: 40, bottom: 300 },
+    { top: 300, bottom: 620 },
+    { top: 620, bottom: 900 },
+  ];
+
+  it("lists the rows on screen, including partly visible ones, top first", () => {
+    expect(visibleRowIndexes(rows, 0, 600)).toEqual([1, 2, 3]);
+  });
+
+  it("skips a row that ends exactly at the top edge", () => {
+    expect(visibleRowIndexes(rows, 40, 600)).toEqual([2, 3]);
+  });
+
+  it("is empty when nothing is rendered on screen", () => {
+    expect(visibleRowIndexes([], 0, 600)).toEqual([]);
+    expect(visibleRowIndexes(rows, 1000, 1600)).toEqual([]);
+  });
+});
+
+describe("nextFocusHistoryStep", () => {
+  it("requests a page, waits for it, and keeps going while pages add rows", () => {
+    expect(nextFocusHistoryStep("available", 10, { rowsAtRequest: null, sawLoading: false })).toBe(
+      "load",
+    );
+    expect(nextFocusHistoryStep("available", 10, { rowsAtRequest: 10, sawLoading: false })).toBe(
+      "wait",
+    );
+    expect(nextFocusHistoryStep("loading", 10, { rowsAtRequest: 10, sawLoading: false })).toBe(
+      "wait",
+    );
+    expect(nextFocusHistoryStep("available", 18, { rowsAtRequest: 10, sawLoading: true })).toBe(
+      "load",
+    );
+  });
+
+  it("stalls instead of asking again when a page brought nothing new", () => {
+    expect(nextFocusHistoryStep("available", 10, { rowsAtRequest: 10, sawLoading: true })).toBe(
+      "stalled",
+    );
+  });
+
+  it("gives up once the whole chat is loaded", () => {
+    expect(nextFocusHistoryStep("complete", 10, { rowsAtRequest: 10, sawLoading: true })).toBe(
+      "give-up",
+    );
+    expect(nextFocusHistoryStep(undefined, 10, { rowsAtRequest: null, sawLoading: false })).toBe(
+      "give-up",
+    );
   });
 });

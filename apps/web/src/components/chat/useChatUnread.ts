@@ -1,4 +1,5 @@
 import { scopedThreadKey, scopeThreadRef } from "@akeru/client-runtime/environment";
+import { threadReplyAt } from "@akeru/client-runtime/state/thread-unread";
 import type { ScopedThreadRef } from "@akeru/contracts";
 
 import { useBotChatCompletions, useThreadShell } from "../../state/entities";
@@ -6,17 +7,20 @@ import { usePrimaryEnvironmentId } from "../../state/environments";
 import { useUiStateStore } from "../../uiStateStore";
 import { hasUnseenCompletion } from "./chatActions.logic";
 
-/** Whether the chat finished a turn this browser has not shown yet, or was marked unread. */
+/**
+ * Whether the chat has a reply this browser has not shown yet (a finished turn
+ * or a message the bot posted on its own), or was marked unread.
+ */
 export function useChatUnread(threadRef: ScopedThreadRef | null): boolean {
   const shell = useThreadShell(threadRef);
   const lastVisitedAt = useUiStateStore((state) =>
     threadRef ? state.threadLastVisitedAtById[scopedThreadKey(threadRef)] : undefined,
   );
-  return hasUnseenCompletion(shell?.latestTurn?.completedAt, lastVisitedAt);
+  return hasUnseenCompletion(shell ? threadReplyAt(shell) : null, lastVisitedAt);
 }
 
 /**
- * The roster dot for a bot: any of its chats finished a turn this browser has not shown. The chat
+ * The roster dot for a bot: any of its chats has a reply this browser has not shown. The chat
  * the roster shows only counts as seen while `chatOpen`, so a reply in another chat still shows
  * while an older chat stays pinned.
  */

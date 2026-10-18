@@ -31,11 +31,12 @@ import {
   VoiceProvider,
   ChatGptRealtimeVoice,
   VoiceSettings,
-  VoiceApiProvider,
+  VoiceSynthesisProvider,
   VoiceTranscriptionProvider,
   VoiceSynthesisVoices,
 } from "./voiceCall.ts";
 import { ImageGenerationSettings, ImageGenerationSettingsPatch } from "./imageGeneration.ts";
+import { ApprovalRules } from "./approvalRules.ts";
 import {
   ProviderInstanceConfig,
   ProviderInstanceEnvironmentVariable,
@@ -778,6 +779,12 @@ export const ServerSettings = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_LOCAL_EXECUTION_MODE)),
   ),
   /**
+   * Auto-review rules: per-action decisions that override the built-in
+   * approval behavior for every bot in this environment. Empty keeps the
+   * defaults. Server-authoritative because approvals are decided on the server.
+   */
+  approvalRules: ApprovalRules.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+  /**
    * Whether agents may drive the in-app preview browser. Turning this off
    * withholds the MCP credential, so the `akeru` server (and with it every
    * `preview_*` tool) is never attached to a provider session, and the prompt
@@ -1040,6 +1047,8 @@ const ServerSettingsPatchFields = {
   enableProviderUpdateChecks: Schema.optionalKey(Schema.Boolean),
   analyticsEnabled: Schema.optionalKey(Schema.Boolean),
   localExecutionMode: Schema.optionalKey(LocalExecutionMode),
+  // Whole-list replacement, like channelConnections.
+  approvalRules: Schema.optionalKey(ApprovalRules),
   productFeedbackEnabled: Schema.optionalKey(Schema.Boolean),
   productFeedbackEndpoint: Schema.optionalKey(ProductFeedbackEndpoint),
   botSandboxBrowserSharing: Schema.optionalKey(BotSandboxBrowserSharing),
@@ -1058,7 +1067,7 @@ const ServerSettingsPatchFields = {
       voice: Schema.optionalKey(ChatGptRealtimeVoice),
       openaiVoice: Schema.optionalKey(ChatGptRealtimeVoice),
       transcriptionProvider: Schema.optionalKey(VoiceTranscriptionProvider),
-      synthesisProvider: Schema.optionalKey(VoiceApiProvider),
+      synthesisProvider: Schema.optionalKey(VoiceSynthesisProvider),
       synthesisVoices: Schema.optionalKey(VoiceSynthesisVoices),
     }),
   ),

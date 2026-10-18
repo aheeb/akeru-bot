@@ -37,7 +37,7 @@ describe("BotThreadLanding message formatting", () => {
 
     const assistantRow = rowComponent(readSibling("BotChatMessageRows.tsx"), "AssistantMessageRow");
     expect(assistantRow).toContain("<ChatMarkdown");
-    expect(assistantRow).toContain('className="min-w-0 flex-1"');
+    expect(assistantRow).toContain('className="relative min-w-0 flex-1"');
     expect(assistantRow).not.toContain("onTaskListChange");
     const userRow = rowComponent(readSibling("BotChatMessageRows.tsx"), "UserMessageRow");
     // Sent text goes through SentMessageText, which keeps a reply's backlink compact.
@@ -83,12 +83,18 @@ describe("BotThreadLanding message formatting", () => {
   it("keeps message actions visible for coarse pointers without dropping reply controls", () => {
     const source = readSibling("BotChatMessageRows.tsx");
     expect(source).toContain("pointer-coarse:opacity-100");
+    expect(source).toContain(
+      "const ASSISTANT_CONTROLS_CLASS = `mt-0.5 flex ${HOVER_CONTROLS_CLASS}",
+    );
 
     for (const name of ["AssistantMessageRow", "UserMessageRow"]) {
       const row = rowComponent(source, name);
       const controls = row.split("<MessageControls").slice(1);
       expect(controls.length).toBeGreaterThan(0);
-      expect(row).toContain("HOVER_CONTROLS_CLASS");
+      // A reply's bar floats over the reply on wide mouse layouts; both build on the hover class.
+      expect(row).toContain(
+        name === "AssistantMessageRow" ? "ASSISTANT_CONTROLS_CLASS" : "HOVER_CONTROLS_CLASS",
+      );
       for (const block of controls) {
         const props = block.slice(0, block.indexOf("/>"));
         expect(props).toContain("onReply=");

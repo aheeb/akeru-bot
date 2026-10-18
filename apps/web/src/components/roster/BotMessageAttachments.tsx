@@ -50,6 +50,8 @@ export function BotMessageAttachments({
   const [preview, setPreview] = useState<ExpandedImagePreview | null>(null);
   if (attachments.length === 0) return null;
 
+  // Tiles set their own foreground: inside an accented user bubble the text is
+  // white, which would vanish on a pale tile.
   return (
     <>
       <div className="grid max-w-[420px] grid-cols-1 gap-2 sm:grid-cols-2">
@@ -62,11 +64,11 @@ export function BotMessageAttachments({
               <a
                 key={attachment.id}
                 data-testid="bot-message-attachment"
-                className="flex min-h-14 items-center gap-2 rounded-lg border border-border/70 bg-background/45 px-3 py-2 text-sm hover:bg-muted/50"
+                className="flex min-h-14 items-center gap-2 rounded-lg border border-border/70 bg-background/45 px-3 py-2 text-sm text-foreground hover:bg-muted/50"
                 href={url ?? undefined}
                 download={attachment.name}
               >
-                <FileTextIcon className="size-5 shrink-0 text-muted-foreground" />
+                <FileTextIcon className="size-5 shrink-0 text-foreground/60" />
                 <span className="min-w-0 truncate">{attachment.name}</span>
               </a>
             );
@@ -75,7 +77,7 @@ export function BotMessageAttachments({
             <div
               key={attachment.id}
               data-testid="bot-message-attachment"
-              className="aspect-[4/3] min-h-20 overflow-hidden rounded-lg border border-border/70 bg-background/45"
+              className="aspect-[4/3] min-h-20 overflow-hidden rounded-lg border border-border/70 bg-background/45 text-foreground"
             >
               {canPreview ? (
                 <button
@@ -97,7 +99,7 @@ export function BotMessageAttachments({
                   />
                 </button>
               ) : (
-                <span className="flex size-full items-center justify-center text-xs text-muted-foreground">
+                <span className="flex size-full items-center justify-center text-xs text-foreground/60">
                   {t("Image unavailable")}
                 </span>
               )}

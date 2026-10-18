@@ -7,6 +7,7 @@ import {
   AKERU_WORKER_TIMEOUT_MS,
   AkeruWorkerId,
   type AkeruDelegationAccessGrant,
+  AKERU_SETTINGS_TOOL_IDS,
   type AkeruToolId,
   type AkeruToolInputSchemas,
   type AkeruWorkerPhase,
@@ -108,6 +109,7 @@ export const AKERU_WORKER_EXCLUDED_TOOL_IDS: ReadonlySet<AkeruToolId> = new Set(
   "request_box_help",
   "ReactToMessage",
   "UpdateBotProfile",
+  ...AKERU_SETTINGS_TOOL_IDS,
 ]);
 
 /**

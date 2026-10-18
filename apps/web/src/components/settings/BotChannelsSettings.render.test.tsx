@@ -115,6 +115,9 @@ vi.mock("../ui/menu", () => ({
   },
 }));
 
+// The Email section loads its own mailboxes; these tests cover the channel rows.
+vi.mock("./RoutineEmailSettings", () => ({ RoutineEmailSettingsSection: () => null }));
+
 vi.mock("./settingsLayout", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./settingsLayout")>()),
   SettingsPageContainer: ({ children }: { children: ReactNode }) => <div>{children}</div>,
@@ -223,7 +226,7 @@ describe("channel project selection", () => {
     expect(html).toContain("Choose a bot");
     expect(html).toContain(">Selected workspace<");
     expect(html).not.toContain("/Users/leo/code/selected");
-    expect(trigger(html, "Project for Fixture line")).toBeDefined();
+    expect(trigger(html, "Folder for Fixture line")).toBeDefined();
     const assign = trigger(html, "Assign Fixture line");
     expect(assign).toBeDefined();
     expect(assign).not.toMatch(/\sdisabled(=|\s|>)/);
@@ -291,8 +294,10 @@ describe("channel project selection", () => {
   it("shows an empty state and blocks assignment when no project is live", () => {
     fixtures.projects = [];
     const html = renderPage();
-    expect(html).toContain("Add a project before connecting a channel.");
-    expect(trigger(html, "Project for Fixture line")).toBeUndefined();
+    expect(html).toContain(
+      "Finish setting up Akeru Bot on your computer before connecting a channel.",
+    );
+    expect(trigger(html, "Folder for Fixture line")).toBeUndefined();
     expect(trigger(html, "Assign Fixture line")).toMatch(/\sdisabled(=|\s|>)/);
   });
 
@@ -300,7 +305,9 @@ describe("channel project selection", () => {
     fixtures.bots = [boundBot("blocked")];
     fixtures.projects = [];
     const html = renderPage();
-    expect(html).toContain("Add a project before connecting a channel.");
+    expect(html).toContain(
+      "Finish setting up Akeru Bot on your computer before connecting a channel.",
+    );
     expect(trigger(html, "Assign Fixture line")).not.toMatch(/\sdisabled(=|\s|>)/);
     // The assignment picker is the only Select on the row while the project picker is empty.
     expect(fixtures.selects).toHaveLength(1);
@@ -390,11 +397,11 @@ describe("channel project selection", () => {
   it("renders a blocked binding with repair copy and a project repair action", () => {
     fixtures.bots = [boundBot("blocked", "private-server-detail")];
     const html = renderPage();
-    expect(html).toContain("Choose another project");
+    expect(html).toContain("Choose another folder");
     expect(html).toContain(
-      "The project for this channel is unavailable. Choose another project to reconnect it.",
+      "The folder for this channel is unavailable. Choose another folder to reconnect it.",
     );
-    expect(html).toContain("Reconnect in this project");
+    expect(html).toContain("Reconnect in this folder");
     expect(html).not.toContain(">Reconnect<");
     expect(html).not.toContain("private-server-detail");
   });
@@ -403,17 +410,17 @@ describe("channel project selection", () => {
     fixtures.bots = [boundBot("connected")];
     fixtures.projects = [{ ...liveProject, id: "project-other", title: "Other workspace" }];
     const html = renderPage();
-    expect(html).toContain("Choose another project");
+    expect(html).toContain("Choose another folder");
     expect(html).toContain(">Other workspace<");
-    expect(html).toContain("Reconnect in this project");
+    expect(html).toContain("Reconnect in this folder");
   });
 
   it("does not offer a move while the running project is selected", () => {
     fixtures.bots = [boundBot("connected")];
     const html = renderPage();
     expect(html).toContain("Assigned to Akeru");
-    expect(html).not.toContain("Move to this project");
-    expect(html).not.toContain("Reconnect in this project");
+    expect(html).not.toContain("Move to this folder");
+    expect(html).not.toContain("Reconnect in this folder");
   });
 
   it("renders the assigned project and bot names rather than their IDs", () => {
@@ -508,7 +515,7 @@ describe("channel health and repair", () => {
     expect(html).toContain(`>${badge}<`);
     expect(button(html, repair)).toBeDefined();
     expect(button(html, repair)).not.toMatch(/\sdisabled(=|\s|>)/);
-    const repairs = ["Connect", "Reconnect", "Update credentials", "Reconnect in this project"];
+    const repairs = ["Connect", "Reconnect", "Update credentials", "Reconnect in this folder"];
     expect(repairs.filter((label) => button(html, label))).toEqual([repair]);
     if (category) {
       expect(html).toContain(channelFailureReason(category, "imessage"));

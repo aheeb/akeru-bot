@@ -27,6 +27,8 @@ export interface RoutineDependencyFailure {
   readonly kind: RoutineFailureKind;
   readonly reason: string;
   readonly nextAction: string;
+  /** A server restart cut the run off: the routine stays on and no inbox item opens. */
+  readonly interrupted?: boolean;
 }
 
 /**
@@ -60,6 +62,11 @@ export interface RoutineRuntimeAdapterShape {
     completedAt: string,
   ) => Effect.Effect<void>;
   readonly recordCanceled: (run: RoutineRun, completedAt: string) => Effect.Effect<void>;
+  /**
+   * Moves the routine's next run past a slot it gave up, such as a check-in
+   * that went stale, so it never shows a time that already passed.
+   */
+  readonly recordSkipped: (routine: Routine, scheduledFor: string) => Effect.Effect<void>;
   /** Cancels the scheduled bot work a run started, if it is still open. */
   readonly cancelDelegatedRun: (run: RoutineRun) => Effect.Effect<void>;
   /** The persisted scheduled bot work whose child chat is `threadRef`, if any. */
@@ -71,9 +78,16 @@ export interface RoutineRuntimeAdapterShape {
     failure: RoutineDependencyFailure,
   ) => Effect.Effect<void, never>;
   readonly resolveFailureIncident: (routineId: RoutineId) => Effect.Effect<void, never>;
+  /**
+   * True while this process runs the quiet run. A dispatched quiet run it does
+   * not own was cut off by a restart and is never resumed.
+   */
+  readonly ownsQuietRun?: (runId: RoutineRunId) => boolean;
+  /** `context` describes the webhook call or email that started the run, if any. */
   readonly dispatchTurn: (
     routine: Routine,
     run: RoutineRun,
+    context?: string,
   ) => Effect.Effect<RoutineDispatchResult>;
 }
 

@@ -20,6 +20,8 @@ import {
   formatUsd,
   makeWindow,
 } from "@akeru/shared/usageFormat";
+import { useI18n } from "../../i18n";
+import { AdvancedDisclosure } from "../settings/AdvancedDisclosure";
 import { Button } from "../ui/button";
 import { ScrollArea } from "../ui/scroll-area";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
@@ -44,10 +46,18 @@ import {
 
 type UsageMetric = UsageChartMetric | "limits";
 const METRIC_OPTIONS = [
+  { value: "limits", label: "Limits" },
   { value: "cost", label: "Cost" },
   { value: "tokens", label: "Tokens" },
-  { value: "limits", label: "Limits" },
 ] as const satisfies readonly { value: UsageMetric; label: string }[];
+
+/**
+ * The metric switcher's choices. Token counts open from the Advanced section of
+ * the cost view, so Tokens only appears in the switcher while it is selected.
+ */
+function visibleMetricOptions(metric: UsageMetric) {
+  return METRIC_OPTIONS.filter((option) => option.value !== "tokens" || metric === "tokens");
+}
 
 function isUsageMetric(value: string | null | undefined): value is UsageMetric {
   return METRIC_OPTIONS.some((option) => option.value === value);
@@ -65,6 +75,7 @@ const WINDOW_OPTIONS = [
 ] as const;
 
 export function UsagePage() {
+  const { t } = useI18n();
   const [preferences, setPreferences] = useState(readUsagePagePreferences);
   const [windowSelection, setWindowSelection] = useState(() => ({
     days: preferences.windowDays,
@@ -180,7 +191,7 @@ export function UsagePage() {
             if (isUsageMetric(value)) selectMetric(value);
           }}
         >
-          {METRIC_OPTIONS.map((option) => (
+          {visibleMetricOptions(metric).map((option) => (
             <Toggle key={option.value} value={option.value}>
               {option.label}
             </Toggle>
@@ -213,7 +224,7 @@ export function UsagePage() {
             </SelectValue>
           </SelectTrigger>
           <SelectPopup align="end" alignItemWithTrigger={false}>
-            {METRIC_OPTIONS.map((option) => (
+            {visibleMetricOptions(metric).map((option) => (
               <SelectItem key={option.value} value={option.value}>
                 {option.label}
               </SelectItem>
@@ -375,22 +386,34 @@ export function UsagePage() {
                   </div>
                 </section>
 
-                <section className="flex flex-col gap-2">
-                  <h2 className="text-sm font-medium text-foreground">Totals</h2>
-                  <div className="grid grid-cols-2 gap-x-6 gap-y-4 py-1 md:grid-cols-5">
-                    <Metric label="Processed tokens" value={formatTokens(merged.totalTokens)} />
-                    <Metric label="Cached input" value={formatTokens(merged.cachedInputTokens)} />
-                    <Metric
-                      label="Uncached input"
-                      value={formatTokens(merged.uncachedInputTokens)}
-                    />
-                    <Metric label="Output" value={formatTokens(merged.outputTokens)} />
-                    <Metric
-                      label="Cache savings"
-                      value={formatUsd(merged.costQuality.cacheSavingsUsd)}
-                    />
-                  </div>
-                </section>
+                <AdvancedDisclosure>
+                  <section className="flex flex-col gap-2">
+                    <h2 className="text-sm font-medium text-foreground">Totals</h2>
+                    <div className="grid grid-cols-2 gap-x-6 gap-y-4 py-1 md:grid-cols-5">
+                      <Metric label="Processed tokens" value={formatTokens(merged.totalTokens)} />
+                      <Metric label="Cached input" value={formatTokens(merged.cachedInputTokens)} />
+                      <Metric
+                        label="Uncached input"
+                        value={formatTokens(merged.uncachedInputTokens)}
+                      />
+                      <Metric label="Output" value={formatTokens(merged.outputTokens)} />
+                      <Metric
+                        label="Cache savings"
+                        value={formatUsd(merged.costQuality.cacheSavingsUsd)}
+                      />
+                    </div>
+                  </section>
+                  {metric === "tokens" ? null : (
+                    <Button
+                      className="mt-3"
+                      size="xs"
+                      variant="outline"
+                      onClick={() => selectMetric("tokens")}
+                    >
+                      {t("Show token usage")}
+                    </Button>
+                  )}
+                </AdvancedDisclosure>
 
                 <section className="flex flex-col gap-3">
                   <div className="flex items-center justify-between gap-3">

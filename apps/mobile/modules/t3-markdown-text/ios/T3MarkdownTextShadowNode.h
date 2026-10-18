@@ -76,3 +76,39 @@ private:
   mutable std::vector<T3MarkdownTextAttachmentRange> _attachmentRanges;
 };
 } // namespace facebook::React
+
+#ifdef __OBJC__
+#import <UIKit/UIKit.h>
+
+namespace facebook::react {
+
+/// Slants italic runs whose resolved font has no italic face. The app's DM Sans
+/// ships upright only, so RN's font lookup falls back to the upright face.
+/// Obliqueness is a draw-time skew that leaves glyph advances untouched, so the
+/// shadow node's measurement and the view's drawing still wrap identically.
+/// Both sides call this on the string converted from the same AttributedString.
+inline void T3MarkdownTextApplySyntheticItalics(
+    NSMutableAttributedString *nsAttributedString,
+    const AttributedString &attributedString)
+{
+  NSUInteger location = 0;
+  for (const auto &fragment : attributedString.getFragments()) {
+    const NSUInteger length = [NSString stringWithUTF8String:fragment.string.c_str()].length;
+    if (length > 0 && location + length <= nsAttributedString.length &&
+        fragment.textAttributes.fontStyle == FontStyle::Italic) {
+      UIFont *font = [nsAttributedString attribute:NSFontAttributeName
+                                           atIndex:location
+                                    effectiveRange:nil];
+      if (font != nil &&
+          (font.fontDescriptor.symbolicTraits & UIFontDescriptorTraitItalic) == 0) {
+        [nsAttributedString addAttribute:NSObliquenessAttributeName
+                                   value:@0.2
+                                   range:NSMakeRange(location, length)];
+      }
+    }
+    location += length;
+  }
+}
+
+} // namespace facebook::react
+#endif

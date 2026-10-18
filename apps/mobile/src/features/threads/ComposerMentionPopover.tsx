@@ -3,6 +3,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { memo, useMemo } from "react";
 import { View } from "react-native";
 
+import { useMobileI18n } from "../../lib/i18n";
 import { environmentBotsAtom, environmentGroupsAtom } from "../../state/bots";
 import { useThreadShells } from "../../state/entities";
 import { useThreadSearch } from "../../state/queries";
@@ -33,6 +34,7 @@ export const ComposerMentionPopover = memo(function ComposerMentionPopover(props
   readonly isLoading: boolean;
   readonly onSelect: (item: ComposerCommandItem) => void;
 }) {
+  const { t } = useMobileI18n();
   const shells = useThreadShells();
   const environmentBots = useAtomValue(environmentBotsAtom(props.environmentId));
   const groups = useAtomValue(environmentGroupsAtom(props.environmentId));
@@ -60,6 +62,7 @@ export const ComposerMentionPopover = memo(function ComposerMentionPopover(props
       currentThreadId: props.threadId,
       currentProjectId: props.projectId,
       matchedIds,
+      translate: t,
     });
     // `@chat:` skips file search, so file results from an earlier query are stale.
     return isThreadMentionQuery(props.query) ? mentions : [...mentions, ...props.fileItems];
@@ -73,6 +76,7 @@ export const ComposerMentionPopover = memo(function ComposerMentionPopover(props
     props.threadId,
     search.matches,
     shells,
+    t,
   ]);
 
   if (items.length === 0) return null;

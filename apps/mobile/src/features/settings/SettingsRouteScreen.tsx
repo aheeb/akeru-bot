@@ -7,14 +7,12 @@ import {
   sharedProjectMemoryMode,
 } from "@akeru/client-runtime/durable-memory";
 import type { MessageKey } from "@akeru/client-runtime/i18n";
-import { EnvironmentId } from "@akeru/contracts";
+import type { EnvironmentId } from "@akeru/contracts";
 import type { MemorySettingsPatch } from "@akeru/contracts/settings";
-import Constants from "expo-constants";
 import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import { NativeStackScreenOptions } from "../../native/StackHeader";
 import { SymbolView } from "../../components/AppSymbol";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Alert, Platform, Pressable, ScrollView, View } from "react-native";
+import { Platform, Pressable, ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AndroidScreenHeader } from "../../components/AndroidScreenHeader";
@@ -22,13 +20,6 @@ import { AppText as Text } from "../../components/AppText";
 import { withNativeGlassHeaderItem } from "../layout/native-glass-header-items";
 import { WorkspaceSidebarToolbar } from "../layout/workspace-sidebar-toolbar";
 import { useThemeColor } from "../../lib/useThemeColor";
-import {
-  type AppUpdateCheckState,
-  isAppUpdateCheckAvailable,
-  registerHiddenUpdateTap,
-  runAppUpdateCheck,
-} from "../updates/app-updates";
-import { useSavedRemoteConnections } from "../../state/use-remote-environment-registry";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { SettingsRow } from "./components/SettingsRow";
@@ -38,26 +29,21 @@ import { SettingsSwitchRow } from "./components/SettingsSwitchRow";
 import { RemoteHealthSection } from "./RemoteHealthSection";
 import { ReplyReadoutPreference } from "../replyPlayback/ReplyReadoutPreference";
 import { useOptionalReplyPlayback } from "../replyPlayback/ReplyPlaybackProvider";
+import { privacyControlPatch, type PrivacyControl } from "./SettingsRouteScreen.logic";
 import {
-  privacyControlPatch,
-  type PrivacyControl,
-  resolveSettingsEnvironmentId,
-} from "./SettingsRouteScreen.logic";
+  type SettingsRouteParams,
+  settingsRouteEnvironmentId,
+  useAppVersionRow,
+  useNotificationPermissionRow,
+  useSettingsEnvironments,
+} from "./settingsRootHooks";
 
-type SettingsRouteParams = {
-  readonly environmentId?: EnvironmentId | ReadonlyArray<string> | null;
-};
+/** Android's Settings list. iPhone renders the SwiftUI form in `SettingsRouteScreen.ios.tsx`. */
 
 export function SettingsRouteScreen({ route }: StaticScreenProps<SettingsRouteParams | undefined>) {
   const { t } = useMobileI18n();
   const navigation = useNavigation();
-  const rawEnvironmentId = route.params?.environmentId;
-  const environmentId =
-    typeof rawEnvironmentId === "string"
-      ? EnvironmentId.make(rawEnvironmentId)
-      : rawEnvironmentId?.[0] === undefined
-        ? null
-        : EnvironmentId.make(rawEnvironmentId[0]);
+  const environmentId = settingsRouteEnvironmentId(route.params);
 
   return (
     <>
@@ -99,13 +85,8 @@ function LocalSettingsRouteScreen({
 }) {
   const { t } = useMobileI18n();
   const insets = useSafeAreaInsets();
-  const { savedConnectionsById } = useSavedRemoteConnections();
-  const connections = Object.values(savedConnectionsById);
-  const environmentCount = connections.length;
-  const settingsEnvironmentId = resolveSettingsEnvironmentId(
-    environmentId,
-    connections.map((connection) => connection.environmentId),
-  );
+  const { environmentCount, settingsEnvironmentId, inboxEnvironmentId } =
+    useSettingsEnvironments(environmentId);
 
   return (
     <View collapsable={false} className="flex-1 bg-sheet">
@@ -129,7 +110,9 @@ function LocalSettingsRouteScreen({
 
         <ProviderSettingsSection environmentId={settingsEnvironmentId} />
 
-        <ErrorsSettingsSection environmentId={connections[0]?.environmentId ?? null} />
+        <RoutineSettingsSection environmentId={settingsEnvironmentId} />
+
+        <ErrorsSettingsSection environmentId={inboxEnvironmentId} />
 
         {settingsEnvironmentId !== null ? (
           <RemoteHealthSection environmentId={settingsEnvironmentId} />
@@ -198,6 +181,31 @@ function ProviderSettingsSection({
           />
         </>
       )}
+    </SettingsSection>
+  );
+}
+
+/** Mailboxes that email routines watch. The form is SwiftUI, so the row is iPhone only. */
+function RoutineSettingsSection({
+  environmentId,
+}: {
+  readonly environmentId: EnvironmentId | null;
+}) {
+  const { t } = useMobileI18n();
+  const navigation = useNavigation();
+  if (environmentId === null || Platform.OS !== "ios") return null;
+  return (
+    <SettingsSection title={t("Routines")}>
+      <SettingsRow
+        icon="envelope"
+        label={t("Mailboxes")}
+        onPress={() =>
+          navigation.navigate("SettingsSheet", {
+            screen: "SettingsContent",
+            params: { screen: "SettingsMailboxes", params: { environmentId } },
+          })
+        }
+      />
     </SettingsSection>
   );
 }
@@ -281,9 +289,9 @@ function EnvironmentPrivacySettingsSection({
       />
       <SettingsSwitchRow
         icon="bolt.circle"
-        label={t("Voice calls")}
+        label={t("Voice calls and chat")}
         subtitle={t(
-          "Controls this environment's web and desktop calls. Native mobile audio calls are not supported. Configure voice services in web or desktop Settings.",
+          "Lets bots take calls on desktop and web, and talk with you in voice chat on iPhone. Set up voice services in desktop or web Settings.",
         )}
         value={settings.voice.enabled}
         onValueChange={(enabled) => updateControl("voice", enabled)}
@@ -354,7 +362,11 @@ function GeneralSettingsSection() {
   const { t } = useMobileI18n();
   return (
     <SettingsSection title={t("General")}>
-      <SettingsRow icon="folder" label={t("Project Grouping")} target="SettingsProjectGrouping" />
+      <SettingsRow
+        icon="folder"
+        label={t("Group chats by project")}
+        target="SettingsProjectGrouping"
+      />
       <SettingsRow icon="chart.bar.xaxis" label={t("Usage")} target="SettingsUsage" />
     </SettingsSection>
   );
@@ -363,69 +375,7 @@ function GeneralSettingsSection() {
 function AppSettingsSection() {
   const { t } = useMobileI18n();
   const icon = useThemeColor("--color-icon");
-  const [updateState, setUpdateState] = useState<AppUpdateCheckState>("idle");
-  const updateInFlight = useRef(false);
-  const hiddenUpdateTapCount = useRef(0);
-
-  const version = Constants.expoConfig?.version ?? "0.0.0";
-  // Fall back to "production" to match resolveAppVariant in app.config.ts, so a
-  // missing variant never mislabels a production build as development.
-  const variant = (Constants.expoConfig?.extra?.appVariant as string | undefined) ?? "production";
-  const variantLabel = variant === "production" ? "" : capitalize(variant);
-  const versionLabel = variantLabel ? `${version} · ${variantLabel}` : version;
-  const updateCheckAvailable = isAppUpdateCheckAvailable();
-  const busy =
-    updateState === "checking" || updateState === "downloading" || updateState === "restarting";
-
-  // "Up to date" is a transient acknowledgement, not a state worth persisting —
-  // return the version row to its normal, deliberately quiet state.
-  useEffect(() => {
-    if (updateState !== "current") return;
-    const timer = setTimeout(() => setUpdateState("idle"), 3000);
-    return () => clearTimeout(timer);
-  }, [updateState]);
-
-  const checkForUpdate = useCallback(async () => {
-    // `disabled={busy}` only takes effect on the next render, so two taps in the
-    // same frame would both get through. The ref closes that window.
-    if (updateInFlight.current) return;
-    updateInFlight.current = true;
-    try {
-      // The user asked for this restart by tapping the version row, so it may
-      // apply immediately instead of prompting.
-      await runAppUpdateCheck({
-        applyMode: "immediate",
-        onFailure: (message) => Alert.alert(t("Update failed"), message),
-        onStateChange: setUpdateState,
-      });
-    } finally {
-      updateInFlight.current = false;
-    }
-  }, []);
-
-  const handleVersionPress = useCallback(() => {
-    if (!updateCheckAvailable || updateInFlight.current) return;
-    const tap = registerHiddenUpdateTap(hiddenUpdateTapCount.current);
-    hiddenUpdateTapCount.current = tap.nextCount;
-    if (tap.shouldCheck) {
-      void checkForUpdate();
-    }
-  }, [checkForUpdate, updateCheckAvailable]);
-
-  const statusLabel =
-    updateState === "checking"
-      ? t("Checking…")
-      : updateState === "downloading"
-        ? t("Downloading…")
-        : // "ready" appears only when this check joined an in-flight background-mode
-          // check; that download installs at the next backgrounding.
-          updateState === "ready"
-          ? t("Update ready")
-          : updateState === "restarting"
-            ? t("Restarting…")
-            : updateState === "current"
-              ? t("Up to date")
-              : null;
+  const { versionLabel, statusLabel, busy, updateCheckAvailable, onPress } = useAppVersionRow();
 
   const versionRow = (
     <View className="flex-row items-center gap-4 p-4">
@@ -448,6 +398,7 @@ function AppSettingsSection() {
 
   return (
     <SettingsSection title={t("App")}>
+      <NotificationsSettingsRow />
       <SettingsRow
         icon="internaldrive"
         label={t("Client Storage")}
@@ -459,7 +410,7 @@ function AppSettingsSection() {
           accessibilityLabel={t("Version {version}", { version: versionLabel })}
           accessibilityRole="text"
           disabled={busy}
-          onPress={handleVersionPress}
+          onPress={onPress}
         >
           {versionRow}
         </Pressable>
@@ -470,8 +421,14 @@ function AppSettingsSection() {
   );
 }
 
-function capitalize(value: string): string {
-  return value.length > 0 ? value.charAt(0).toUpperCase() + value.slice(1) : value;
+/** iOS notification permission. Undetermined asks; on or off opens iOS Settings to change it. */
+function NotificationsSettingsRow() {
+  const { t } = useMobileI18n();
+  const { value, onPress } = useNotificationPermissionRow();
+  if (Platform.OS !== "ios") return null;
+  return (
+    <SettingsRow icon="bell.badge" label={t("Notifications")} value={value} onPress={onPress} />
+  );
 }
 
 function ArchivedThreadsSettingsSection() {

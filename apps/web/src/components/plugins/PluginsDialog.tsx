@@ -33,6 +33,7 @@ import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { WorkspacePageHeader } from "../WorkspacePageHeader";
+import { AdvancedDisclosure } from "../settings/AdvancedDisclosure";
 import { AppIcon } from "../ui/app-icon";
 import { Button } from "../ui/button";
 import {
@@ -496,7 +497,7 @@ function PluginsDialogForEnvironment({
     toastManager.add({
       type: "error",
       title,
-      description: error instanceof Error ? error.message : t("The command failed."),
+      description: error instanceof Error ? error.message : t("Something went wrong. Try again."),
     });
     return true;
   };
@@ -773,14 +774,17 @@ function PluginsDialogForEnvironment({
                 pendingServerId={pendingServerId}
                 onDelete={(server) => void removeServer(server)}
               />
-              <CustomMcpServers
-                servers={customServers}
-                pendingServerId={pendingServerId}
-                onCreate={openCustomCreator}
-                onToggle={(server, enabled) => void toggleCustom(server, enabled)}
-                onEdit={openCustomEditor}
-                onDelete={(server) => void removeServer(server)}
-              />
+              {/* Your own MCP servers are a power-user feature, so they start collapsed. */}
+              <AdvancedDisclosure>
+                <CustomMcpServers
+                  servers={customServers}
+                  pendingServerId={pendingServerId}
+                  onCreate={openCustomCreator}
+                  onToggle={(server, enabled) => void toggleCustom(server, enabled)}
+                  onEdit={openCustomEditor}
+                  onDelete={(server) => void removeServer(server)}
+                />
+              </AdvancedDisclosure>
             </>
           ) : null}
         </PluginDirectoryLayout>

@@ -1,3 +1,5 @@
+import { approvalHeadline } from "@akeru/client-runtime/approval-presentation";
+import { isRoutineChange } from "../chat/ComposerPendingApprovalPanel";
 import {
   AKERU_CREATE_ROUTINE_TOOL_NAME,
   AKERU_PRODUCT_FEEDBACK_TOOL_NAME,
@@ -12,12 +14,15 @@ import { ComposerPendingApprovalPanel } from "../chat/ComposerPendingApprovalPan
 
 export function BotApprovalPrompt({
   approval,
+  botName = null,
   pendingCount,
   responding,
   error,
   onRespond,
 }: {
   readonly approval: PendingApproval;
+  /** The bot asking, so the heading reads "Ada wants to send a message". */
+  readonly botName?: string | null;
   readonly pendingCount: number;
   readonly responding: boolean;
   readonly error: string | null;
@@ -35,18 +40,12 @@ export function BotApprovalPrompt({
       false);
   const heading =
     approval.toolName === AKERU_CREATE_ROUTINE_TOOL_NAME
-      ? t("Review routine")
+      ? isRoutineChange(approval.args)
+        ? t("Review routine changes")
+        : t("Review routine")
       : approval.toolName === AKERU_PRODUCT_FEEDBACK_TOOL_NAME
         ? t("Review product feedback")
-        : approval.toolName === "Computer Use"
-          ? t("Use the computer?")
-          : approval.requestKind === "command"
-            ? t("Run this command?")
-            : approval.requestKind === "file-read"
-              ? t("Read this file?")
-              : approval.requestKind === "file-change"
-                ? t("Change this file?")
-                : t("Allow app access?");
+        : approvalHeadline(approval, botName, t);
 
   return (
     <section
@@ -57,7 +56,7 @@ export function BotApprovalPrompt({
       data-testid="bot-approval-prompt"
     >
       <div className="flex min-w-0 items-center gap-2">
-        <p className="text-xs font-medium text-muted-foreground">{heading}</p>
+        <p className="text-sm font-medium text-foreground">{heading}</p>
         {approval.appName ? (
           <span className="max-w-32 truncate text-xs text-muted-foreground">
             {approval.appName}

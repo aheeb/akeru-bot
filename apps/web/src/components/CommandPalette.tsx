@@ -4,16 +4,27 @@ import {
   ArchiveIcon,
   BotIcon,
   ChartNoAxesColumnIcon,
+  CircleDotIcon,
   ImageIcon,
   LanguagesIcon,
+  MailIcon,
   MessageCircleIcon,
   MessagesSquareIcon,
   MoonIcon,
-  PaletteIcon,
+  PencilIcon,
+  PinIcon,
+  PinOffIcon,
+  PlusIcon,
   PuzzleIcon,
+  RefreshCwIcon,
   SettingsIcon,
+  SquarePenIcon,
   SunIcon,
+  Trash2Icon,
+  UsersIcon,
+  type LucideIcon,
 } from "lucide-react";
+import { messagePreviewLine } from "@akeru/shared/messagePreview";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useAtomValue } from "@effect/atom-react";
 import { useNavigate } from "@tanstack/react-router";
@@ -24,6 +35,7 @@ import { activeComposerModelPicker } from "../composerModelPickerRegistry";
 import { useI18n } from "../i18n";
 import { activeChatPaletteActions } from "../chatActionsRegistry";
 import {
+  buildBotCommandPaletteItems,
   buildChatCommandPaletteItems,
   buildChatSearchCommandPaletteItems,
   buildEnvironmentOwnerNames,
@@ -38,7 +50,7 @@ import {
 import { CommandPaletteContent } from "./CommandPaletteContent";
 import { CommandPaletteResults } from "./CommandPaletteResults";
 import { toggleThemeEditorForTheme } from "./settings/themeEditorStore";
-import { openSettings } from "~/settingsDialogStore";
+import { openSettings, ROUTINE_EMAIL_SETTINGS_TARGET } from "~/settingsDialogStore";
 import { openProductFeedback } from "~/productFeedbackStore";
 import { openPlugins } from "~/pluginsDialogStore";
 import { openUsage } from "~/usageDialogStore";
@@ -53,12 +65,39 @@ import {
   latestGroupThreadKey,
 } from "./roster/botThreadRuntime.logic";
 import { useRosterStore } from "./roster/rosterStore";
-import { resolveShortcutCommand } from "../keybindings";
+import { BotAvatarView } from "./roster/BotAvatarView";
+import type { Bot } from "./roster/types";
+import { useCommandPaletteStore } from "../commandPaletteStore";
+import { resolveShortcutCommand, threadJumpCommandForIndex } from "../keybindings";
+import { openRosterCreate } from "../rosterCreateStore";
+import { rosterShortcutBots } from "./roster/roster.logic";
 import { CommandDialog, CommandDialogPopup } from "./ui/command";
 import { stackedThreadToast, toastManager } from "./ui/toast";
 
+/** The icon each chat action has in the chat header's menu (`ChatActionsMenu`). */
+const CHAT_ACTION_ICONS: Readonly<Record<string, LucideIcon | undefined>> = {
+  new: SquarePenIcon,
+  rename: PencilIcon,
+  "regenerate-title": RefreshCwIcon,
+  pin: PinIcon,
+  unpin: PinOffIcon,
+  "mark-unread": CircleDotIcon,
+  archive: ArchiveIcon,
+  delete: Trash2Icon,
+};
+
+function chatActionIcon(actionId: string): ReactNode {
+  const Icon = CHAT_ACTION_ICONS[actionId];
+  return Icon ? <Icon className={ITEM_ICON_CLASS} /> : null;
+}
+
+function botPaletteAvatar(bot: Pick<Bot, "avatar" | "name">): ReactNode {
+  return <BotAvatarView avatar={bot.avatar} name={bot.name} className="size-8 shrink-0" />;
+}
+
 export function CommandPalette({ children }: { children: ReactNode }) {
-  const [open, setOpen] = useState(false);
+  const open = useCommandPaletteStore((state) => state.open);
+  const setOpen = useCommandPaletteStore((state) => state.setOpen);
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const { theme, themeHalves, resolvedTheme } = useTheme();
 
@@ -85,7 +124,7 @@ export function CommandPalette({ children }: { children: ReactNode }) {
       if (command !== "commandPalette.toggle") return;
       event.preventDefault();
       event.stopPropagation();
-      setOpen((current) => !current);
+      useCommandPaletteStore.getState().toggle();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -120,10 +159,46 @@ function CommandPaletteDialog(props: { readonly setOpen: (open: boolean) => void
 function OpenCommandPaletteDialog(props: { readonly setOpen: (open: boolean) => void }) {
   const { setOpen } = props;
   const { t } = useI18n();
-  const [query, setQuery] = useState("");
+  // A roster search can hand its query over, so message matches show at once.
+  const [query, setQuery] = useState(() => useCommandPaletteStore.getState().initialQuery);
   const [highlightedItemValue, setHighlightedItemValue] = useState<string | null>(null);
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
-  const { theme, themeHalves, resolvedTheme, setAppearanceMode } = useTheme();
+  const { resolvedTheme, setAppearanceMode } = useTheme();
+  const navigate = useNavigate();
+  const bots = useRosterStore((state) => state.bots);
+  const pinnedItems = useRosterStore((state) => state.pinnedItems);
+  const unassignedItems = useRosterStore((state) => state.unassignedItems);
+  // Bots lead the palette in roster order, favorites first, as the roster's
+  // jump shortcuts number them.
+  const botItems = buildBotCommandPaletteItems({
+    bots: rosterShortcutBots({ bots, pinnedItems, unassignedItems }),
+    iconFor: botPaletteAvatar,
+    shortcutCommandFor: threadJumpCommandForIndex,
+    openBot: async (botId) => {
+      useRosterStore.getState().selectBot(botId);
+      await navigate({ to: "/bots/$botId", params: { botId } });
+    },
+  });
+  const createItems: CommandPaletteActionItem[] = [
+    {
+      value: "action:new-bot",
+      searchTerms: [t("New bot"), "new bot", "create bot", "add bot", "teammate"],
+      title: t("New bot"),
+      icon: <PlusIcon className={ITEM_ICON_CLASS} />,
+      run: async () => {
+        openRosterCreate("bot");
+      },
+    },
+    {
+      value: "action:new-group",
+      searchTerms: [t("New group"), "new group", "group chat", "create group"],
+      title: t("New group"),
+      icon: <UsersIcon className={ITEM_ICON_CLASS} />,
+      run: async () => {
+        openRosterCreate("group");
+      },
+    },
+  ];
 
   // Names the mode you would switch to, so the row reads as a verb.
   const nextAppearance = resolvedTheme === "dark" ? "light" : "dark";
@@ -142,27 +217,6 @@ function OpenCommandPaletteDialog(props: { readonly setOpen: (open: boolean) => 
         ),
       run: async () => {
         setAppearanceMode(nextAppearance);
-      },
-    },
-    {
-      value: "action:theme-editor",
-      searchTerms: [
-        t("Toggle theme editor"),
-        "theme",
-        "appearance",
-        "colors",
-        "palette",
-        "customize",
-      ],
-      title: t("Toggle theme editor"),
-      icon: <PaletteIcon className={ITEM_ICON_CLASS} />,
-      shortcutCommand: "themeEditor.toggle",
-      run: async () => {
-        toggleThemeEditorForTheme({
-          theme,
-          themeHalves,
-          initialAppearance: resolvedTheme,
-        });
       },
     },
     buildModelPickerCommandPaletteAction({
@@ -217,6 +271,24 @@ function OpenCommandPaletteDialog(props: { readonly setOpen: (open: boolean) => 
         openSettings("image-generation");
       },
     },
+    {
+      value: "action:email-settings",
+      searchTerms: [
+        t("Email settings"),
+        "email",
+        "mailbox",
+        "imap",
+        "gmail",
+        "routine",
+        "trigger",
+        "settings",
+      ],
+      title: t("Email settings"),
+      icon: <MailIcon className={ITEM_ICON_CLASS} />,
+      run: async () => {
+        openSettings("channels", ROUTINE_EMAIL_SETTINGS_TARGET);
+      },
+    },
     buildLanguageCommandPaletteAction({
       translate: t,
       openSettings,
@@ -246,9 +318,14 @@ function OpenCommandPaletteDialog(props: { readonly setOpen: (open: boolean) => 
     buildChatCommandPaletteItems({
       actions: activeChatPaletteActions(),
       icon: <MessagesSquareIcon className={ITEM_ICON_CLASS} />,
+      iconFor: chatActionIcon,
     }),
   );
   const groups: CommandPaletteGroup[] = [
+    ...(botItems.length > 0
+      ? [{ value: "bots", label: t("Bots"), labelHidden: true, items: botItems }]
+      : []),
+    { value: "create", label: t("Create"), labelHidden: true, items: createItems },
     ...(chatItems.length > 0 ? [{ value: "chat", label: t("This chat"), items: chatItems }] : []),
     { value: "actions", label: t("Actions"), items: actionItems },
   ];
@@ -354,6 +431,9 @@ function useChatSearchItems(query: string): {
         threadId: shell.id,
         title: shell.title,
         updatedAt: shell.updatedAt,
+        preview: shell.latestMessagePreview
+          ? messagePreviewLine(shell.latestMessagePreview.text) || null
+          : null,
       };
       if (shell.environmentId !== primaryEnvironmentId) {
         if (shell.botId == null && shell.groupId == null) return [];
@@ -388,6 +468,18 @@ function useChatSearchItems(query: string): {
     untitledLabel: t("Untitled chat"),
     unavailableLabel: (environment) => t("In {environment}", { environment }),
     icon: <MessagesSquareIcon className={ITEM_ICON_CLASS} />,
+    iconFor: (chat) => {
+      if (chat.environmentId !== primaryEnvironmentId) return null;
+      const shell = shells.find(
+        (candidate) =>
+          candidate.environmentId === chat.environmentId && candidate.id === chat.threadId,
+      );
+      const bot = shell?.botId ? bots.find((candidate) => candidate.id === shell.botId) : null;
+      if (bot) {
+        return <BotAvatarView avatar={bot.avatar} name={bot.name} className="size-5 shrink-0" />;
+      }
+      return shell?.groupId ? <UsersIcon className={ITEM_ICON_CLASS} /> : null;
+    },
     openChat: async (chat) => {
       const shell = shells.find(
         (candidate) =>

@@ -9,6 +9,10 @@ import type { ProviderOptionDescriptor, RuntimeMode } from "@akeru/contracts";
  */
 const HIDDEN_EFFORT_OPTION_IDS: ReadonlySet<string> = new Set(["ultracode"]);
 
+/**
+ * How much a bot may do before asking, in plain words. Labels and descriptions
+ * are English catalog keys; render them through `t()`.
+ */
 export const RUNTIME_MODE_CHOICES: ReadonlyArray<{
   readonly mode: RuntimeMode;
   readonly label: string;
@@ -16,23 +20,23 @@ export const RUNTIME_MODE_CHOICES: ReadonlyArray<{
 }> = [
   {
     mode: "approval-required",
-    label: "Supervised",
-    description: "Ask before commands and file changes.",
+    label: "Ask me first",
+    description: "Asks before it changes anything on your computer.",
   },
   {
     mode: "auto-accept-edits",
-    label: "Auto-accept edits",
-    description: "Auto-approve edits, ask before other actions.",
+    label: "Allow file edits",
+    description: "Changes files without asking. Asks before anything else.",
   },
   {
     mode: "auto",
-    label: "Auto",
-    description: "Supported providers approve routine actions; others still ask.",
+    label: "Ask for risky actions",
+    description: "Does safe things on its own and asks before risky ones.",
   },
   {
     mode: "full-access",
-    label: "Full access",
-    description: "Allow commands and edits without prompts.",
+    label: "Do it without asking",
+    description: "Does everything on your computer without asking.",
   },
 ];
 

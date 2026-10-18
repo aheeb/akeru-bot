@@ -30,6 +30,7 @@ import {
   reactionOptionFromEmoji,
   selectedReactionForPerson,
 } from "../chat/MessageControls";
+import { ChatCardReplyChip, ChatCardView } from "../chat/ChatCardView";
 import { MessageReactions } from "../chat/MessageReactions";
 import { PluginSearchResultCard } from "../chat/PluginSearchResultCard";
 import { SentMessageText } from "../chat/SentMessageText";
@@ -47,6 +48,13 @@ const NO_ENVIRONMENT = "" as EnvironmentId;
 // Held open while a control's menu is, so the controls never slip out from under the pointer.
 const HOVER_CONTROLS_CLASS =
   "opacity-0 transition-opacity pointer-coarse:opacity-100 focus-within:opacity-100 group-hover/message:opacity-100 has-[[aria-expanded=true]]:opacity-100 has-[[data-popup-open]]:opacity-100 max-md:opacity-100";
+/**
+ * A reply's action bar floats over the top-right corner of the reply with a mouse
+ * on a wide window, so hidden bars reserve no line and replies keep an even rhythm.
+ * Touch and narrow windows keep the always-visible bar in the flow under the reply.
+ * The row's content-visibility clips paint to the row, so the bar stays inside it.
+ */
+const ASSISTANT_CONTROLS_CLASS = `mt-0.5 flex ${HOVER_CONTROLS_CLASS} md:pointer-fine:pointer-events-none md:pointer-fine:absolute md:pointer-fine:top-0 md:pointer-fine:right-0 md:pointer-fine:z-10 md:pointer-fine:mt-0 md:pointer-fine:rounded-lg md:pointer-fine:border md:pointer-fine:border-border md:pointer-fine:bg-popover md:pointer-fine:p-0.5 md:pointer-fine:shadow-xs md:pointer-fine:*:ms-0 md:pointer-fine:focus-within:pointer-events-auto md:pointer-fine:group-hover/message:pointer-events-auto md:pointer-fine:has-[[aria-expanded=true]]:pointer-events-auto`;
 // Offscreen rows skip layout and paint; the intrinsic size keeps the scrollbar steady.
 const ROW_VISIBILITY_CLASS = "[content-visibility:auto] [contain-intrinsic-size:auto_96px]";
 
@@ -262,6 +270,11 @@ interface AssistantMessageRowProps {
   readonly arrived?: boolean;
   /** First reply in a run from the same author: shows the avatar and name. */
   readonly startsGroup: boolean;
+  /**
+   * Off in a one-bot chat, where the header already names the bot: replies are
+   * bare bubbles, as in Grok Bot. Group chats keep each speaker's avatar and name.
+   */
+  readonly showAuthor?: boolean;
   readonly cwd: string | undefined;
   readonly threadRef: ScopedThreadRef | undefined;
   readonly stepMeter: BotStepMeterData | undefined;
@@ -286,6 +299,7 @@ export const AssistantMessageRow = memo(function AssistantMessageRow({
   testId,
   arrived,
   startsGroup,
+  showAuthor = true,
   cwd,
   threadRef,
   stepMeter,
@@ -300,8 +314,27 @@ export const AssistantMessageRow = memo(function AssistantMessageRow({
   const readAloud = replyPlaybackControlProps(playback, message);
   const copyText = message.text || "Attachment";
   const label = author?.name ?? t("Unavailable bot");
-  const markdown = (
-    <ChatMarkdown className="mt-1" cwd={cwd} text={message.text} threadRef={threadRef} />
+  const attachments = message.attachments?.length ? (
+    // Files the bot sent, shown like the person's own so the Library can link to them.
+    <div className="mt-2">
+      <BotMessageAttachments
+        attachments={message.attachments}
+        environmentId={threadRef?.environmentId ?? NO_ENVIRONMENT}
+      />
+    </div>
+  ) : null;
+  const markdown = message.card ? (
+    <ChatCardView message={message} card={message.card} threadRef={threadRef} />
+  ) : (
+    <>
+      {message.text || !attachments ? (
+        // Bot replies sit in soft bubbles, lighter than the person's own, as in Grok Bot.
+        <div className="mt-1 w-fit max-w-full rounded-2xl bg-foreground/[0.045] px-3.5 py-2">
+          <ChatMarkdown cwd={cwd} text={message.text} threadRef={threadRef} />
+        </div>
+      ) : null}
+      {attachments}
+    </>
   );
   if (!author) {
     return (
@@ -309,17 +342,18 @@ export const AssistantMessageRow = memo(function AssistantMessageRow({
         id={`chat-message-${message.id}`}
         tabIndex={-1}
         className={cn(
-          `group/message mt-3 max-w-[85%] first:mt-0 ${ROW_VISIBILITY_CLASS}`,
+          `group/message relative mt-3 max-w-[85%] first:mt-0 ${ROW_VISIBILITY_CLASS}`,
           arrived && "motion-message-enter",
         )}
         data-testid={testId}
       >
         <div className="text-sm font-medium">{label}</div>
         {markdown}
-        <div className={`mt-0.5 flex ${HOVER_CONTROLS_CLASS}`}>
+        <div className={ASSISTANT_CONTROLS_CLASS}>
           <MessageControls
             flushStart
             copyText={copyText}
+            sentAt={message.createdAt}
             {...(readAloud ? { readAloud } : {})}
             onReply={() => onReply(message.id, label, copyText)}
           />
@@ -341,7 +375,7 @@ export const AssistantMessageRow = memo(function AssistantMessageRow({
       )}
       data-testid={testId}
     >
-      {startsGroup ? (
+      {!showAuthor ? null : startsGroup ? (
         <BotAvatarView
           avatar={author.avatar}
           name={author.name}
@@ -350,17 +384,20 @@ export const AssistantMessageRow = memo(function AssistantMessageRow({
       ) : (
         <div aria-hidden="true" className="size-7 shrink-0" />
       )}
-      <div className="min-w-0 flex-1">
-        {startsGroup ? <div className="text-sm font-medium">{author.name}</div> : null}
+      <div className="relative min-w-0 flex-1">
+        {showAuthor && startsGroup ? (
+          <div className="text-sm font-medium">{author.name}</div>
+        ) : null}
         <BotStepMeter meter={stepMeter} />
         {markdown}
         {pluginResults?.map(({ id, result }) => (
           <PluginSearchResultCard className="mt-3" key={id} result={result} />
         ))}
-        <div className={`mt-0.5 flex ${HOVER_CONTROLS_CLASS}`}>
+        <div className={ASSISTANT_CONTROLS_CLASS}>
           <MessageControls
             flushStart
             copyText={copyText}
+            sentAt={message.createdAt}
             {...(readAloud ? { readAloud } : {})}
             selectedReaction={selectedReaction}
             onReply={() => onReply(message.id, label, copyText)}
@@ -472,6 +509,13 @@ export const UserMessageRow = memo(function UserMessageRow({
   const copyText = userMessageCopyText(message);
   const selectedReaction = selectedReactionForPerson(message.reactions, currentPersonId);
   const reactions = reactionProps(message, selectedReaction, onReactionChange);
+  if (message.cardReply) {
+    return (
+      <div id={`chat-message-${message.id}`} tabIndex={-1} data-testid={testId}>
+        <ChatCardReplyChip message={message} />
+      </div>
+    );
+  }
   return (
     <div
       id={`chat-message-${message.id}`}
@@ -488,6 +532,7 @@ export const UserMessageRow = memo(function UserMessageRow({
         <MessageControls
           align="end"
           copyText={copyText}
+          sentAt={message.createdAt}
           selectedReaction={selectedReaction}
           onReply={() => onReply(message.id, replyLabel, copyText)}
           {...reactions.controls}
@@ -497,7 +542,7 @@ export const UserMessageRow = memo(function UserMessageRow({
         ) : null}
       </div>
       <div className="flex max-w-[78%] flex-col items-end">
-        <div className="w-full rounded-2xl bg-foreground/10 px-3.5 py-2 text-sm leading-6">
+        <div className="chat-user-bubble w-full rounded-2xl bg-foreground/10 px-3.5 py-2 text-sm leading-6">
           {showChannelOrigin && message.channelOrigin ? (
             <div className="mb-1 text-xs font-medium text-muted-foreground">
               {channelOriginLabel(message.channelOrigin, message.authorDisplayName)}

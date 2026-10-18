@@ -9,9 +9,12 @@ import {
 import {
   absoluteRunTime,
   boundedRunHistory,
+  isRoutineTriggerFrequency,
   relativeRunTime,
   routineDateLabel,
-  routineScheduleLabel,
+  routineIntervalLabel,
+  routineOnceInPast,
+  routineRunTriggerLabel,
   routineStateNote,
   routineStatus,
   runStatusTone,
@@ -25,8 +28,28 @@ import {
   type RoutineAdapterRunStatus,
 } from "@akeru/client-runtime/routines";
 import type { MessageKey } from "@akeru/client-runtime/i18n";
+import {
+  ROUTINE_INTERVAL_MINUTES,
+  RoutineId,
+  type EnvironmentId,
+  type RoutineMailbox,
+} from "@akeru/contracts";
 
 import { useI18n } from "../../i18n";
+import { CheckInsSection, type CheckInsSectionProps } from "./CheckInsSection";
+import { routineScheduleText, useRoutineI18n } from "./routineI18n";
+import {
+  RoutineEmailFields,
+  RoutineEmailTriggerDetail,
+  RoutineWebhookUrlView,
+  routineEmailMailboxMissing,
+  routineScheduleWithFrequency,
+  routineWebhookReach,
+  routineWebhookUrl,
+} from "./RoutineTriggers";
+import { resolvePrimaryEnvironmentHttpUrl } from "../../environments/primary/target";
+import { useEnvironmentQuery } from "../../state/query";
+import { serverEnvironment } from "../../state/server";
 import { Button } from "../ui/button";
 import { Badge } from "../ui/badge";
 import {
@@ -48,6 +71,8 @@ import {
   DialogTitle,
 } from "../ui/dialog";
 import { Input } from "../ui/input";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
+import { Switch } from "../ui/switch";
 import { Textarea } from "../ui/textarea";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 
@@ -76,6 +101,15 @@ export interface RoutinePanelProps {
   readonly onSetEnabled?: (routineId: string, enabled: boolean) => void;
   readonly onSetPaused?: (routineId: string, paused: boolean) => void;
   readonly onDelete?: (routineId: string) => void | Promise<void>;
+  /**
+   * The environment the routines live in, used to load mailboxes and webhook URLs.
+   * Webhook URLs resolve against the primary environment's origin.
+   */
+  readonly environmentId?: EnvironmentId | null;
+  /** Opens the settings section where mailboxes connect. */
+  readonly onOpenEmailSettings?: () => void;
+  /** The bot's follow-ups and check-ins, shown above its routines while the list is open. */
+  readonly checkIns?: CheckInsSectionProps;
 }
 
 const EMPTY_ROUTINES: readonly RoutineAdapterItem[] = [];
@@ -91,6 +125,51 @@ const WEEKDAYS: readonly MessageKey[] = [
   "Friday",
   "Saturday",
 ];
+
+const FREQUENCIES: readonly RoutineAdapterFrequency[] = [
+  "once",
+  "daily",
+  "weekdays",
+  "weekly",
+  "interval",
+  "webhook",
+  "email",
+];
+const FREQUENCY_LABELS: Record<RoutineAdapterFrequency, MessageKey> = {
+  once: "Once",
+  daily: "Daily",
+  weekdays: "Weekdays",
+  weekly: "Weekly",
+  interval: "Interval",
+  webhook: "When a webhook is called",
+  email: "When an email arrives",
+};
+/** Day chips read Monday first; values stay `Date#getDay` indices. */
+const WEEKDAY_CHIP_ORDER: readonly number[] = [1, 2, 3, 4, 5, 6, 0];
+/** The "Done by" value that means the routine's own bot; bot ids never take this form. */
+const OWNER_DELEGATE_VALUE = ":owner";
+
+/** The days a weekly routine form shows as chosen, Monday first. */
+export function routineFormWeekdays(schedule: {
+  readonly weekday: number | null;
+  readonly weekdays?: ReadonlyArray<number>;
+}): readonly number[] {
+  return sortWeekdays(schedule.weekdays ?? [schedule.weekday ?? 1]);
+}
+
+/**
+ * Toggles one day of a weekly routine. A routine runs on at least one day, so
+ * removing the last chosen day returns the same list unchanged.
+ */
+export function toggleRoutineWeekday(days: readonly number[], day: number): readonly number[] {
+  if (!days.includes(day)) return sortWeekdays([...days, day]);
+  if (days.length === 1) return days;
+  return days.filter((candidate) => candidate !== day);
+}
+
+function sortWeekdays(days: ReadonlyArray<number>): readonly number[] {
+  return [...new Set(days)].toSorted((left, right) => ((left + 6) % 7) - ((right + 6) % 7));
+}
 
 const RUN_STATUS_DOT = {
   success: "bg-success",
@@ -184,6 +263,8 @@ function RoutineFormDialog({
   botName,
   projectOptions,
   delegateOptions,
+  mailboxes,
+  onOpenEmailSettings,
   onClose,
   onSubmit,
 }: {
@@ -193,14 +274,20 @@ function RoutineFormDialog({
   readonly botName: string;
   readonly projectOptions: readonly RoutineAdapterProject[];
   readonly delegateOptions: readonly RoutineAdapterBot[];
+  /** Null until the mailbox list has loaded. */
+  readonly mailboxes: readonly RoutineMailbox[] | null;
+  readonly onOpenEmailSettings?: (() => void) | undefined;
   readonly onClose: () => void;
   readonly onSubmit?: (draft: RoutineAdapterDraft) => void | Promise<void>;
 }) {
-  const { t } = useI18n();
+  const { t, formatDate } = useI18n();
   const [draft, setDraft] = useState(() => initialDraft);
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
   const [saveError, setSaveError] = useState(false);
+  const onceInPast = routineOnceInPast(draft.schedule);
+  const trigger = isRoutineTriggerFrequency(draft.schedule.frequency);
+  const mailboxMissing = routineEmailMailboxMissing(draft.schedule, mailboxes);
   const save = async () => {
     if (!onSubmit || savingRef.current) return;
     savingRef.current = true;
@@ -244,120 +331,252 @@ function RoutineFormDialog({
               onChange={(event) => setDraft({ ...draft, prompt: event.target.value })}
             />
           </label>
-          <div className="grid grid-cols-2 gap-3">
+          <div className={`grid gap-3 ${trigger ? "grid-cols-1" : "grid-cols-2"}`}>
             <label className="space-y-1.5 text-sm">
               <span>{t("Schedule")}</span>
-              <select
-                className="h-8 w-full rounded-md border border-input bg-background px-2 text-sm"
+              <Select
                 value={draft.schedule.frequency}
+                onValueChange={(value) => {
+                  if (!value) return;
+                  setDraft({
+                    ...draft,
+                    schedule: routineScheduleWithFrequency(
+                      draft.schedule,
+                      value as RoutineAdapterFrequency,
+                      mailboxes,
+                    ),
+                  });
+                }}
+              >
+                <SelectTrigger aria-label={t("Schedule")} className="w-full">
+                  <SelectValue>{t(FREQUENCY_LABELS[draft.schedule.frequency])}</SelectValue>
+                </SelectTrigger>
+                <SelectPopup>
+                  {FREQUENCIES.map((frequency) => (
+                    <SelectItem key={frequency} value={frequency}>
+                      {t(FREQUENCY_LABELS[frequency])}
+                    </SelectItem>
+                  ))}
+                </SelectPopup>
+              </Select>
+            </label>
+            {trigger ? null : (
+              <label className="space-y-1.5 text-sm">
+                <span>
+                  {draft.schedule.frequency === "interval" ? t("Starting at") : t("Time")}
+                </span>
+                <Input
+                  type="time"
+                  value={draft.schedule.time}
+                  onChange={(event) =>
+                    setDraft({
+                      ...draft,
+                      schedule: { ...draft.schedule, time: event.target.value },
+                    })
+                  }
+                />
+              </label>
+            )}
+          </div>
+          {draft.schedule.frequency === "webhook" ? (
+            <p className="text-xs text-muted-foreground">
+              {t("Save the routine, then copy its webhook URL from the routine details.")}
+            </p>
+          ) : null}
+          {draft.schedule.frequency === "email" ? (
+            <RoutineEmailFields
+              schedule={draft.schedule}
+              mailboxes={mailboxes}
+              onChange={(schedule) => setDraft({ ...draft, schedule })}
+              onOpenEmailSettings={onOpenEmailSettings}
+            />
+          ) : null}
+          {draft.schedule.frequency === "once" ? (
+            <label className="block space-y-1.5 text-sm">
+              <span>{t("Date")}</span>
+              <Input
+                type="date"
+                value={draft.schedule.date ?? ""}
+                onChange={(event) =>
+                  setDraft({ ...draft, schedule: { ...draft.schedule, date: event.target.value } })
+                }
+              />
+              {onceInPast ? (
+                <span className="block text-xs text-destructive">
+                  {t("Choose a date and time in the future.")}
+                </span>
+              ) : null}
+            </label>
+          ) : null}
+          {draft.schedule.frequency === "interval" ? (
+            <label className="block space-y-1.5 text-sm">
+              <span>{t("Repeat every")}</span>
+              <Select
+                value={draft.schedule.everyMinutes ?? 60}
+                onValueChange={(minutes) => {
+                  if (minutes === null) return;
+                  setDraft({ ...draft, schedule: { ...draft.schedule, everyMinutes: minutes } });
+                }}
+              >
+                <SelectTrigger aria-label={t("Repeat every")} className="w-full">
+                  <SelectValue>
+                    {routineIntervalLabel(draft.schedule.everyMinutes ?? 60, t)}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectPopup>
+                  {ROUTINE_INTERVAL_MINUTES.map((minutes) => (
+                    <SelectItem key={minutes} value={minutes}>
+                      {routineIntervalLabel(minutes, t)}
+                    </SelectItem>
+                  ))}
+                </SelectPopup>
+              </Select>
+            </label>
+          ) : null}
+          {draft.schedule.frequency === "interval" ? (
+            <div className="grid grid-cols-2 items-end gap-3">
+              <label className="flex h-9 items-center gap-2 text-sm">
+                <Switch
+                  checked={Boolean(draft.schedule.until)}
+                  onCheckedChange={(checked) =>
+                    setDraft({
+                      ...draft,
+                      schedule: { ...draft.schedule, until: checked ? "22:00" : null },
+                    })
+                  }
+                />
+                <span>{t("Only between")}</span>
+              </label>
+              {draft.schedule.until ? (
+                <label className="space-y-1.5 text-sm">
+                  <span>{t("Until")}</span>
+                  <Input
+                    type="time"
+                    value={draft.schedule.until}
+                    onChange={(event) =>
+                      setDraft({
+                        ...draft,
+                        schedule: { ...draft.schedule, until: event.target.value || null },
+                      })
+                    }
+                  />
+                </label>
+              ) : null}
+            </div>
+          ) : null}
+          {draft.schedule.frequency === "weekly" ? (
+            <fieldset className="space-y-1.5 text-sm">
+              <legend className="mb-1.5">{t("Days")}</legend>
+              <div className="flex flex-wrap gap-1.5">
+                {WEEKDAY_CHIP_ORDER.map((day) => {
+                  const days = routineFormWeekdays(draft.schedule);
+                  const selected = days.includes(day);
+                  return (
+                    <Button
+                      key={day}
+                      type="button"
+                      size="sm"
+                      variant={selected ? "default" : "outline"}
+                      className="min-w-12"
+                      aria-pressed={selected}
+                      aria-label={t(WEEKDAYS[day] ?? "Monday")}
+                      onClick={() => {
+                        const next = toggleRoutineWeekday(days, day);
+                        if (next === days) return;
+                        setDraft({
+                          ...draft,
+                          schedule: { ...draft.schedule, weekday: next[0] ?? 1, weekdays: next },
+                        });
+                      }}
+                    >
+                      {/* 2026-01-04 is a Sunday, so day N lands on the right weekday. */}
+                      {formatDate(new Date(2026, 0, 4 + day), { weekday: "short" })}
+                    </Button>
+                  );
+                })}
+              </div>
+            </fieldset>
+          ) : null}
+          {trigger ? null : (
+            <label className="block space-y-1.5 text-sm">
+              <span>{t("Timezone")}</span>
+              <Input
+                value={draft.schedule.timezone}
                 onChange={(event) =>
                   setDraft({
                     ...draft,
-                    schedule: {
-                      ...draft.schedule,
-                      frequency: event.target.value as RoutineAdapterFrequency,
-                      weekday:
-                        event.target.value === "weekly" ? (draft.schedule.weekday ?? 1) : null,
-                    },
+                    schedule: { ...draft.schedule, timezone: event.target.value },
                   })
-                }
-              >
-                <option value="daily">{t("Daily")}</option>
-                <option value="weekdays">{t("Weekdays")}</option>
-                <option value="weekly">{t("Weekly")}</option>
-              </select>
-            </label>
-            <label className="space-y-1.5 text-sm">
-              <span>{t("Time")}</span>
-              <Input
-                type="time"
-                value={draft.schedule.time}
-                onChange={(event) =>
-                  setDraft({ ...draft, schedule: { ...draft.schedule, time: event.target.value } })
                 }
               />
             </label>
-          </div>
-          {draft.schedule.frequency === "weekly" ? (
-            <label className="block space-y-1.5 text-sm">
-              <span>{t("Day")}</span>
-              <select
-                className="h-8 w-full rounded-md border border-input bg-background px-2 text-sm"
-                value={draft.schedule.weekday ?? 1}
-                onChange={(event) =>
-                  setDraft({
-                    ...draft,
-                    schedule: { ...draft.schedule, weekday: Number(event.target.value) },
-                  })
-                }
-              >
-                {WEEKDAYS.map((day, index) => (
-                  <option key={day} value={index}>
-                    {t(day)}
-                  </option>
-                ))}
-              </select>
-            </label>
-          ) : null}
-          <label className="block space-y-1.5 text-sm">
-            <span>{t("Timezone")}</span>
-            <Input
-              value={draft.schedule.timezone}
-              onChange={(event) =>
-                setDraft({
-                  ...draft,
-                  schedule: { ...draft.schedule, timezone: event.target.value },
-                })
-              }
-            />
-          </label>
+          )}
           {showsWorkspacePicker(projectOptions) ? (
             <label className="block space-y-1.5 text-sm">
-              <span>{t("Workspace")}</span>
-              <select
-                className="h-8 w-full rounded-md border border-input bg-background px-2 text-sm"
+              <span>{t("Folder")}</span>
+              <Select
                 value={draft.projectId}
-                onChange={(event) => setDraft({ ...draft, projectId: event.target.value })}
+                onValueChange={(projectId) => projectId && setDraft({ ...draft, projectId })}
               >
-                {projectOptions.map((project) => (
-                  <option key={project.id} value={project.id}>
-                    {project.name}
-                  </option>
-                ))}
-              </select>
+                <SelectTrigger aria-label={t("Folder")} className="w-full">
+                  <SelectValue>
+                    {projectOptions.find((project) => project.id === draft.projectId)?.name ?? ""}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectPopup>
+                  {projectOptions.map((project) => (
+                    <SelectItem key={project.id} value={project.id}>
+                      {project.name}
+                    </SelectItem>
+                  ))}
+                </SelectPopup>
+              </Select>
             </label>
           ) : !draft.projectId ? (
             <p className="text-xs text-muted-foreground">
-              {t("Add a project to this environment before creating a routine.")}
+              {t("Finish setting up Akeru Bot on your computer before creating a routine.")}
             </p>
           ) : null}
           {delegateOptions.length > 0 || draft.delegateToBotId !== null ? (
             <label className="block space-y-1.5 text-sm">
               <span>{t("Done by")}</span>
-              <select
-                className="h-8 w-full rounded-md border border-input bg-background px-2 text-sm"
-                value={draft.delegateToBotId ?? ""}
-                onChange={(event) =>
-                  setDraft({ ...draft, delegateToBotId: event.target.value || null })
-                }
+              <Select
+                value={draft.delegateToBotId ?? OWNER_DELEGATE_VALUE}
+                onValueChange={(value) => {
+                  if (value === null) return;
+                  setDraft({
+                    ...draft,
+                    delegateToBotId: value === OWNER_DELEGATE_VALUE ? null : value,
+                  });
+                }}
               >
-                <option value="">{botName}</option>
-                {delegateOptions.map((bot) =>
-                  bot.canTakeWork === false ? (
-                    <option key={bot.id} value={bot.id} disabled>
-                      {`${bot.name}, ${t("Cannot take handed-off work")}`}
-                    </option>
-                  ) : (
-                    <option key={bot.id} value={bot.id}>
-                      {bot.name}
-                    </option>
-                  ),
-                )}
-                {draft.delegateToBotId !== null &&
-                !delegateOptions.some((bot) => bot.id === draft.delegateToBotId) ? (
-                  <option value={draft.delegateToBotId}>{t("Unknown bot")}</option>
-                ) : null}
-              </select>
+                <SelectTrigger aria-label={t("Done by")} className="w-full">
+                  <SelectValue>
+                    {draft.delegateToBotId === null
+                      ? botName
+                      : (delegateOptions.find((bot) => bot.id === draft.delegateToBotId)?.name ??
+                        t("Unknown bot"))}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectPopup>
+                  <SelectItem value={OWNER_DELEGATE_VALUE}>{botName}</SelectItem>
+                  {delegateOptions.map((bot) =>
+                    bot.canTakeWork === false ? (
+                      <SelectItem key={bot.id} value={bot.id} disabled>
+                        {`${bot.name}, ${t("Cannot take handed-off work")}`}
+                      </SelectItem>
+                    ) : (
+                      <SelectItem key={bot.id} value={bot.id}>
+                        {bot.name}
+                      </SelectItem>
+                    ),
+                  )}
+                  {draft.delegateToBotId !== null &&
+                  !delegateOptions.some((bot) => bot.id === draft.delegateToBotId) ? (
+                    <SelectItem value={draft.delegateToBotId}>{t("Unknown bot")}</SelectItem>
+                  ) : null}
+                </SelectPopup>
+              </Select>
             </label>
           ) : null}
           <label className="block space-y-1.5 text-sm">
@@ -385,7 +604,14 @@ function RoutineFormDialog({
             {t("Cancel")}
           </DialogClose>
           <Button
-            disabled={saving || !draft.name.trim() || !draft.prompt.trim() || !draft.projectId}
+            disabled={
+              saving ||
+              !draft.name.trim() ||
+              !draft.prompt.trim() ||
+              !draft.projectId ||
+              onceInPast ||
+              mailboxMissing
+            }
             onClick={() => void save()}
           >
             {saving ? t("Saving") : t(submitLabel)}
@@ -398,7 +624,7 @@ function RoutineFormDialog({
 
 /** A relative time that keeps its exact instant one hover away. */
 function RunTime({ value, className }: { readonly value: string; readonly className?: string }) {
-  const i18n = useI18n();
+  const i18n = useRoutineI18n();
   const absolute = absoluteRunTime(value, i18n);
   if (!absolute) return null;
   return (
@@ -413,14 +639,18 @@ function RunTime({ value, className }: { readonly value: string; readonly classN
 
 /** The outcome of one run on a single line: status, when, and what it said. */
 function RunLine({ run }: { readonly run: RoutineAdapterRun }) {
-  const i18n = useI18n();
+  const i18n = useRoutineI18n();
   const presentation = runStatusPresentation(run.status);
+  const triggerLabel = routineRunTriggerLabel(run.trigger, i18n.t);
   return (
     <li className="flex items-baseline gap-2 text-xs">
       <span aria-hidden className={`size-1.5 shrink-0 rounded-full ${presentation.dot}`} />
       <span className="sr-only">{i18n.t(presentation.label)}</span>
       <RunTime value={run.startedAt} className="shrink-0 tabular-nums text-muted-foreground" />
       <span className={`min-w-0 flex-1 truncate ${run.error ? "text-destructive" : ""}`}>
+        {triggerLabel ? (
+          <span className="text-muted-foreground">{`${triggerLabel} · `}</span>
+        ) : null}
         {runSummaryLine(run, i18n)}
       </span>
     </li>
@@ -465,6 +695,8 @@ function NextRunLine({ routine }: { readonly routine: RoutineAdapterItem }) {
   if (stateNote) {
     return <p className="text-xs text-muted-foreground">{t(stateNote)}</p>;
   }
+  // A trigger routine has no next run; the schedule line above already names its trigger.
+  if (isRoutineTriggerFrequency(routine.schedule.frequency)) return null;
   if (!routine.nextRunAt) {
     return <p className="text-xs text-muted-foreground">{t("No next run scheduled.")}</p>;
   }
@@ -487,7 +719,7 @@ function RoutineCard({
   readonly busy: boolean;
   readonly onOpen: () => void;
 } & Pick<RoutinePanelProps, "onSetEnabled" | "onSetPaused">) {
-  const i18n = useI18n();
+  const i18n = useRoutineI18n();
   const { t } = i18n;
   const status = routineStatus(routine);
   const latest = routine.latestRun;
@@ -496,7 +728,7 @@ function RoutineCard({
   // a turned-off one turns on, and a never-approved one is approved from its detail.
   const reverse = routine.paused
     ? "resume"
-    : !routine.enabled && routine.procedureApproved
+    : !routine.enabled && routine.procedureApproved && !routine.done
       ? "enable"
       : null;
 
@@ -522,8 +754,8 @@ function RoutineCard({
           >
             {routine.name}
           </span>
-          <span className="mt-0.5 block truncate text-xs text-muted-foreground">
-            {routineScheduleLabel(routine.schedule, i18n)}
+          <span className="mt-0.5 line-clamp-2 text-xs text-muted-foreground">
+            {routineScheduleText(routine.schedule, i18n)}
           </span>
         </span>
         <Badge size="sm" variant={status.variant}>
@@ -587,6 +819,8 @@ export function RoutineDetail({
   routine,
   projectName,
   doneBy = null,
+  mailboxes = null,
+  webhook = null,
   busy,
   onBack,
   onEdit,
@@ -594,9 +828,18 @@ export function RoutineDetail({
   ...actions
 }: {
   readonly routine: RoutineAdapterItem;
-  readonly projectName: string;
+  /** Null when the environment has one workspace, so naming it says nothing. */
+  readonly projectName: string | null;
   /** The bot that does each run's work, when it is not the owner. */
   readonly doneBy?: string | null;
+  /** Connected mailboxes, for an email routine; null until loaded. */
+  readonly mailboxes?: readonly RoutineMailbox[] | null;
+  /** A webhook routine's URL and reach; null when it cannot be looked up. */
+  readonly webhook?: {
+    readonly url: string | null;
+    readonly reach: "public" | "network" | "local";
+    readonly error: string | null;
+  } | null;
   readonly busy: boolean;
   readonly onBack: () => void;
   readonly onEdit: () => void;
@@ -605,10 +848,12 @@ export function RoutineDetail({
   RoutinePanelProps,
   "onApproveProcedure" | "onDryRun" | "onRunNow" | "onSetEnabled" | "onSetPaused"
 >) {
-  const i18n = useI18n();
+  const i18n = useRoutineI18n();
   const { t } = i18n;
   const status = routineStatus(routine);
   const latest = routine.latestRun;
+  const latestTrigger = latest ? routineRunTriggerLabel(latest.trigger, t) : null;
+  const frequency = routine.schedule.frequency;
 
   return (
     <div data-testid="routine-detail">
@@ -638,21 +883,37 @@ export function RoutineDetail({
           <h5 className="text-xs font-medium text-muted-foreground">{t("When to run")}</h5>
           <p className="mt-1 flex items-center gap-1.5 text-sm">
             <Clock3Icon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
-            {routineScheduleLabel(routine.schedule, i18n)}
+            {routineScheduleText(routine.schedule, i18n)}
           </p>
           <dl className="mt-2 space-y-1 text-xs text-muted-foreground">
+            {frequency === "email" ? (
+              <RoutineEmailTriggerDetail schedule={routine.schedule} mailboxes={mailboxes} />
+            ) : null}
             <div className="flex gap-2">
               <dt>{t("Next run")}</dt>
-              <dd className="text-foreground">{routineDateLabel(routine.nextRunAt, i18n)}</dd>
+              <dd className="text-foreground">
+                {frequency === "webhook"
+                  ? t("When a webhook is called")
+                  : frequency === "email"
+                    ? t("When an email arrives")
+                    : routineDateLabel(routine.nextRunAt, i18n)}
+              </dd>
             </div>
             <div className="flex gap-2">
               <dt>{t("Last run")}</dt>
-              <dd className="text-foreground">{routineDateLabel(routine.lastRunAt, i18n)}</dd>
+              <dd className="text-foreground">
+                {/* A trigger routine is never scheduled, so before its first run it has simply never run. */}
+                {isRoutineTriggerFrequency(frequency) && !routine.lastRunAt
+                  ? t("Never")
+                  : routineDateLabel(routine.lastRunAt, i18n)}
+              </dd>
             </div>
-            <div className="flex gap-2">
-              <dt>{t("Workspace")}</dt>
-              <dd className="min-w-0 truncate text-foreground">{projectName}</dd>
-            </div>
+            {projectName !== null ? (
+              <div className="flex gap-2">
+                <dt>{t("Folder")}</dt>
+                <dd className="min-w-0 truncate text-foreground">{projectName}</dd>
+              </div>
+            ) : null}
             {doneBy !== null ? (
               <div className="flex gap-2">
                 <dt>{t("Done by")}</dt>
@@ -662,6 +923,10 @@ export function RoutineDetail({
           </dl>
         </section>
 
+        {frequency === "webhook" && webhook ? (
+          <RoutineWebhookUrlView url={webhook.url} reach={webhook.reach} error={webhook.error} />
+        ) : null}
+
         {latest ? (
           <section>
             <h5 className="text-xs font-medium text-muted-foreground">{t("Latest run")}</h5>
@@ -670,6 +935,11 @@ export function RoutineDetail({
                 {t(runStatusPresentation(latest.status).label)}
               </Badge>
               <RunTime value={latest.startedAt} className="text-xs text-muted-foreground" />
+              {latestTrigger ? (
+                <span className="min-w-0 truncate text-xs text-muted-foreground">
+                  {latestTrigger}
+                </span>
+              ) : null}
             </div>
             <p className={`mt-1 text-sm ${latest.error ? "text-destructive" : ""}`}>
               {runSummaryLine(latest, i18n)}
@@ -706,7 +976,7 @@ export function RoutineDetail({
             >
               {t("Resume")}
             </Button>
-          ) : !routine.enabled && routine.procedureApproved ? (
+          ) : !routine.enabled && routine.procedureApproved && !routine.done ? (
             <Button
               size="xs"
               variant="outline"
@@ -741,7 +1011,7 @@ export function RoutineDetail({
           >
             {t("Run now")}
           </Button>
-          <Button size="xs" variant="ghost" disabled={busy} onClick={onEdit}>
+          <Button size="xs" variant="outline" disabled={busy} onClick={onEdit}>
             {t("Edit")}
           </Button>
           <Button size="xs" variant="destructive-outline" disabled={busy} onClick={onDeleteRequest}>
@@ -766,6 +1036,9 @@ export function RoutinePanel({
   createNeedsChat = false,
   onUpdate,
   onDelete,
+  environmentId = null,
+  onOpenEmailSettings,
+  checkIns,
   ...actions
 }: RoutinePanelProps) {
   const { t } = useI18n();
@@ -788,6 +1061,37 @@ export function RoutinePanel({
     });
   }, [listRequest]);
   const openRoutine = routines.find((routine) => routine.id === openRoutineId) ?? null;
+  // Mailboxes and webhook URLs load only while a form or a trigger routine is open.
+  const wantsMailboxes =
+    creating || editorRoutine !== null || openRoutine?.schedule.frequency === "email";
+  const mailboxQuery = useEnvironmentQuery(
+    environmentId && wantsMailboxes
+      ? serverEnvironment.routineMailboxes({ environmentId, input: {} })
+      : null,
+  );
+  const mailboxes = mailboxQuery.data?.mailboxes ?? null;
+  const webhookRoutineId = openRoutine?.schedule.frequency === "webhook" ? openRoutine.id : null;
+  const webhookQuery = useEnvironmentQuery(
+    environmentId && webhookRoutineId
+      ? serverEnvironment.routineWebhook({
+          environmentId,
+          input: { routineId: RoutineId.make(webhookRoutineId) },
+        })
+      : null,
+  );
+  const webhookUrl = webhookQuery.data
+    ? routineWebhookUrl(webhookQuery.data, resolvePrimaryEnvironmentHttpUrl)
+    : null;
+  const webhook = environmentId
+    ? {
+        url: webhookUrl,
+        reach:
+          webhookQuery.data && webhookUrl
+            ? routineWebhookReach(webhookQuery.data, webhookUrl)
+            : ("network" as const),
+        error: webhookQuery.error,
+      }
+    : null;
 
   // Opening a routine replaces the list under the pointer, so focus follows it
   // in and returns to the row you came from rather than to the top of the page.
@@ -836,180 +1140,191 @@ export function RoutinePanel({
   if (status === "unavailable") return null;
 
   return (
-    <section className="mt-6">
-      {openRoutine === null ? (
-        <div className="flex items-center justify-between">
-          <h3 className="text-sm font-medium" ref={headingRef} tabIndex={-1}>
-            {t("Routines")}
-          </h3>
-          {onCreate && status === "ready" && routines.length > 0 ? (
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              aria-label={t("New routine")}
-              onClick={() => setCreating(true)}
-            >
-              <PlusIcon aria-hidden />
-            </Button>
-          ) : null}
-        </div>
-      ) : null}
-      {status === "loading" ? (
-        <p className="mt-2 text-xs text-muted-foreground" aria-label={t("Loading routines")}>
-          {t("Loading")}
-        </p>
-      ) : status === "error" ? (
-        <p className="mt-2 text-xs text-destructive">{error || t("Could not load routines.")}</p>
-      ) : openRoutine !== null ? (
-        <div ref={detailRef}>
-          <RoutineDetail
-            routine={openRoutine}
-            projectName={
-              projectOptions.find((project) => project.id === openRoutine.projectId)?.name ??
-              openRoutine.projectId
-            }
-            doneBy={
-              openRoutine.delegateToBotId === null
-                ? null
-                : (delegateOptions.find((bot) => bot.id === openRoutine.delegateToBotId)?.name ??
-                  t("Unknown bot"))
-            }
-            busy={busyRoutineId === openRoutine.id}
-            onBack={() => setOpenRoutineId(null)}
-            onEdit={() => setEditorRoutine(openRoutine)}
-            onDeleteRequest={() => setDeleteRoutine(openRoutine)}
-            {...(actions.onApproveProcedure
-              ? { onApproveProcedure: actions.onApproveProcedure }
-              : {})}
-            {...(actions.onDryRun ? { onDryRun: actions.onDryRun } : {})}
-            {...(actions.onRunNow ? { onRunNow: actions.onRunNow } : {})}
-            {...(actions.onSetEnabled ? { onSetEnabled: actions.onSetEnabled } : {})}
-            {...(actions.onSetPaused ? { onSetPaused: actions.onSetPaused } : {})}
-          />
-        </div>
-      ) : routines.length === 0 ? (
-        <>
-          <p className="mt-2 text-xs text-muted-foreground">
-            {!onCreate && createNeedsChat
-              ? t(
-                  "Routines report to your chat with {botName}. Send {botName} a message to start the chat, then add a routine here.",
-                  { botName },
-                )
-              : t("None yet. Ask {botName} to create one.", { botName })}
+    <>
+      {checkIns && openRoutine === null ? <CheckInsSection {...checkIns} /> : null}
+      <section className="mt-6">
+        {openRoutine === null ? (
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-medium" ref={headingRef} tabIndex={-1}>
+              {t("Routines")}
+            </h3>
+            {onCreate && status === "ready" && routines.length > 0 ? (
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                aria-label={t("New routine")}
+                onClick={() => setCreating(true)}
+              >
+                <PlusIcon aria-hidden />
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
+        {status === "loading" ? (
+          <p className="mt-2 text-xs text-muted-foreground" aria-label={t("Loading routines")}>
+            {t("Loading")}
           </p>
-          {onCreate ? (
-            // A quiet row, not a call to action: its label lines up with the
-            // sheet's row labels and only the hover fill reaches past them.
-            <Button
-              variant="ghost"
-              size="sm"
-              className="-mx-2 mt-1 w-[calc(100%+1rem)] justify-start px-2 text-muted-foreground"
-              onClick={() => setCreating(true)}
-            >
-              <PlusIcon aria-hidden />
-              {t("New routine")}
-            </Button>
-          ) : null}
-        </>
-      ) : (
-        <div className="mt-2 space-y-1.5" ref={listRef}>
-          {routines.map((routine) => (
-            <RoutineCard
-              key={routine.id}
-              routine={routine}
-              busy={busyRoutineId === routine.id}
-              onOpen={() => {
-                deletedFocusTarget.current = undefined;
-                setOpenRoutineId(routine.id);
-              }}
+        ) : status === "error" ? (
+          <p className="mt-2 text-xs text-destructive">{error || t("Could not load routines.")}</p>
+        ) : openRoutine !== null ? (
+          <div ref={detailRef}>
+            <RoutineDetail
+              routine={openRoutine}
+              projectName={
+                showsWorkspacePicker(projectOptions)
+                  ? (projectOptions.find((project) => project.id === openRoutine.projectId)?.name ??
+                    openRoutine.projectId)
+                  : null
+              }
+              doneBy={
+                openRoutine.delegateToBotId === null
+                  ? null
+                  : (delegateOptions.find((bot) => bot.id === openRoutine.delegateToBotId)?.name ??
+                    t("Unknown bot"))
+              }
+              mailboxes={mailboxes}
+              webhook={webhook}
+              busy={busyRoutineId === openRoutine.id}
+              onBack={() => setOpenRoutineId(null)}
+              onEdit={() => setEditorRoutine(openRoutine)}
+              onDeleteRequest={() => setDeleteRoutine(openRoutine)}
+              {...(actions.onApproveProcedure
+                ? { onApproveProcedure: actions.onApproveProcedure }
+                : {})}
+              {...(actions.onDryRun ? { onDryRun: actions.onDryRun } : {})}
+              {...(actions.onRunNow ? { onRunNow: actions.onRunNow } : {})}
               {...(actions.onSetEnabled ? { onSetEnabled: actions.onSetEnabled } : {})}
               {...(actions.onSetPaused ? { onSetPaused: actions.onSetPaused } : {})}
             />
-          ))}
-        </div>
-      )}
-      {creating && onCreate ? (
-        <RoutineFormDialog
-          title="New routine"
-          submitLabel="Create routine"
-          initialDraft={blankDraft(projectOptions)}
-          botName={botName}
-          projectOptions={projectOptions}
-          delegateOptions={delegateOptions}
-          onSubmit={onCreate}
-          onClose={() => setCreating(false)}
-        />
-      ) : null}
-      {editorRoutine ? (
-        <RoutineFormDialog
-          title="Edit routine"
-          submitLabel="Save changes"
-          initialDraft={editDraft(editorRoutine)}
-          botName={botName}
-          projectOptions={projectOptions}
-          delegateOptions={delegateOptions}
-          {...(onUpdate ? { onSubmit: (draft) => onUpdate(editorRoutine.id, draft) } : {})}
-          onClose={() => setEditorRoutine(null)}
-        />
-      ) : null}
-      <AlertDialog
-        open={deleteRoutine !== null}
-        onOpenChange={(open) => !open && !deleteBusyRef.current && setDeleteRoutine(null)}
-      >
-        <AlertDialogPopup
-          // Cancelling belongs back on the Delete control it came from. Deleting does
-          // not: that control and its routine are both leaving, so the list effect
-          // places focus on the survivor and this must not move it afterwards.
-          finalFocus={() => deletedFocusTarget.current === undefined}
-        >
-          <AlertDialogHeader>
-            <AlertDialogTitle>
-              {t("Delete routine “{name}”?", { name: deleteRoutine?.name ?? "" })}
-            </AlertDialogTitle>
-            <AlertDialogDescription>
-              {t("This removes the schedule and its run history.")}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogClose render={<Button variant="outline" disabled={deleteBusy} />}>
-              {t("Cancel")}
-            </AlertDialogClose>
-            <Button
-              variant="destructive"
-              disabled={deleteBusy || !onDelete}
-              onClick={() => {
-                if (!deleteRoutine || !onDelete || deleteBusyRef.current) return;
-                const id = deleteRoutine.id;
-                deleteBusyRef.current = true;
-                setDeleteBusy(true);
-                setDeleteError(false);
-                void Promise.resolve()
-                  .then(() => onDelete(id))
-                  .then(() => {
-                    deletedFocusTarget.current = focusTargetAfterRoutineDelete(
-                      routines.map((item) => item.id),
-                      id,
-                    );
-                    setDeletingRoutineId(id);
-                    setDeleteRoutine(null);
-                  })
-                  .catch(() => setDeleteError(true))
-                  .finally(() => {
-                    deleteBusyRef.current = false;
-                    setDeleteBusy(false);
-                  });
-              }}
-            >
-              {deleteBusy ? t("Deleting…") : t("Delete")}
-            </Button>
-          </AlertDialogFooter>
-          {deleteError ? (
-            <p role="alert" className="text-sm text-destructive">
-              {t("Could not delete routine")}. {t("Try again")}
+          </div>
+        ) : routines.length === 0 ? (
+          <>
+            <p className="mt-2 text-xs text-muted-foreground">
+              {!onCreate && createNeedsChat
+                ? t(
+                    "Routines report to your chat with {botName}. Send {botName} a message to start the chat, then add a routine here.",
+                    { botName },
+                  )
+                : t("None yet. Ask {botName} to create one.", { botName })}
             </p>
-          ) : null}
-        </AlertDialogPopup>
-      </AlertDialog>
-    </section>
+            {onCreate ? (
+              // A quiet row, not a call to action: its label lines up with the
+              // sheet's row labels and only the hover fill reaches past them.
+              <Button
+                variant="ghost"
+                size="sm"
+                className="-mx-2 mt-1 w-[calc(100%+1rem)] justify-start px-2 text-muted-foreground"
+                onClick={() => setCreating(true)}
+              >
+                <PlusIcon aria-hidden />
+                {t("New routine")}
+              </Button>
+            ) : null}
+          </>
+        ) : (
+          <div className="mt-2 space-y-1.5" ref={listRef}>
+            {routines.map((routine) => (
+              <RoutineCard
+                key={routine.id}
+                routine={routine}
+                busy={busyRoutineId === routine.id}
+                onOpen={() => {
+                  deletedFocusTarget.current = undefined;
+                  setOpenRoutineId(routine.id);
+                }}
+                {...(actions.onSetEnabled ? { onSetEnabled: actions.onSetEnabled } : {})}
+                {...(actions.onSetPaused ? { onSetPaused: actions.onSetPaused } : {})}
+              />
+            ))}
+          </div>
+        )}
+        {creating && onCreate ? (
+          <RoutineFormDialog
+            title="New routine"
+            submitLabel="Create routine"
+            initialDraft={blankDraft(projectOptions)}
+            botName={botName}
+            projectOptions={projectOptions}
+            delegateOptions={delegateOptions}
+            mailboxes={mailboxes}
+            onOpenEmailSettings={onOpenEmailSettings}
+            onSubmit={onCreate}
+            onClose={() => setCreating(false)}
+          />
+        ) : null}
+        {editorRoutine ? (
+          <RoutineFormDialog
+            title="Edit routine"
+            submitLabel="Save changes"
+            initialDraft={editDraft(editorRoutine)}
+            botName={botName}
+            projectOptions={projectOptions}
+            delegateOptions={delegateOptions}
+            mailboxes={mailboxes}
+            onOpenEmailSettings={onOpenEmailSettings}
+            {...(onUpdate ? { onSubmit: (draft) => onUpdate(editorRoutine.id, draft) } : {})}
+            onClose={() => setEditorRoutine(null)}
+          />
+        ) : null}
+        <AlertDialog
+          open={deleteRoutine !== null}
+          onOpenChange={(open) => !open && !deleteBusyRef.current && setDeleteRoutine(null)}
+        >
+          <AlertDialogPopup
+            // Cancelling belongs back on the Delete control it came from. Deleting does
+            // not: that control and its routine are both leaving, so the list effect
+            // places focus on the survivor and this must not move it afterwards.
+            finalFocus={() => deletedFocusTarget.current === undefined}
+          >
+            <AlertDialogHeader>
+              <AlertDialogTitle>
+                {t("Delete routine “{name}”?", { name: deleteRoutine?.name ?? "" })}
+              </AlertDialogTitle>
+              <AlertDialogDescription>
+                {t("This removes the schedule and its run history.")}
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogClose render={<Button variant="outline" disabled={deleteBusy} />}>
+                {t("Cancel")}
+              </AlertDialogClose>
+              <Button
+                variant="destructive"
+                disabled={deleteBusy || !onDelete}
+                onClick={() => {
+                  if (!deleteRoutine || !onDelete || deleteBusyRef.current) return;
+                  const id = deleteRoutine.id;
+                  deleteBusyRef.current = true;
+                  setDeleteBusy(true);
+                  setDeleteError(false);
+                  void Promise.resolve()
+                    .then(() => onDelete(id))
+                    .then(() => {
+                      deletedFocusTarget.current = focusTargetAfterRoutineDelete(
+                        routines.map((item) => item.id),
+                        id,
+                      );
+                      setDeletingRoutineId(id);
+                      setDeleteRoutine(null);
+                    })
+                    .catch(() => setDeleteError(true))
+                    .finally(() => {
+                      deleteBusyRef.current = false;
+                      setDeleteBusy(false);
+                    });
+                }}
+              >
+                {deleteBusy ? t("Deleting…") : t("Delete")}
+              </Button>
+            </AlertDialogFooter>
+            {deleteError ? (
+              <p role="alert" className="text-sm text-destructive">
+                {t("Could not delete routine")}. {t("Try again")}
+              </p>
+            ) : null}
+          </AlertDialogPopup>
+        </AlertDialog>
+      </section>
+    </>
   );
 }

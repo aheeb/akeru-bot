@@ -18,10 +18,10 @@ describe("bot activity status", () => {
 
   it("shows only the pixel glyph and a shimmering short update", () => {
     const markup = renderToStaticMarkup(
-      <BotActivityStatus name="Akeru" activity={{ label: "Running a command" }} />,
+      <BotActivityStatus name="Akeru" activity={{ label: "Working on it" }} />,
     );
 
-    expect(markup).toContain("Running a command...");
+    expect(markup).toContain("Working on it...");
     expect(markup).toContain("bot-thinking-glyph");
     expect(markup).toContain("bot-shimmer-text");
     expect(markup).not.toContain("<button");
@@ -41,7 +41,7 @@ describe("bot activity status", () => {
     const markup = renderToStaticMarkup(
       <BotActivityStatus
         name="Akeru"
-        activity={{ label: "Running a command" }}
+        activity={{ label: "Working on it" }}
         silentRun={{
           provider: ProviderDriverKind.make("kimi"),
           providerName: "Kimi For Coding",
@@ -51,10 +51,11 @@ describe("bot activity status", () => {
     );
 
     expect(markup).toContain("data-silent-run");
-    expect(markup).toContain("No response from Kimi For Coding");
+    expect(markup).toContain("Akeru hasn&#x27;t responded in a while");
+    expect(markup).not.toContain("Kimi For Coding");
     expect(markup).toContain('data-testid="response-loading-time">2m');
     expect(markup).not.toContain("bot-shimmer-text");
-    expect(markup).not.toContain("Running a command");
+    expect(markup).not.toContain("Working on it");
   });
 
   it("turns the latest unfinished action into a short status update", () => {
@@ -84,12 +85,16 @@ describe("bot activity status", () => {
     expect(botActivityUpdate(answered, turnId)).toBeNull();
   });
 
-  it("keeps an unrecognized tool honest instead of dropping it", () => {
+  it("never shows a raw tool name", () => {
     const turnId = TurnId.make("turn-1");
-    const activities = [
+    const unknown = [
       { turnId, kind: "tool.started", tone: "tool", summary: "render_invoice started" },
     ] as OrchestrationThreadActivity[];
+    const command = [
+      { turnId, kind: "tool.started", tone: "tool", summary: "Exec command started" },
+    ] as OrchestrationThreadActivity[];
 
-    expect(botActivityUpdate(activities, turnId)).toBe("Render invoice");
+    expect(botActivityUpdate(unknown, turnId)).toBeNull();
+    expect(botActivityUpdate(command, turnId)).toBe("Working on it");
   });
 });

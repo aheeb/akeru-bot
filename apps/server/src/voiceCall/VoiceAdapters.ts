@@ -7,9 +7,14 @@ import {
   VoiceCallError,
   VoiceId,
   VoiceTranscribeResult,
+  XAI_TRANSCRIPTION_FAILURES,
+  OPENROUTER_TRANSCRIPTION_MODEL,
+  XAI_TRANSCRIPTION_MODEL,
   type VoiceApiProvider,
   type VoiceListVoicesResult,
+  type VoiceSynthesisProvider,
   type VoiceTranscribeInput,
+  type VoiceTranscriptionProvider,
 } from "@akeru/contracts";
 import * as Schema from "effect/Schema";
 
@@ -24,6 +29,8 @@ const origins = {
   elevenlabs: "https://api.elevenlabs.io",
   cartesia: "https://api.cartesia.ai",
   fish: "https://api.fish.audio",
+  xai: "https://api.x.ai",
+  openrouter: "https://openrouter.ai/api",
 } as const;
 const Name = Schema.String.check(Schema.isMaxLength(256));
 const Voice = Schema.Struct({ id: VoiceId, name: Name });
@@ -62,14 +69,65 @@ const decodeTranscript = Schema.decodeUnknownSync(VoiceTranscribeResult);
 const isVoiceId = Schema.is(VoiceId);
 const isVoiceCallError = Schema.is(VoiceCallError);
 
-/** Keeps a classified adapter failure, otherwise reports `fallback`. Never copies upstream detail. */
+/**
+ * Keeps a classified adapter failure, otherwise reports `fallback`. Never copies upstream detail:
+ * every `VoiceCallError` carries wording written here, such as the Grok credit message.
+ */
 export function classifyVoiceFailure(
   cause: unknown,
   signal?: AbortSignal,
   fallback: VoiceCallError["reason"] = "upstream-failed",
 ): VoiceCallError {
   if (signal?.aborted) return voiceFailure("cancelled");
-  return voiceFailure(isVoiceCallError(cause) ? cause.reason : fallback);
+  return isVoiceCallError(cause) ? cause : voiceFailure(fallback);
+}
+
+/** Reads at most a few KB of an error body, for classification only. */
+async function readErrorText(response: Response): Promise<string> {
+  const reader = response.body?.getReader();
+  if (!reader) return "";
+  const decoder = new TextDecoder();
+  let text = "";
+  try {
+    while (text.length < 4096) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      text += decoder.decode(chunk.value, { stream: true });
+    }
+  } catch {
+    // The status alone still classifies the failure.
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+  return text;
+}
+
+/**
+ * Maps an xAI STT error to fixed wording. A 403 that mentions credits, a subscription, or a
+ * spending limit means the account cannot pay for transcription, not that the login is bad.
+ */
+export async function xaiTranscriptionFailure(response: Response): Promise<VoiceCallError> {
+  const body = response.status === 403 ? await readErrorText(response) : "";
+  if (response.status !== 403) await response.body?.cancel().catch(() => undefined);
+  if (
+    response.status === 402 ||
+    (response.status === 403 && /credit|subscription|supergrok|spending/i.test(body))
+  )
+    return new VoiceCallError({
+      reason: "provider-quota",
+      message: XAI_TRANSCRIPTION_FAILURES.credits,
+    });
+  if (response.status === 401 || response.status === 403)
+    return new VoiceCallError({
+      reason: "provider-auth",
+      message: XAI_TRANSCRIPTION_FAILURES.auth,
+    });
+  if (response.status === 429)
+    return new VoiceCallError({
+      reason: "provider-quota",
+      message: XAI_TRANSCRIPTION_FAILURES.rateLimit,
+    });
+  return voiceFailure();
 }
 
 function statusFailure(status: number): VoiceCallError {
@@ -183,6 +241,7 @@ export function makeVoiceAdapters(fetcher: VoiceFetch = fetch) {
     cursor?: string,
   ): Promise<VoiceListVoicesResult> {
     try {
+      if (provider === "xai" || provider === "openrouter") throw voiceFailure("invalid-input");
       if (provider === "openai")
         return { voices: OPENAI_SYNTHESIS_VOICES.map((id) => ({ id, name: id })) };
       if (provider === "elevenlabs") {
@@ -236,7 +295,14 @@ export function makeVoiceAdapters(fetcher: VoiceFetch = fetch) {
     signal: AbortSignal,
   ): Promise<void> {
     try {
-      if (!isVoiceId(voice) || voice === "." || voice === "..") throw voiceFailure("invalid-voice");
+      if (
+        !isVoiceId(voice) ||
+        voice === "." ||
+        voice === ".." ||
+        provider === "xai" ||
+        provider === "openrouter"
+      )
+        throw voiceFailure("invalid-voice");
       if (provider === "openai") {
         if (!OPENAI_SYNTHESIS_VOICES.some((v) => v === voice)) throw voiceFailure("invalid-voice");
         return;
@@ -263,8 +329,37 @@ export function makeVoiceAdapters(fetcher: VoiceFetch = fetch) {
       throw failure.reason === "upstream-failed" ? voiceFailure("invalid-voice") : failure;
     }
   }
+  /** Grok Voice Transcribe. Fields precede `file`; no language, so mixed speech auto-detects. */
+  async function transcribeXai(
+    key: string,
+    file: Blob,
+    fileName: string,
+    signal: AbortSignal,
+  ): Promise<{ readonly text: string }> {
+    try {
+      signal.throwIfAborted();
+      const form = new FormData();
+      form.set("model", XAI_TRANSCRIPTION_MODEL);
+      form.set("file", file, fileName);
+      const response = await fetcher(`${origins.xai}/v1/stt`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${key}` },
+        body: form,
+        signal: AbortSignal.any([signal, AbortSignal.timeout(60_000)]),
+        redirect: "error",
+      }).catch(() => {
+        throw voiceFailure("network");
+      });
+      if (!response.ok) throw await xaiTranscriptionFailure(response);
+      const bytes = await readVoiceResponse(response, 1024 * 1024);
+      signal.throwIfAborted();
+      return decodeTranscript(JSON.parse(new TextDecoder().decode(bytes)));
+    } catch (cause) {
+      throw classifyVoiceFailure(cause, signal);
+    }
+  }
   async function transcribe(
-    provider: Exclude<VoiceApiProvider, "fish">,
+    provider: VoiceTranscriptionProvider,
     key: string,
     input: VoiceTranscribeInput,
     signal: AbortSignal,
@@ -285,13 +380,18 @@ export function makeVoiceAdapters(fetcher: VoiceFetch = fetch) {
       "audio/mp4": "mp4",
       "audio/ogg": "ogg",
     }[input.mimeType];
+    const file = new Blob([audio], { type: input.mimeType });
+    if (provider === "xai") return transcribeXai(key, file, `audio.${extension}`, signal);
     const form = new FormData();
-    form.set("file", new Blob([audio], { type: input.mimeType }), `audio.${extension}`);
+    form.set("file", file, `audio.${extension}`);
     form.set(
       provider === "elevenlabs" ? "model_id" : "model",
-      { openai: "gpt-4o-mini-transcribe", elevenlabs: "scribe_v2", cartesia: "ink-whisper" }[
-        provider
-      ],
+      {
+        openai: "gpt-4o-mini-transcribe",
+        elevenlabs: "scribe_v2",
+        cartesia: "ink-whisper",
+        openrouter: OPENROUTER_TRANSCRIPTION_MODEL,
+      }[provider],
     );
     if (provider === "elevenlabs") {
       form.set("tag_audio_events", "false");
@@ -306,6 +406,8 @@ export function makeVoiceAdapters(fetcher: VoiceFetch = fetch) {
             openai: "/v1/audio/transcriptions",
             elevenlabs: "/v1/speech-to-text",
             cartesia: "/stt",
+            // OpenRouter takes OpenAI's multipart form at the same path.
+            openrouter: "/v1/audio/transcriptions",
           }[provider],
           signal,
           form,
@@ -316,7 +418,7 @@ export function makeVoiceAdapters(fetcher: VoiceFetch = fetch) {
     }
   }
   async function synthesize(
-    provider: VoiceApiProvider,
+    provider: VoiceSynthesisProvider,
     key: string,
     voice: string,
     text: string,
@@ -400,7 +502,10 @@ export function makeVoiceAdapters(fetcher: VoiceFetch = fetch) {
     return answer;
   }
   async function test(provider: VoiceApiProvider, key: string, signal: AbortSignal) {
-    if (provider === "openai") await request(provider, key, "/v1/models", signal);
+    if (provider === "openai" || provider === "xai")
+      await request(provider, key, "/v1/models", signal);
+    // OpenRouter lists models without a key; its key endpoint checks the key.
+    else if (provider === "openrouter") await request(provider, key, "/v1/key", signal);
     else await listVoices(provider, key, signal);
   }
   return { listVoices, validateVoice, transcribe, synthesize, negotiate, test };

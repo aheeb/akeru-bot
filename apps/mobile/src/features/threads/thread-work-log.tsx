@@ -2,33 +2,20 @@ import { useMobileI18n } from "../../lib/i18n";
 import * as Haptics from "expo-haptics";
 import { memo } from "react";
 import { type AppSymbolName, SymbolView } from "../../components/AppSymbol";
-import { LayoutAnimation, Pressable, ScrollView, View } from "react-native";
+import { Pressable, ScrollView, View } from "react-native";
 
 import { AppText as Text } from "../../components/AppText";
-import { scaledTypographyLineHeight } from "../../lib/appearancePreferences";
 import { cn } from "../../lib/cn";
 import type { ThreadFeedActivity } from "../../lib/threadActivity";
-import { MOBILE_TYPOGRAPHY } from "../../lib/typography";
 import { useThemeColor } from "../../lib/useThemeColor";
 import Animated, { FadeIn } from "react-native-reanimated";
+import { visibleWorkLogActivities } from "./thread-feed-item-size";
 
-const WORK_LOG_LAYOUT_ANIMATION = {
-  duration: 180,
-  create: {
-    type: LayoutAnimation.Types.easeInEaseOut,
-    property: LayoutAnimation.Properties.opacity,
-  },
-  update: { type: LayoutAnimation.Types.easeInEaseOut },
-  delete: {
-    type: LayoutAnimation.Types.easeInEaseOut,
-    property: LayoutAnimation.Properties.opacity,
-  },
-} as const;
-
-function triggerDisclosureFeedback() {
-  LayoutAnimation.configureNext(WORK_LOG_LAYOUT_ANIMATION);
-  void Haptics.selectionAsync();
-}
+// Opacity only. The feed row resizes at once and MVCP restores the toggled
+// row in the same frame; a layout animation here would slide every row the
+// list positions absolutely and then lurch when the correction lands.
+const WORK_LOG_DETAIL_ENTERING = FadeIn.duration(140);
+const WORK_LOG_ROW_ENTERING = FadeIn.duration(200);
 
 function stripShellWrapper(value: string): string {
   const trimmed = value.trim();
@@ -74,61 +61,20 @@ function workRowSymbolName(icon: ThreadFeedActivity["icon"]): AppSymbolName {
   }
 }
 
-// Entering fades only for rows created moments ago: rows remount whenever the
-// list scrolls them back into view, and old rows must not replay an entrance.
-const FRESH_ROW_WINDOW_MS = 3_000;
-function isFreshRow(createdAt: string): boolean {
-  const timestamp = Date.parse(createdAt);
-  return Number.isFinite(timestamp) && Date.now() - timestamp < FRESH_ROW_WINDOW_MS;
-}
-
-// Tool-like activities with a neutral status carry no signal worth a row.
-export function visibleWorkLogActivities(
-  activities: ReadonlyArray<ThreadFeedActivity>,
-): ReadonlyArray<ThreadFeedActivity> {
-  return activities.filter((activity) => !(activity.toolLike && activity.status === "neutral"));
-}
-
-// Pre-measurement heights for the feed's getFixedItemSize. Collapsed work-log
-// rows are single-line (numberOfLines={1}) inside a min-height that stays
-// taller than the text at every supported base font size (text-xs reaches
-// 23px at the 22pt maximum, under the 32px min-h-8), so row height is
-// deterministic. The "work log" label has no such clamp — its height follows
-// the scaled text-2xs line height. Values mirror the classNames below — keep
-// them in sync; a mismatch only costs a one-time correction on measure.
-const WORK_ROW_HEIGHT = 32; // min-h-8
-const WORK_ROW_GAP = 1; // gap-px
-const WORK_LOG_HEADER_PADDING = 2; // pb-0.5 under the "work log" label
-const WORK_LOG_BOTTOM_MARGIN = 4; // mb-1
-
-export const WORK_GROUP_TOGGLE_HEIGHT = 36; // min-h-8 (32) + mb-1 (4)
-
-export function collapsedWorkLogHeight(
-  activities: ReadonlyArray<ThreadFeedActivity>,
-  baseFontSize: number,
-): number {
-  const rows = visibleWorkLogActivities(activities);
-  if (rows.length === 0) {
-    return 0;
-  }
-  const onlyToolRows = rows.every((row) => row.toolLike);
-  const headerHeight =
-    scaledTypographyLineHeight(MOBILE_TYPOGRAPHY.caption, baseFontSize) + WORK_LOG_HEADER_PADDING;
-  return (
-    WORK_LOG_BOTTOM_MARGIN +
-    (onlyToolRows ? 0 : headerHeight) +
-    rows.length * WORK_ROW_HEIGHT +
-    (rows.length - 1) * WORK_ROW_GAP
-  );
-}
+// Row heights for the feed's getFixedItemSize live in thread-feed-item-size.ts
+// and mirror the classNames below; keep them in sync.
 
 type ThreadWorkLogProps = {
   readonly activities: ReadonlyArray<ThreadFeedActivity>;
+  /** The feed row holding this log; a toggle keeps that row still while the list re-lays out. */
+  readonly anchorKey: string;
   readonly copiedRowId: string | null;
   readonly expandedRows: Readonly<Record<string, boolean>>;
   readonly iconSubtleColor: import("react-native").ColorValue;
   readonly onCopyRow: (rowId: string, value: string) => void;
-  readonly onToggleRow: (rowId: string) => void;
+  readonly onToggleRow: (rowId: string, anchorKey: string) => void;
+  /** True once for a row born after the feed opened; remounts and history never fade in. */
+  readonly claimEntrance: (id: string, createdAt: string) => boolean;
 };
 
 /**
@@ -141,6 +87,8 @@ export function threadWorkLogPropsEqual(
 ): boolean {
   if (
     previous.activities !== next.activities ||
+    previous.anchorKey !== next.anchorKey ||
+    previous.claimEntrance !== next.claimEntrance ||
     previous.iconSubtleColor !== next.iconSubtleColor ||
     previous.onCopyRow !== next.onCopyRow ||
     previous.onToggleRow !== next.onToggleRow
@@ -188,7 +136,9 @@ export const ThreadWorkLog = memo(function ThreadWorkLog(props: ThreadWorkLogPro
           return (
             <Animated.View
               key={row.id}
-              {...(isFreshRow(row.createdAt) ? { entering: FadeIn.duration(200) } : {})}
+              {...(props.claimEntrance(row.id, row.createdAt)
+                ? { entering: WORK_LOG_ROW_ENTERING }
+                : {})}
             >
               <Pressable
                 accessibilityRole={canExpand ? "button" : undefined}
@@ -202,8 +152,8 @@ export const ThreadWorkLog = memo(function ThreadWorkLog(props: ThreadWorkLogPro
                 hitSlop={4}
                 onPress={() => {
                   if (canExpand) {
-                    triggerDisclosureFeedback();
-                    props.onToggleRow(row.id);
+                    void Haptics.selectionAsync();
+                    props.onToggleRow(row.id, props.anchorKey);
                   }
                 }}
                 onLongPress={() => props.onCopyRow(row.id, row.getCopyText())}
@@ -278,7 +228,10 @@ export const ThreadWorkLog = memo(function ThreadWorkLog(props: ThreadWorkLogPro
               </Pressable>
 
               {fullDetail ? (
-                <View className="ml-7 border-l border-neutral-300/60 pb-1 pl-3 pt-0.5 dark:border-white/[0.12]">
+                <Animated.View
+                  entering={WORK_LOG_DETAIL_ENTERING}
+                  className="ml-7 border-l border-neutral-300/60 pb-1 pl-3 pt-0.5 dark:border-white/[0.12]"
+                >
                   <ScrollView
                     nestedScrollEnabled
                     directionalLockEnabled
@@ -293,7 +246,7 @@ export const ThreadWorkLog = memo(function ThreadWorkLog(props: ThreadWorkLogPro
                       {fullDetail}
                     </Text>
                   </ScrollView>
-                </View>
+                </Animated.View>
               ) : null}
             </Animated.View>
           );

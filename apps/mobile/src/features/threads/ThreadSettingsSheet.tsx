@@ -66,7 +66,17 @@ import {
 } from "./thread-settings-sheet-state";
 import { resolveBotUsageCapForProvider } from "./botStepUsage";
 import { ThreadMemoryScreen } from "./ThreadMemoryScreen";
-import { ThreadRoutinesScreen } from "./ThreadRoutinesScreen";
+import {
+  type ThreadSettingsPickerPresentation,
+  ThreadSettingsPickerPresentationContext,
+  useThreadSettingsPickerPresentation,
+} from "./threadSettingsPresentation";
+import {
+  type RoutineRouteParams,
+  ThreadRoutineDetailScreen,
+  ThreadRoutineEditScreen,
+  ThreadRoutinesScreen,
+} from "./ThreadRoutinesScreen";
 
 /**
  * Everyday harnesses start expanded; every other provider (OpenRouter catalogs
@@ -320,6 +330,7 @@ type ThreadSettingsSessionProps = {
     readonly environmentId: EnvironmentId;
     readonly botId: string;
     readonly botName?: string;
+    readonly threadId?: ThreadId;
   };
   /** Deletes the chat's bot. Resolves false when the server refuses. */
   /** Resolves to null on success, or the reason the delete failed. */
@@ -803,24 +814,18 @@ function ThreadSettingsOptionsItem(props: {
         })}
         <Animated.View layout={THREAD_SETTINGS_OPTIONS_LAYOUT_TRANSITION}>
           <DisclosureRow
-            isLast={
-              session.botUsageCapInput === undefined &&
-              !session.memoryThreadRef &&
-              !session.routinesRef
-            }
-            label={t("Runtime")}
-            value={
-              RUNTIME_MODE_CHOICES.find((choice) => choice.mode === session.runtimeMode)?.label
-            }
+            isLast={!session.memoryThreadRef && !session.routinesRef}
+            label={t("Approvals")}
+            value={runtimeChoiceText(session.runtimeMode, t).label}
             onPress={() => props.onOpenSubmenu({ kind: "runtime" })}
           />
         </Animated.View>
         {session.memoryThreadRef ? (
           <Animated.View layout={THREAD_SETTINGS_OPTIONS_LAYOUT_TRANSITION}>
             <DisclosureRow
-              isLast={session.botUsageCapInput === undefined && !session.routinesRef}
+              isLast={!session.routinesRef}
               label={t("Memory")}
-              value={t("Markdown and observations")}
+              value={undefined}
               onPress={() => props.onOpenSubmenu({ kind: "memory" })}
             />
           </Animated.View>
@@ -828,35 +833,12 @@ function ThreadSettingsOptionsItem(props: {
         {session.routinesRef ? (
           <Animated.View layout={THREAD_SETTINGS_OPTIONS_LAYOUT_TRANSITION}>
             <DisclosureRow
-              isLast={session.botUsageCapInput === undefined}
+              isLast
               label={t("Routines")}
               value={session.routinesRef.botName}
               onPress={() => props.onOpenSubmenu({ kind: "routines" })}
             />
           </Animated.View>
-        ) : null}
-        {session.botUsageCapInput !== undefined && session.botUsageCapAvailable ? (
-          <View className="min-h-14 flex-row items-center gap-3 bg-card px-4 py-2">
-            <Text className="text-sm font-t3-medium text-foreground">{t("Token hard stop")}</Text>
-            <TextInput
-              accessibilityLabel={t("Token hard stop")}
-              className="min-w-24 flex-1 text-right text-base tabular-nums text-foreground"
-              inputMode="numeric"
-              keyboardType="number-pad"
-              onChangeText={session.setBotUsageCapInput}
-              placeholder={t("No limit")}
-              placeholderTextColorClassName="accent-placeholder"
-              returnKeyType="done"
-              value={session.botUsageCapInput}
-            />
-          </View>
-        ) : session.botUsageCapInput !== undefined ? (
-          <View className="min-h-14 flex-row items-center justify-between gap-3 bg-card px-4 py-2">
-            <Text className="text-sm font-t3-medium text-foreground">{t("Token hard stop")}</Text>
-            <Text className="text-sm text-foreground-muted">
-              {t("Unavailable for this provider")}
-            </Text>
-          </View>
         ) : null}
       </Animated.View>
       {session.canDelegate ? null : (
@@ -864,25 +846,58 @@ function ThreadSettingsOptionsItem(props: {
           accessibilityRole="text"
           className="px-5 pt-2 text-xs leading-4 text-foreground-muted"
         >
-          {t("This bot's provider cannot hand off work.")}{" "}
-          {t("It cannot send work to other bots or receive work from them.")}
+          {session.routinesRef?.botName
+            ? t("{name} can't pass work to other bots or take work from them.", {
+                name: session.routinesRef.botName,
+              })
+            : t("This model can't pass work to other bots or take work from them.")}
         </Text>
       )}
 
       <DeleteBotSection />
 
-      {Platform.OS !== "ios" && session.hasLegacyModels ? (
+      {/* Rarely needed controls sit last, under Advanced. */}
+      {session.botUsageCapInput !== undefined || session.hasLegacyModels ? (
         <>
           <Text className="px-5 pb-2 pt-7 text-sm font-t3-medium text-foreground-muted">
-            {t("Catalog")}
+            {t("Advanced")}
           </Text>
           <View className="mx-4 overflow-hidden rounded-2xl bg-card">
-            <SwitchRow
-              isLast
-              label={t("Legacy models")}
-              onValueChange={session.setShowLegacy}
-              value={session.showLegacy}
-            />
+            {session.botUsageCapInput !== undefined && session.botUsageCapAvailable ? (
+              <View className="min-h-14 flex-row items-center gap-3 bg-card px-4 py-2">
+                <Text className="text-sm font-t3-medium text-foreground">
+                  {t("Token hard stop")}
+                </Text>
+                <TextInput
+                  accessibilityLabel={t("Token hard stop")}
+                  className="min-w-24 flex-1 text-right text-base tabular-nums text-foreground"
+                  inputMode="numeric"
+                  keyboardType="number-pad"
+                  onChangeText={session.setBotUsageCapInput}
+                  placeholder={t("No limit")}
+                  placeholderTextColorClassName="accent-placeholder"
+                  returnKeyType="done"
+                  value={session.botUsageCapInput}
+                />
+              </View>
+            ) : session.botUsageCapInput !== undefined ? (
+              <View className="min-h-14 flex-row items-center justify-between gap-3 bg-card px-4 py-2">
+                <Text className="text-sm font-t3-medium text-foreground">
+                  {t("Token hard stop")}
+                </Text>
+                <Text className="text-sm text-foreground-muted">
+                  {t("Not available for this model")}
+                </Text>
+              </View>
+            ) : null}
+            {session.hasLegacyModels ? (
+              <SwitchRow
+                isLast
+                label={t("Legacy models")}
+                onValueChange={session.setShowLegacy}
+                value={session.showLegacy}
+              />
+            ) : null}
           </View>
         </>
       ) : null}
@@ -935,7 +950,7 @@ function DeleteBotSection() {
           onPress={confirmDelete}
           className="min-h-11 flex-row items-center bg-card px-4 py-2 active:bg-subtle"
         >
-          <Text className="text-sm font-t3-medium text-danger">
+          <Text className="text-sm font-t3-medium text-danger-foreground">
             {deleting ? t("Deleting…") : t("Delete bot")}
           </Text>
         </Pressable>
@@ -1055,11 +1070,41 @@ function ThreadSettingsMainContent(props: {
   );
 }
 
+/** A permission mode's label and description in the app language. */
+function runtimeChoiceText(
+  mode: RuntimeMode,
+  t: ReturnType<typeof useMobileI18n>["t"],
+): { readonly label: string; readonly description: string } {
+  switch (mode) {
+    case "approval-required":
+      return {
+        label: t("Ask me first"),
+        description: t("Asks before it changes anything on your computer."),
+      };
+    case "auto-accept-edits":
+      return {
+        label: t("Allow file edits"),
+        description: t("Changes files without asking. Asks before anything else."),
+      };
+    case "auto":
+      return {
+        label: t("Ask for risky actions"),
+        description: t("Does safe things on its own and asks before risky ones."),
+      };
+    case "full-access":
+      return {
+        label: t("Do it without asking"),
+        description: t("Does everything on your computer without asking."),
+      };
+  }
+}
+
 /** Compact choice page pushed by the picker navigator. */
 function ThreadSettingsChoiceContent(props: {
   readonly submenu: ThreadSettingsSubmenuPage;
   readonly onSelected: () => void;
 }) {
+  const { t } = useMobileI18n();
   const insets = useSafeAreaInsets();
   const session = useThreadSettingsSession();
   const descriptorId = props.submenu.kind === "descriptor" ? props.submenu.id : null;
@@ -1076,8 +1121,7 @@ function ThreadSettingsChoiceContent(props: {
       ? {
           rows: RUNTIME_MODE_CHOICES.map((choice) => ({
             id: choice.mode,
-            label: choice.label,
-            description: choice.description,
+            ...runtimeChoiceText(choice.mode, t),
             selected: choice.mode === session.runtimeMode,
             onPress: () => {
               void Haptics.selectionAsync();
@@ -1141,25 +1185,11 @@ type ThreadSettingsPickerStackParams = {
     readonly threadId: ThreadId;
   };
   ThreadSettingsRoutines: NonNullable<ThreadSettingsSessionProps["routinesRef"]>;
-};
-
-type ThreadSettingsPickerPresentation = {
-  readonly onClose: () => void;
+  ThreadSettingsRoutineDetail: RoutineRouteParams["ThreadSettingsRoutineDetail"];
+  ThreadSettingsRoutineEdit: RoutineRouteParams["ThreadSettingsRoutineEdit"];
 };
 
 const ThreadSettingsPickerStack = createNativeStackNavigator<ThreadSettingsPickerStackParams>();
-const ThreadSettingsPickerPresentationContext =
-  createContext<ThreadSettingsPickerPresentation | null>(null);
-
-function useThreadSettingsPickerPresentation() {
-  const value = use(ThreadSettingsPickerPresentationContext);
-  if (!value) {
-    throw new Error(
-      "useThreadSettingsPickerPresentation must be used inside ThreadSettingsPickerNavigator.",
-    );
-  }
-  return value;
-}
 
 function ThreadSettingsModelsScreen() {
   const { t } = useMobileI18n();
@@ -1167,7 +1197,11 @@ function ThreadSettingsModelsScreen() {
   const presentation = useThreadSettingsPickerPresentation();
   const navigation = useNavigation<NativeStackNavigationProp<ThreadSettingsPickerStackParams>>();
   const usesNativeMailSearchToolbar = Platform.OS === "ios" && NATIVE_MAIL_SEARCH_TOOLBAR_SUPPORTED;
-  const hasCustomCatalogFilter = session.providerFilter !== null || session.showLegacy;
+  // An existing chat lists only its own provider's models, so the provider
+  // filter appears only where there is more than one provider to pick from.
+  // Legacy models live in the Advanced section.
+  const showsProviderFilter = session.providerGroups.length > 1;
+  const hasCustomCatalogFilter = session.providerFilter !== null;
   const [saving, setSaving] = useState(false);
   const hasPendingChanges = session.pendingModel !== null || session.botUsageCapDirty;
   const commitAndClose = useCallback(async () => {
@@ -1205,16 +1239,6 @@ function ThreadSettingsModelsScreen() {
             })),
           ],
         },
-        ...(session.hasLegacyModels
-          ? [
-              {
-                type: "action" as const,
-                title: t("Show legacy models"),
-                state: session.showLegacy ? ("on" as const) : ("off" as const),
-                onPress: () => session.setShowLegacy(!session.showLegacy),
-              },
-            ]
-          : []),
       ],
     }),
     [session, t],
@@ -1240,19 +1264,22 @@ function ThreadSettingsModelsScreen() {
         optionsVersion={[
           session.providerFilter,
           session.providerGroups.map((group) => group.providerKey),
-          session.showLegacy,
         ]}
         options={{
           unstable_headerToolbarItems: usesNativeMailSearchToolbar
             ? () => [
                 createNativeMailSearchToolbarItem({
-                  filterButtonId: "thread-settings-model-filter",
-                  filterMenu,
-                  filterSystemImageName: hasCustomCatalogFilter
-                    ? "line.3.horizontal.decrease.circle.fill"
-                    : "line.3.horizontal.decrease",
+                  ...(showsProviderFilter
+                    ? {
+                        filterButtonId: "thread-settings-model-filter",
+                        filterMenu,
+                        filterSystemImageName: hasCustomCatalogFilter
+                          ? "line.3.horizontal.decrease.circle.fill"
+                          : "line.3.horizontal.decrease",
+                      }
+                    : {}),
                   onSearchTextChange: session.setSearchQuery,
-                  placeholder: "Find a model",
+                  placeholder: t("Find a model"),
                   searchTextChangeId: "thread-settings-model-search-text",
                   showsSearchDismissButton: true,
                 }),
@@ -1267,7 +1294,7 @@ function ThreadSettingsModelsScreen() {
                   obscureBackground: false,
                   onCancelButtonPress: () => session.setSearchQuery(""),
                   onChangeText: (event) => session.setSearchQuery(event.nativeEvent.text),
-                  placeholder: "Find a model",
+                  placeholder: t("Find a model"),
                 }
               : undefined,
         }}
@@ -1288,7 +1315,7 @@ function ThreadSettingsModelsScreen() {
           }
           const title =
             submenu.kind === "runtime"
-              ? "Runtime"
+              ? t("Approvals")
               : (session.displayedDescriptors.find(
                   (descriptor) => descriptor.type === "select" && descriptor.id === submenu.id,
                 )?.label ?? "Option");
@@ -1310,7 +1337,7 @@ function ThreadSettingsModelsScreen() {
           onPress={() => void commitAndClose()}
         />
       </NativeHeaderToolbar>
-      {Platform.OS === "ios" && !usesNativeMailSearchToolbar ? (
+      {Platform.OS === "ios" && !usesNativeMailSearchToolbar && showsProviderFilter ? (
         <NativeHeaderToolbar placement="bottom">
           <NativeHeaderToolbar.Menu
             accessibilityLabel={t("Filter models")}
@@ -1340,14 +1367,6 @@ function ThreadSettingsModelsScreen() {
                 </NativeHeaderToolbar.MenuAction>
               ))}
             </NativeHeaderToolbar.Menu>
-            {session.hasLegacyModels ? (
-              <NativeHeaderToolbar.MenuAction
-                isOn={session.showLegacy}
-                onPress={() => session.setShowLegacy(!session.showLegacy)}
-              >
-                {t("Show legacy models")}
-              </NativeHeaderToolbar.MenuAction>
-            ) : null}
           </NativeHeaderToolbar.Menu>
         </NativeHeaderToolbar>
       ) : null}
@@ -1417,6 +1436,16 @@ function ThreadSettingsPickerNavigator(props: ThreadSettingsPickerPresentation) 
           name="ThreadSettingsRoutines"
           component={ThreadRoutinesScreen}
           options={{ title: t("Routines") }}
+        />
+        <ThreadSettingsPickerStack.Screen
+          name="ThreadSettingsRoutineDetail"
+          component={ThreadRoutineDetailScreen}
+          options={{ title: t("Routine") }}
+        />
+        <ThreadSettingsPickerStack.Screen
+          name="ThreadSettingsRoutineEdit"
+          component={ThreadRoutineEditScreen}
+          options={{ title: t("Edit routine") }}
         />
         <ThreadSettingsPickerStack.Screen
           name="ThreadSettingsChoice"

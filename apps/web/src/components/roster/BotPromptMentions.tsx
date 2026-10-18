@@ -1,6 +1,6 @@
 import type { EnvironmentId } from "@akeru/contracts";
 import { rankComposerThreadMentions } from "@akeru/shared/composerThreadMentions";
-import { AtSignIcon, FileIcon, GlobeIcon, MessageSquareIcon, XIcon } from "lucide-react";
+import { AtSignIcon, GlobeIcon, MessageSquareIcon, XIcon } from "lucide-react";
 import {
   type KeyboardEvent,
   type Ref,
@@ -14,7 +14,7 @@ import { useEnvironmentSettings } from "../../hooks/useSettings";
 import { useI18n } from "../../i18n";
 import { cn } from "../../lib/utils";
 import { useThreadShells } from "../../state/entities";
-import { useComposerPathSearch, useThreadSearch } from "../../state/queries";
+import { useThreadSearch } from "../../state/queries";
 import {
   CHAT_INLINE_CHIP_LABEL_CLASS_NAME,
   COMPOSER_INLINE_CHIP_CLASS_NAME,
@@ -29,18 +29,13 @@ import {
   botPromptMentionChips,
   botPromptThreadQuery,
   buildBotPromptMentionItems,
-  isBotPromptThreadQuery,
 } from "./botPromptMentions.logic";
 
-/**
- * Where `@browser`, `@chat:`, and file mentions resolve: the chat's environment,
- * its project, and the project folder searched for files.
- */
+/** Where `@browser` and `@chat:` mentions resolve: the chat's environment and its project. */
 export interface BotPromptMentionScope {
   readonly environmentId: EnvironmentId;
   readonly threadId: string | null;
   readonly projectId: string | null;
-  readonly cwd: string | null;
 }
 
 export interface BotPromptMentionMenuHandle {
@@ -59,15 +54,13 @@ export function useBotPromptMentionScope(input: {
     | null
     | undefined;
   readonly projectId: string | null | undefined;
-  readonly cwd: string | null | undefined;
 }): BotPromptMentionScope | null {
   const environmentId = input.threadRef?.environmentId ?? input.environmentId;
   const threadId = input.threadRef?.threadId ?? null;
   const projectId = input.projectId ?? null;
-  const cwd = input.cwd ?? null;
   return useMemo(
-    () => (environmentId ? { environmentId, threadId, projectId, cwd } : null),
-    [cwd, environmentId, projectId, threadId],
+    () => (environmentId ? { environmentId, threadId, projectId } : null),
+    [environmentId, projectId, threadId],
   );
 }
 
@@ -102,8 +95,8 @@ export function BotPromptMentionMenu({
   onActiveOptionChange: (optionId: string | null) => void;
 }) {
   const { t } = useI18n();
-  const mentionKindDescription: Record<Exclude<BotPromptMentionItem["kind"], "path">, string> = {
-    browser: t("Preview browser"),
+  const mentionKindDescription: Record<BotPromptMentionItem["kind"], string> = {
+    browser: t("Web browser"),
     bot: t("Bot"),
     thread: t("Chat"),
   };
@@ -131,20 +124,12 @@ export function BotPromptMentionMenu({
       },
     );
   }, [scope, search.matches, shells, threadQuery]);
-  // `@chat:` names a chat outright; any other query may also be a workspace path.
-  const searchesPaths = scope !== null && !isBotPromptThreadQuery(trigger.query);
-  const pathSearch = useComposerPathSearch({
-    environmentId: scope?.environmentId ?? null,
-    cwd: searchesPaths ? scope.cwd : null,
-    query: searchesPaths ? trigger.query : null,
-  });
   const items = buildBotPromptMentionItems({
     query: trigger.query,
     browserAvailable: scope !== null && browserAccess,
     browserLabel: t("Browser"),
     bots,
     threads,
-    paths: pathSearch.entries,
   });
   const [active, setActive] = useState({ query: trigger.query, index: 0 });
   const activeIndex =
@@ -200,9 +185,7 @@ export function BotPromptMentionMenu({
             ? GlobeIcon
             : item.kind === "bot"
               ? AtSignIcon
-              : item.kind === "path"
-                ? FileIcon
-                : MessageSquareIcon;
+              : MessageSquareIcon;
         return (
           <div
             key={item.key}
@@ -225,13 +208,11 @@ export function BotPromptMentionMenu({
               {item.kind === "browser" ? t("Browser") : item.label}
             </span>
             <span className="min-w-0 shrink truncate text-xs text-muted-foreground">
-              {item.kind === "path"
-                ? item.directory
-                : item.kind === "bot" && !item.canTakeWork
-                  ? [item.detail, t("Cannot take handed-off work")].filter(Boolean).join(", ")
-                  : item.kind === "bot" && item.detail !== null
-                    ? item.detail
-                    : mentionKindDescription[item.kind]}
+              {item.kind === "bot" && !item.canTakeWork
+                ? [item.detail, t("Cannot take handed-off work")].filter(Boolean).join(", ")
+                : item.kind === "bot" && item.detail !== null
+                  ? item.detail
+                  : mentionKindDescription[item.kind]}
             </span>
           </div>
         );

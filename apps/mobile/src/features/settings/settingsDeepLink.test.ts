@@ -4,15 +4,18 @@ import { describe, expect, it } from "vite-plus/test";
 import { resolveMobileSettingsDestination } from "./settingsDeepLink";
 
 describe("mobile Settings chat links", () => {
-  it.each(["local-execution", "bot-inbox", "providers", "image-generation"] as const)(
-    "opens the %s health target",
-    (target) => {
-      expect(resolveMobileSettingsDestination(`grokbot://app/v1/settings?id=${target}`)).toEqual({
-        kind: "health",
-        target,
-      });
-    },
-  );
+  it.each([
+    "local-execution",
+    "auto-review",
+    "bot-inbox",
+    "providers",
+    "image-generation",
+  ] as const)("opens the %s health target", (target) => {
+    expect(resolveMobileSettingsDestination(`grokbot://app/v1/settings?id=${target}`)).toEqual({
+      kind: "health",
+      target,
+    });
+  });
 
   it.each([
     ["appearance", "SettingsAppearance"],

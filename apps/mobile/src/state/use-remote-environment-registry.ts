@@ -196,7 +196,7 @@ export function useRemoteConnections() {
         return;
       }
       Alert.alert(
-        t("Remove environment?"),
+        t("Remove computer?"),
         t("Disconnect and forget {label} on this device.", {
           label: environment.environmentLabel,
         }),

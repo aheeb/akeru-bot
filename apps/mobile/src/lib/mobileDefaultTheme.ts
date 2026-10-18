@@ -125,7 +125,7 @@ export const DEFAULT_MOBILE_THEME_VARIABLES = {
     "--color-md-user-fence-bg": "rgba(0, 0, 0, 0.28)",
     "--color-md-user-fence-text": "#ffffff",
     "--color-md-hr": "rgba(255, 255, 255, 0.08)",
-    "--color-user-bubble": "#2c2c2e",
+    "--color-user-bubble": "#3a3a3c",
     "--color-user-bubble-foreground": "#ffffff",
     "--color-user-bubble-foreground-muted": "rgba(255, 255, 255, 0.78)",
     "--color-user-bubble-skill-foreground": "#f0abfc",

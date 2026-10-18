@@ -3,6 +3,7 @@ import {
   AKERU_PRODUCT_FEEDBACK_TOOL_NAME,
   ChatAttachment,
   AkeruCreateRoutineInput,
+  RoutineId,
   RoutineTimeZone,
   ApprovalRequestId,
   type AssistantDeliveryMode,
@@ -27,6 +28,9 @@ import {
   THREAD_SILENT_RUN_CLEARED_ACTIVITY_KIND,
   type ProviderDriverKind,
   type ThreadSilentRunActivityPayload,
+  isQuietRunThreadId,
+  isRoutineRunMessageId,
+  isRoutineSilentReply,
 } from "@akeru/contracts";
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
@@ -149,6 +153,8 @@ const decodeCreateRoutineInput = Schema.decodeUnknownExit(
   Schema.Struct({
     ...AkeruCreateRoutineInput.fields,
     timezone: Schema.optional(RoutineTimeZone),
+    /** Present when the review changes an existing routine. */
+    routineId: Schema.optional(RoutineId),
   }),
   {
     onExcessProperty: "error",
@@ -222,6 +228,56 @@ function maxCheckpointTurnCount(
 
 function truncateDetail(value: string, limit = 180): string {
   return value.length > limit ? `${value.slice(0, limit - 3)}...` : value;
+}
+
+function recordValue(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function sourceSite(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  try {
+    return new URL(value).hostname.replace(/^www\./, "") || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * How a WebSearch tool item reads in the work log, like the legacy providers'
+ * web search items: a web search row titled "Searched the web for “…”" whose
+ * detail lists the sites it found. Other tools keep their own presentation.
+ */
+export function webSearchItemPresentation(
+  event: Extract<ProviderRuntimeEvent, { type: "item.started" | "item.completed" }>,
+):
+  | { readonly itemType: "web_search"; readonly summary?: string; readonly detail?: string }
+  | undefined {
+  if (event.payload.title !== "WebSearch") return undefined;
+  if (event.type === "item.started") return { itemType: "web_search" };
+  const result = recordValue(recordValue(event.payload.data)?.result);
+  if (event.payload.status === "failed" || event.payload.status === "declined") {
+    return { itemType: "web_search", summary: "Web search failed" };
+  }
+  if (result?.status === "unavailable") {
+    return { itemType: "web_search", summary: "Web search unavailable" };
+  }
+  const query = typeof result?.query === "string" ? result.query.trim() : "";
+  const sites = [
+    ...new Set(
+      (Array.isArray(result?.sources) ? result.sources : []).flatMap((source) => {
+        const site = sourceSite(recordValue(source)?.url);
+        return site ? [site] : [];
+      }),
+    ),
+  ];
+  return {
+    itemType: "web_search",
+    summary: query ? `Searched the web for “${truncateDetail(query, 80)}”` : "Searched the web",
+    ...(sites.length > 0 ? { detail: truncateDetail(sites.join(", ")) } : {}),
+  };
 }
 
 function normalizeProposedPlanMarkdown(planMarkdown: string | undefined): string | undefined {
@@ -897,18 +953,20 @@ export function runtimeEventToActivities(
       if (!isToolLifecycleItemType(event.payload.itemType)) {
         return [];
       }
+      const webSearch = webSearchItemPresentation(event);
+      const detail = webSearch?.detail ?? event.payload.detail;
       return [
         {
           id: event.eventId,
           createdAt: event.createdAt,
           tone: "tool",
           kind: "tool.completed",
-          summary: event.payload.title ?? "Tool",
+          summary: webSearch?.summary ?? event.payload.title ?? "Tool",
           payload: {
-            itemType: event.payload.itemType,
+            itemType: webSearch?.itemType ?? event.payload.itemType,
             ...(event.itemId !== undefined ? { toolCallId: event.itemId } : {}),
             ...(event.payload.status ? { status: event.payload.status } : {}),
-            ...(event.payload.detail ? { detail: truncateDetail(event.payload.detail) } : {}),
+            ...(detail ? { detail: truncateDetail(detail) } : {}),
             ...(event.payload.data !== undefined ? { data: event.payload.data } : {}),
             ...(event.payload.agentId ? { agentId: event.payload.agentId } : {}),
             ...(event.payload.parentToolUseId
@@ -933,7 +991,7 @@ export function runtimeEventToActivities(
           kind: "tool.started",
           summary: `${event.payload.title ?? "Tool"} started`,
           payload: {
-            itemType: event.payload.itemType,
+            itemType: webSearchItemPresentation(event)?.itemType ?? event.payload.itemType,
             ...(event.itemId !== undefined ? { toolCallId: event.itemId } : {}),
             ...(event.payload.status ? { status: event.payload.status } : {}),
             ...(event.payload.detail ? { detail: truncateDetail(event.payload.detail) } : {}),
@@ -1124,7 +1182,8 @@ const make = Effect.gen(function* () {
                   summary: `No response from ${providerName}`,
                   payload,
                 });
-                if (botId === null) return;
+                // A quiet run's hidden chat never opens inbox items; its run history shows it.
+                if (botId === null || isQuietRunThreadId(thread.id)) return;
                 const snapshot = yield* projectionSnapshotQuery.getShellSnapshot();
                 const bot = snapshot.bots.find((candidate) => candidate.id === botId);
                 if (!bot) return;
@@ -1351,7 +1410,7 @@ const make = Effect.gen(function* () {
         botName: bot.name,
         taskOrRoutine: thread.title,
         lastFailure: event.payload.detail ?? "This request needs approval.",
-        nextAction: "Open the thread and approve or decline the request.",
+        nextAction: "Open the chat and approve or decline the request.",
       });
     });
   });
@@ -1535,6 +1594,106 @@ const make = Effect.gen(function* () {
 
   const clearAssistantMessageState = (messageId: MessageId) =>
     clearBufferedAssistantText(messageId);
+
+  /** True for a turn a routine run started, whose reply may choose to stay silent. */
+  const isRoutineTurn = (threadId: ThreadId, turnId: TurnId) =>
+    projectionTurnRepository.getByTurnId({ threadId, turnId }).pipe(
+      Effect.map(
+        (turn) =>
+          Option.isSome(turn) &&
+          turn.value.pendingMessageId !== null &&
+          isRoutineRunMessageId(turn.value.pendingMessageId),
+      ),
+      Effect.orElseSucceed(() => false),
+    );
+
+  /**
+   * A routine turn keeps each finished reply buffered until the turn ends,
+   * when {@link routineRepliesToDrop} decides what the chat sees. Returns false
+   * for any other turn, which posts its replies as they finish.
+   */
+  const holdRoutineReply = (input: {
+    threadId: ThreadId;
+    turnId: TurnId | undefined;
+    completionMessageId: MessageId;
+    fallbackText: string | undefined;
+  }) =>
+    Effect.gen(function* () {
+      const { threadId, turnId } = input;
+      if (turnId === undefined || !(yield* isRoutineTurn(threadId, turnId))) return false;
+      const messageId = Option.getOrElse(
+        yield* getActiveAssistantMessageIdForTurn(threadId, turnId),
+        () => input.completionMessageId,
+      );
+      const buffered = Option.getOrElse(
+        yield* Cache.getOption(bufferedAssistantTextByMessageId, messageId),
+        () => "",
+      );
+      if (
+        buffered.length === 0 &&
+        hasRenderableAssistantText(input.fallbackText) &&
+        (yield* getThreadMessageById(threadId, messageId)) === undefined
+      ) {
+        yield* Cache.set(bufferedAssistantTextByMessageId, messageId, input.fallbackText!);
+      }
+      yield* rememberAssistantMessageId(threadId, turnId, messageId);
+      yield* clearAssistantSegmentStateForTurn(threadId, turnId);
+      return true;
+    });
+
+  /**
+   * Posts a routine turn's held replies when the turn ends. When the last
+   * reply is the silent reply, the run stays silent: every held reply goes,
+   * narration included, and so does a turn that left no text. Otherwise only
+   * stray silent replies go. Text the chat already shows stays. Runs before
+   * the turn reads as finished, so the notification carries the reply.
+   */
+  const releaseRoutineReplies = (input: {
+    event: ProviderRuntimeEvent;
+    threadId: ThreadId;
+    turnId: TurnId;
+    createdAt: string;
+  }) =>
+    Effect.gen(function* () {
+      const { threadId, turnId } = input;
+      if (!(yield* isRoutineTurn(threadId, turnId))) return { silent: false };
+      const messageIds = yield* getAssistantMessageIdsForTurn(threadId, turnId);
+      const held = yield* Effect.forEach([...messageIds], (messageId) =>
+        Effect.gen(function* () {
+          const text = Option.getOrElse(
+            yield* Cache.getOption(bufferedAssistantTextByMessageId, messageId),
+            () => "",
+          );
+          const shown = (yield* getThreadMessageById(threadId, messageId)) !== undefined;
+          return { messageId, text, shown };
+        }),
+      );
+      const last = held.findLast((entry) => entry.shown || hasRenderableAssistantText(entry.text));
+      const silent = last === undefined || (!last.shown && isRoutineSilentReply(last.text));
+      yield* Effect.forEach(
+        held,
+        (entry) =>
+          Effect.gen(function* () {
+            if (!entry.shown && (silent || isRoutineSilentReply(entry.text))) {
+              yield* clearAssistantMessageState(entry.messageId);
+            } else {
+              yield* finalizeAssistantMessage({
+                event: input.event,
+                threadId,
+                messageId: entry.messageId,
+                turnId,
+                createdAt: input.createdAt,
+                commandTag: "routine-reply-complete",
+                finalDeltaCommandTag: "routine-reply-delta",
+                hasProjectedMessage: entry.shown,
+              });
+            }
+            yield* forgetAssistantMessageId(threadId, turnId, entry.messageId);
+          }),
+        { concurrency: 1 },
+      );
+      return { silent };
+    });
 
   const flushBufferedAssistantMessage = (input: {
     event: ProviderRuntimeEvent;
@@ -2006,6 +2165,15 @@ const make = Effect.gen(function* () {
       ) {
         clearChannelWaitingRequests(thread.id);
       }
+      const routineTurnEnd =
+        (event.type === "turn.completed" || event.type === "turn.aborted") && eventTurnId
+          ? yield* releaseRoutineReplies({
+              event,
+              threadId: thread.id,
+              turnId: eventTurnId,
+              createdAt: now,
+            })
+          : { silent: false };
       const needsPendingTurnStart =
         event.type === "session.exited" ||
         event.type === "session.started" ||
@@ -2120,7 +2288,9 @@ const make = Effect.gen(function* () {
             return true;
           case "turn.started":
             return !conflictsWithActiveTurn || conflictingTurnStartIsPendingTurnStart;
+          // An aborted turn ends the same way as an interrupted completion.
           case "turn.completed":
+          case "turn.aborted":
             if (conflictsWithActiveTurn || missingTurnForActiveTurn) {
               return false;
             }
@@ -2165,7 +2335,8 @@ const make = Effect.gen(function* () {
         event.type === "session.exited" ||
         event.type === "thread.started" ||
         event.type === "turn.started" ||
-        event.type === "turn.completed"
+        event.type === "turn.completed" ||
+        event.type === "turn.aborted"
       ) {
         const status = (() => {
           switch (event.type) {
@@ -2181,6 +2352,8 @@ const make = Effect.gen(function* () {
               return normalizeRuntimeTurnState(event.payload.state) === "failed"
                 ? "error"
                 : "ready";
+            case "turn.aborted":
+              return "ready";
             case "session.started":
             case "thread.started":
               // Provider thread/session start notifications can arrive during an
@@ -2191,7 +2364,9 @@ const make = Effect.gen(function* () {
         const nextActiveTurnId =
           event.type === "turn.started"
             ? (eventTurnId ?? null)
-            : event.type === "turn.completed" || event.type === "session.exited"
+            : event.type === "turn.completed" ||
+                event.type === "turn.aborted" ||
+                event.type === "session.exited"
               ? null
               : event.type === "session.state.changed" &&
                   !sessionStatusAllowsActiveTurn(
@@ -2391,7 +2566,16 @@ const make = Effect.gen(function* () {
             }
           : undefined;
 
-      if (assistantCompletion) {
+      const heldRoutineReply =
+        assistantCompletion !== undefined &&
+        (yield* holdRoutineReply({
+          threadId: thread.id,
+          turnId: toTurnId(event.turnId),
+          completionMessageId: assistantCompletion.messageId,
+          fallbackText: assistantCompletion.fallbackText,
+        }));
+
+      if (assistantCompletion && !heldRoutineReply) {
         const turnId = toTurnId(event.turnId);
         const activeAssistantMessageId = turnId
           ? yield* getActiveAssistantMessageIdForTurn(thread.id, turnId)
@@ -2470,7 +2654,7 @@ const make = Effect.gen(function* () {
         }
       }
 
-      if (event.type === "turn.completed") {
+      if (event.type === "turn.completed" || event.type === "turn.aborted") {
         const turnId = toTurnId(event.turnId);
         if (turnId) {
           const assistantMessageIds = yield* getAssistantMessageIdsForTurn(thread.id, turnId);
@@ -2509,7 +2693,14 @@ const make = Effect.gen(function* () {
               turnId,
               streamingOnly: false,
             });
-          if (!hasVisibleAssistantReply && !finalizedReplyVisibility.some(Boolean)) {
+          // A stopped turn may end silently, and so may a routine run that chose
+          // to; any other completion owes the user a reply.
+          if (
+            event.type === "turn.completed" &&
+            !(routineTurnEnd.silent && event.payload.state !== "failed") &&
+            !hasVisibleAssistantReply &&
+            !finalizedReplyVisibility.some(Boolean)
+          ) {
             const fallbackText =
               event.payload.state === "failed"
                 ? "I cannot complete the request. Check the error details."

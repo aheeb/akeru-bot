@@ -1,20 +1,10 @@
-import { PLACEHOLDER_THREAD_TITLE, TextGenerationError } from "@akeru/contracts";
+import { PLACEHOLDER_THREAD_TITLE } from "@akeru/contracts";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
-const isTextGenerationError = Schema.is(TextGenerationError);
 const decodeJsonThreadTitle = Schema.decodeOption(
   Schema.fromJsonString(Schema.Struct({ title: Schema.String })),
 );
-
-/** Convert an Effect Schema to a flat JSON Schema object, inlining `$defs` when present. */
-export function toJsonSchemaObject(schema: Schema.Top): unknown {
-  const document = Schema.toJsonSchemaDocument(schema);
-  if (document.definitions && Object.keys(document.definitions).length > 0) {
-    return { ...document.schema, $defs: document.definitions };
-  }
-  return document.schema;
-}
 
 /** Truncate a text section to `maxChars`, appending a `[truncated]` marker when needed. */
 export function limitSection(value: string, maxChars: number): string {
@@ -45,52 +35,4 @@ export function sanitizeThreadTitle(raw: string): string {
   }
 
   return `${normalized.slice(0, 47).trimEnd()}...`;
-}
-
-/** CLI name to human-readable label, e.g. "codex" → "Codex CLI (`codex`)" */
-function cliLabel(cliName: string): string {
-  const capitalized = cliName.charAt(0).toUpperCase() + cliName.slice(1);
-  return `${capitalized} CLI (\`${cliName}\`)`;
-}
-
-/**
- * Normalize an unknown error from a CLI text generation process into a
- * typed `TextGenerationError`. Parameterized by CLI name so both Codex
- * and Claude (and future providers) can share the same logic.
- */
-export function normalizeCliError(
-  cliName: string,
-  operation: string,
-  error: unknown,
-  fallback: string,
-): TextGenerationError {
-  if (isTextGenerationError(error)) {
-    return error;
-  }
-
-  if (error instanceof Error) {
-    const lower = error.message.toLowerCase();
-    if (
-      error.message.includes(`Command not found: ${cliName}`) ||
-      lower.includes(`spawn ${cliName}`) ||
-      lower.includes("enoent")
-    ) {
-      return new TextGenerationError({
-        operation,
-        detail: `${cliLabel(cliName)} is required but not available on PATH.`,
-        cause: error,
-      });
-    }
-    return new TextGenerationError({
-      operation,
-      detail: fallback,
-      cause: error,
-    });
-  }
-
-  return new TextGenerationError({
-    operation,
-    detail: fallback,
-    cause: error,
-  });
 }

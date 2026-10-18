@@ -18,6 +18,7 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
+import { ORPHANED_PROVIDER_SESSION_ERROR } from "../serverRestartMessages.ts";
 import { RoutineRepository, type RoutineClaim, type RoutineRepositoryShape } from "./Repository.ts";
 import { RoutineRuntime } from "./Runtime.ts";
 import { findBlockingDependencyIncident } from "./RuntimeAdapterLive.ts";
@@ -70,6 +71,8 @@ const harness = (
     readonly dispatched?: RoutineDispatchResult;
     readonly signals?: Queue.Queue<string>;
     readonly delegation?: AkeruDelegationRecord;
+    /** Makes `recordQueued` die, the way a refused queue command does. */
+    readonly queueFailure?: boolean;
   } = {},
 ) => {
   const claims = new Map<string, RoutineClaim>();
@@ -77,6 +80,9 @@ const harness = (
   const log: string[] = [];
   const summaries: string[] = [];
   const settledStatuses: string[] = [];
+  const contexts: Array<string | undefined> = [];
+  const failures: string[] = [];
+  const interruptions: boolean[] = [];
   const events = {
     push: (event: string) => {
       log.push(event);
@@ -149,27 +155,38 @@ const harness = (
         events.push("claim-settled");
       }),
     listRecoverable: Effect.succeed(recoverable),
+    countQuietRunsSince: () => Effect.succeed(0),
   } satisfies RoutineRepositoryShape);
   const adapter = RoutineRuntimeAdapter.of({
     isTargetBusy: () => Effect.succeed(targetBusy),
     checkDependencies: () => Effect.succeed(dependencyFailure),
-    recordQueued: () => Effect.sync(() => events.push("queued")),
+    recordQueued: () =>
+      options.queueFailure
+        ? Effect.die(new Error("Routine 'routine-1' is not enabled."))
+        : Effect.sync(() => events.push("queued")),
     recordBlocked: () => Effect.sync(() => events.push("run-blocked")),
     recordCompleted: (_run, _nextRunAt, summary) =>
       Effect.sync(() => {
         summaries.push(summary);
         events.push("completed");
       }),
-    recordFailed: () => Effect.void,
+    recordFailed: (_run, failure) =>
+      Effect.sync(() => {
+        failures.push(failure.reason);
+        interruptions.push(failure.interrupted === true);
+      }),
     recordCanceled: () => Effect.sync(() => events.push("run-canceled")),
+    recordSkipped: (_routine, scheduledFor) =>
+      Effect.sync(() => events.push(`skipped:${scheduledFor}`)),
     cancelDelegatedRun: (run) =>
       Effect.sync(() => events.push(`delegation-canceled:${run.threadRef}`)),
     findDelegatedRunDelegation: () => Effect.succeed(options.delegation ?? null),
     openFailureIncident: () => Effect.sync(() => events.push("incident")),
     resolveFailureIncident: (routineId) =>
       Effect.sync(() => events.push(`incident-resolved:${routineId}`)),
-    dispatchTurn: () =>
+    dispatchTurn: (_routine, _run, context) =>
       Effect.sync(() => {
+        contexts.push(context);
         events.push("turn");
         return options.dispatched ?? { threadRef: ThreadId.make("thread-1") };
       }),
@@ -191,7 +208,7 @@ const harness = (
       ),
     ),
   );
-  return { events: log, summaries, settledStatuses, layer };
+  return { events: log, summaries, settledStatuses, contexts, failures, interruptions, layer };
 };
 
 it.effect("resolves a routine incident when the routine is deleted", () => {
@@ -313,6 +330,30 @@ it.effect("settles a dispatched run from durable terminal state after restart", 
       threadRef: "thread-1",
       terminalState: "completed",
       terminalAt: "2026-08-31T13:05:00.000Z",
+    },
+  ]);
+  return Effect.gen(function* () {
+    const runtime = yield* RoutineRuntime;
+    yield* runtime.recover;
+    assert.deepEqual(test.events, ["completed", "claim-settled"]);
+  }).pipe(Effect.provide(test.layer));
+});
+
+it.effect("completes a chat run whose message another turn answered", () => {
+  const value = routine();
+  const test = harness(value, [
+    {
+      runId: RoutineRunId.make("run-absorbed"),
+      routineId: value.id,
+      trigger: "scheduled",
+      scheduledFor: "2026-08-31T13:00:00.000Z",
+      claimedAt: "2026-08-31T13:00:00.000Z",
+      status: "dispatched",
+      threadRef: "thread-1",
+      terminalState: null,
+      terminalAt: null,
+      sessionState: "ready",
+      absorbedAt: "2026-08-31T13:02:00.000Z",
     },
   ]);
   return Effect.gen(function* () {
@@ -730,5 +771,263 @@ it.effect("settles the claim of a run canceled while its bot work started", () =
       "claim-settled",
     ]);
     assert.deepEqual(test.settledStatuses, ["canceled"]);
+  }).pipe(Effect.provide(test.layer));
+});
+
+it.effect("starts a webhook routine's run with the event in its prompt", () => {
+  const value = routine({ schedule: { kind: "webhook" }, nextRunAt: null });
+  const test = harness(value);
+  const receivedAt = "2026-10-16T09:00:00.000Z";
+  const event = {
+    trigger: "webhook" as const,
+    receivedAt,
+    event: { count: 1 },
+    context: 'Webhook call\n\n{"order": 1}',
+  };
+
+  return Effect.gen(function* () {
+    const runtime = yield* RoutineRuntime;
+    assert.strictEqual(yield* runtime.runTriggered(value.id, event), "started");
+    assert.deepEqual(test.events, [
+      `claimed:webhook:${receivedAt}`,
+      "queued",
+      "turn",
+      "dispatched",
+    ]);
+    assert.deepEqual(test.contexts, [event.context]);
+    // The routine is a webhook routine, so an email event does not fit it.
+    assert.strictEqual(
+      yield* runtime.runTriggered(value.id, { ...event, trigger: "email" }),
+      "skipped",
+    );
+  }).pipe(Effect.provide(test.layer));
+});
+
+it.effect("waits for a busy chat before starting a triggered run", () => {
+  const value = routine({ schedule: { kind: "webhook" }, nextRunAt: null });
+  const test = harness(value, [], null, true);
+
+  return Effect.gen(function* () {
+    const runtime = yield* RoutineRuntime;
+    const outcome = yield* runtime.runTriggered(value.id, {
+      trigger: "webhook",
+      receivedAt: "2026-10-16T09:00:00.000Z",
+      event: { count: 1 },
+      context: "Webhook call",
+    });
+    assert.strictEqual(outcome, "busy");
+    assert.deepEqual(test.events, []);
+  }).pipe(Effect.provide(test.layer));
+});
+
+it.effect(
+  "ends a triggered run that never started before a restart instead of running it blind",
+  () => {
+    const value = routine({ schedule: { kind: "webhook" }, nextRunAt: null });
+    const test = harness(
+      value,
+      [
+        {
+          runId: RoutineRunId.make("routine:routine-1:webhook:2026-10-16T09:00:00.000Z"),
+          routineId: value.id,
+          trigger: "webhook",
+          scheduledFor: "2026-10-16T09:00:00.000Z",
+          claimedAt: "2026-10-16T09:00:00.000Z",
+          status: "claimed",
+        },
+      ],
+      null,
+      false,
+      Stream.empty,
+      "queued",
+    );
+
+    return Effect.gen(function* () {
+      const runtime = yield* RoutineRuntime;
+      yield* runtime.recover;
+      assert.deepEqual(test.events, ["run-canceled", "claim-settled"]);
+      assert.deepEqual(test.settledStatuses, ["canceled"]);
+      assert.deepEqual(test.contexts, []);
+    }).pipe(Effect.provide(test.layer));
+  },
+);
+
+it.effect("fails a quiet run cut off by a restart instead of resuming it", () => {
+  const value = routine({
+    origin: "bot",
+    schedule: { kind: "once", date: "2026-08-31", time: "09:00" },
+  });
+  const test = harness(value, [
+    {
+      runId: RoutineRunId.make("run-quiet"),
+      routineId: value.id,
+      trigger: "scheduled",
+      scheduledFor: "2026-08-31T13:00:00.000Z",
+      claimedAt: "2026-08-31T13:00:00.000Z",
+      status: "dispatched",
+      threadRef: "quiet-thread-abc",
+      terminalState: null,
+      terminalAt: null,
+      sessionState: "running",
+    },
+  ]);
+  return Effect.gen(function* () {
+    const runtime = yield* RoutineRuntime;
+    yield* runtime.recover;
+    assert.deepEqual(test.failures, ["Interrupted by a restart."]);
+    assert.deepEqual(test.settledStatuses, ["failed"]);
+    assert.notInclude(test.events, "turn");
+  }).pipe(Effect.provide(test.layer));
+});
+
+it.effect("skips a check-in slot that went stale instead of running it late", () => {
+  const checkIn = routine({
+    origin: "proactive",
+    schedule: { kind: "interval", everyMinutes: 240, time: "09:00", until: "21:00" },
+    nextRunAt: "2026-08-31T13:00:00.000Z",
+  });
+  const test = harness(checkIn);
+  return Effect.gen(function* () {
+    // 13:00 UTC is the 09:00 New York slot; 90 minutes later it is stale.
+    yield* TestClock.setTime(Date.parse("2026-08-31T14:30:00.000Z"));
+    const runtime = yield* RoutineRuntime;
+    yield* runtime.runDue;
+    // The given-up slot moves the next run on instead of leaving a past time.
+    assert.deepEqual(test.events, ["skipped:2026-08-31T13:00:00.000Z"]);
+    // Within the hour it still runs.
+    yield* TestClock.setTime(Date.parse("2026-08-31T17:20:00.000Z"));
+    yield* runtime.runDue;
+    assert.deepEqual(test.events[1], "claimed:missed:2026-08-31T17:00:00.000Z");
+  }).pipe(Effect.provide(test.layer));
+});
+
+it.effect("moves a next run the schedule no longer has to the next real slot", () => {
+  // Set when open-ended intervals still ran overnight: 00:00 is no slot of 09:00 to midnight.
+  const drinkWater = routine({
+    schedule: { kind: "interval", everyMinutes: 180, time: "09:00" },
+    timezone: "Europe/Paris",
+    nextRunAt: "2026-10-16T22:00:00.000Z",
+  });
+  const test = harness(drinkWater);
+  return Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-10-16T22:05:00.000Z"));
+    const runtime = yield* RoutineRuntime;
+    yield* runtime.runDue;
+    assert.deepEqual(test.events, ["skipped:2026-10-16T19:00:00.000Z"]);
+  }).pipe(Effect.provide(test.layer));
+});
+
+it.effect("keeps a routine on and opens no inbox item when a restart cut its run off", () => {
+  const value = routine();
+  const test = harness(value, [
+    {
+      runId: RoutineRunId.make("run-orphaned"),
+      routineId: value.id,
+      trigger: "scheduled",
+      scheduledFor: "2026-08-31T13:00:00.000Z",
+      claimedAt: "2026-08-31T13:00:00.000Z",
+      status: "dispatched",
+      threadRef: "thread-1",
+      terminalState: null,
+      terminalAt: null,
+      sessionState: "error",
+      sessionUpdatedAt: "2026-08-31T13:01:00.000Z",
+      sessionLastError: ORPHANED_PROVIDER_SESSION_ERROR,
+    },
+  ]);
+  return Effect.gen(function* () {
+    const runtime = yield* RoutineRuntime;
+    yield* runtime.recover;
+    assert.deepEqual(test.failures, ["Interrupted by a restart."]);
+    assert.deepEqual(test.interruptions, [true]);
+    assert.deepEqual(test.settledStatuses, ["failed"]);
+    assert.notInclude(test.events, "incident");
+  }).pipe(Effect.provide(test.layer));
+});
+
+it.effect("cancels a paused routine's leftover scheduled claim instead of running it", () => {
+  const value = routine({ enabled: false, lifecycle: "paused", nextRunAt: null });
+  const test = harness(value, [
+    {
+      runId: RoutineRunId.make("run-leftover"),
+      routineId: value.id,
+      trigger: "scheduled",
+      scheduledFor: "2026-08-31T13:00:00.000Z",
+      claimedAt: "2026-08-31T13:00:00.000Z",
+      status: "claimed",
+    },
+  ]);
+  return Effect.gen(function* () {
+    const runtime = yield* RoutineRuntime;
+    yield* runtime.recover;
+    assert.deepEqual(test.events, ["run-canceled", "claim-settled"]);
+    assert.deepEqual(test.settledStatuses, ["canceled"]);
+  }).pipe(Effect.provide(test.layer));
+});
+
+it.effect("re-runs an undispatched claim only at startup, never from the minute pass", () => {
+  const value = routine({ nextRunAt: "2026-09-01T13:00:00.000Z" });
+  const test = harness(value, [
+    {
+      runId: RoutineRunId.make("run-claimed"),
+      routineId: value.id,
+      trigger: "scheduled",
+      scheduledFor: "2026-08-31T13:00:00.000Z",
+      claimedAt: "2026-08-31T13:00:00.000Z",
+      status: "claimed",
+    },
+  ]);
+  return Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-08-31T20:00:00.000Z"));
+    const runtime = yield* RoutineRuntime;
+    yield* runtime.start;
+    // The fake keeps listing the claim, the way an in-flight claim looks to later passes.
+    yield* TestClock.adjust("3 minutes");
+    assert.equal(test.events.filter((event) => event === "turn").length, 1);
+  }).pipe(Effect.scoped, Effect.provide(test.layer));
+});
+
+it.effect("settles a claim whose queue command was refused and keeps recovering", () => {
+  const value = routine();
+  const test = harness(
+    value,
+    [
+      {
+        runId: RoutineRunId.make("run-refused"),
+        routineId: value.id,
+        trigger: "scheduled",
+        scheduledFor: "2026-08-30T13:00:00.000Z",
+        claimedAt: "2026-08-30T13:00:00.000Z",
+        status: "claimed",
+      },
+      {
+        runId: RoutineRunId.make("run-stopped-later"),
+        routineId: value.id,
+        trigger: "manual",
+        scheduledFor: null,
+        claimedAt: "2026-08-31T13:00:00.000Z",
+        status: "dispatched",
+        threadRef: "thread-1",
+        terminalState: null,
+        terminalAt: null,
+        sessionState: "stopped",
+        sessionUpdatedAt: "2026-08-31T13:01:00.000Z",
+      },
+    ],
+    null,
+    false,
+    Stream.empty,
+    null,
+    { queueFailure: true },
+  );
+  return Effect.gen(function* () {
+    const runtime = yield* RoutineRuntime;
+    yield* runtime.recover;
+    assert.deepEqual(test.settledStatuses, ["failed"]);
+    assert.deepEqual(test.failures, [
+      "The routine run stopped on an unexpected error.",
+      "Routine session ended with state 'stopped'.",
+    ]);
+    assert.include(test.events, "claim-blocked");
   }).pipe(Effect.provide(test.layer));
 });

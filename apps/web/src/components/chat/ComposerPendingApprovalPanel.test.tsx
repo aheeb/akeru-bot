@@ -5,7 +5,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { ComposerPendingApprovalPanel } from "./ComposerPendingApprovalPanel";
 
 describe("ComposerPendingApprovalPanel", () => {
-  it("shows the complete command without a duplicate disclosure", () => {
+  it("titles the approval in plain words and folds the command behind Details", () => {
     const detail = `bun run release -- ${"x".repeat(500)}\nsecond line`;
     const markup = renderToStaticMarkup(
       <ComposerPendingApprovalPanel
@@ -15,58 +15,31 @@ describe("ComposerPendingApprovalPanel", () => {
           createdAt: "2026-07-18T00:00:00.000Z",
           detail,
         }}
+        botName="Ada"
         pendingCount={1}
       />,
     );
 
-    expect(markup).toContain('data-approval-detail="complete"');
-    expect(markup).toContain('aria-label="Command"');
+    expect(markup).toContain("Ada wants to run something on your computer");
     expect(markup).toContain('role="group"');
-    expect(markup).toContain('tabindex="0"');
-    expect(markup).toContain(detail);
-    expect(markup).toContain("max-h-28");
-    expect(markup).toContain("overflow-auto");
-    expect(markup).toContain("whitespace-pre-wrap");
-    expect(markup).toContain("[scrollbar-width:thin]");
-    expect(markup).toContain("[&amp;::-webkit-scrollbar]:h-1.5");
-    expect(markup).toContain("break-words");
-    expect(markup).not.toContain("line-clamp");
-    expect(markup).toContain("min-w-0");
-    expect(markup).not.toContain("Expand");
-    expect(markup).not.toContain("Collapse");
-    expect(markup).not.toContain("<details");
-    expect(markup).not.toContain("Command approval requested");
-  });
-
-  it("drops the expander when a short command has nothing more to show", () => {
-    const markup = renderToStaticMarkup(
-      <ComposerPendingApprovalPanel
-        approval={{
-          requestId: ApprovalRequestId.make("approval-pwd"),
-          requestKind: "command",
-          createdAt: "2026-09-01T00:00:00.000Z",
-          detail: "pwd",
-          args: { command: "pwd" },
-        }}
-        pendingCount={1}
-      />,
-    );
-
-    expect(markup).toContain("pwd");
+    expect(markup).toContain("<details");
+    expect(markup).toContain("<summary");
+    expect(markup).toContain("Details");
+    expect(markup).not.toContain("<details open");
     expect(markup).toContain('data-approval-detail="complete"');
-    expect(markup).not.toContain("Expand");
-    expect(markup).not.toContain("Collapse");
-    expect(markup).not.toContain("<details");
+    expect(markup).toContain(detail);
+    expect(markup).toContain("whitespace-pre-wrap");
+    expect(markup).toContain("break-words");
+    expect(markup).not.toContain("Run this command?");
   });
 
-  it("shows the folder, reason, and effects under the command", () => {
+  it("keeps the folder, reason, and effects with the command", () => {
     const markup = renderToStaticMarkup(
       <ComposerPendingApprovalPanel
         approval={{
           requestId: ApprovalRequestId.make("approval-risky"),
           requestKind: "command",
           createdAt: "2026-09-01T00:00:00.000Z",
-          detail: "cd apps/web && rm -rf dist",
           args: {
             command: "cd apps/web && rm -rf dist",
             cwd: "/tmp/work",
@@ -77,13 +50,48 @@ describe("ComposerPendingApprovalPanel", () => {
       />,
     );
 
-    expect(markup).not.toContain("Expand");
     expect(markup).toContain("Deletes files");
     expect(markup).toContain("/tmp/work");
     expect(markup).toContain("Clear the stale build");
   });
 
-  it("falls back to the approval kind when the provider sends an empty detail", () => {
+  it("names the action and the app instead of the tool", () => {
+    const send = renderToStaticMarkup(
+      <ComposerPendingApprovalPanel
+        approval={{
+          requestId: ApprovalRequestId.make("approval-send"),
+          requestKind: "tool",
+          action: "send",
+          toolName: "gmail_send_message",
+          createdAt: "2026-10-17T00:00:00.000Z",
+          args: { to: "ada@example.com" },
+        }}
+        botName="Ada"
+        pendingCount={1}
+      />,
+    );
+    expect(send).toContain("Ada wants to send a message");
+    expect(send).toContain("gmail_send_message");
+    expect(send).not.toContain("Run this command?");
+
+    const app = renderToStaticMarkup(
+      <ComposerPendingApprovalPanel
+        approval={{
+          requestId: ApprovalRequestId.make("approval-safari"),
+          requestKind: "mcp-elicitation",
+          createdAt: "2026-08-24T00:00:00.000Z",
+          appName: "Safari",
+          detail: "Allow ChatGPT to use Safari?",
+        }}
+        botName="Ada"
+        pendingCount={1}
+      />,
+    );
+    expect(app).toContain("Ada wants to use Safari");
+    expect(app).toContain("Allow ChatGPT to use Safari?");
+  });
+
+  it("shows only the heading when there is nothing more to show", () => {
     const markup = renderToStaticMarkup(
       <ComposerPendingApprovalPanel
         approval={{
@@ -96,49 +104,8 @@ describe("ComposerPendingApprovalPanel", () => {
       />,
     );
 
-    expect(markup).toContain("File read approval");
-  });
-
-  it("shows the app name and message for an MCP access request", () => {
-    const markup = renderToStaticMarkup(
-      <ComposerPendingApprovalPanel
-        approval={{
-          requestId: ApprovalRequestId.make("approval-safari"),
-          requestKind: "mcp-elicitation",
-          createdAt: "2026-08-24T00:00:00.000Z",
-          appName: "Safari",
-          detail: "Allow ChatGPT to use Safari?",
-        }}
-        pendingCount={1}
-      />,
-    );
-
-    expect(markup).toContain('aria-label="App access approval"');
-    expect(markup).toContain('aria-label="App access request"');
-    expect(markup).toContain(">Safari<");
-    expect(markup).toContain("Allow ChatGPT to use Safari?");
-  });
-
-  it("limits long app names so the complete approval message stays readable", () => {
-    const appName = "A".repeat(200);
-    const detail = "Allow ChatGPT to access the selected application?";
-    const markup = renderToStaticMarkup(
-      <ComposerPendingApprovalPanel
-        approval={{
-          requestId: ApprovalRequestId.make("approval-long-app-name"),
-          requestKind: "mcp-elicitation",
-          createdAt: "2026-08-24T00:00:00.000Z",
-          appName,
-          detail,
-        }}
-        pendingCount={1}
-      />,
-    );
-
-    expect(markup).toContain("max-w-32 shrink truncate");
-    expect(markup).toContain(appName);
-    expect(markup).toContain('data-approval-detail="complete"');
-    expect(markup).toContain(detail);
+    expect(markup).toContain("Your bot wants to open one of your files");
+    expect(markup).not.toContain("<details");
   });
 
   it("shows a routine preview instead of a generic command approval", () => {
@@ -190,6 +157,63 @@ describe("ComposerPendingApprovalPanel", () => {
 
     expect(markup).toContain("Every Friday at 14:00");
     expect(markup).toContain("America/New_York");
+  });
+
+  it("names the trigger of a webhook or email routine instead of a time", () => {
+    const preview = (schedule: unknown) =>
+      renderToStaticMarkup(
+        <ComposerPendingApprovalPanel
+          approval={{
+            requestId: ApprovalRequestId.make("approval-trigger-routine"),
+            requestKind: "command",
+            toolName: AKERU_CREATE_ROUTINE_TOOL_NAME,
+            createdAt: "2026-10-16T00:00:00.000Z",
+            args: {
+              name: "Rent reminder",
+              instructions: "Summarize the landlord's message.",
+              schedule,
+              timezone: "Europe/Zurich",
+            },
+          }}
+          pendingCount={1}
+        />,
+      );
+
+    const webhook = preview({ kind: "webhook" });
+    expect(webhook).toContain("When a webhook is called");
+    // A timezone says nothing about a routine that waits for an outside event.
+    expect(webhook).not.toContain("Europe/Zurich");
+
+    const email = preview({
+      kind: "email",
+      match: { to: "you+akeru@gmail.com", from: "landlord@", subjectContains: "rent" },
+    });
+    expect(email).toContain("When an email arrives at you+akeru@gmail.com from landlord@");
+    expect(email).toContain("subject contains “rent”");
+    expect(email).not.toContain("Europe/Zurich");
+  });
+
+  it("shows one-time and windowed routine schedules in the preview", () => {
+    const preview = (schedule: Record<string, unknown>) =>
+      renderToStaticMarkup(
+        <ComposerPendingApprovalPanel
+          approval={{
+            requestId: ApprovalRequestId.make("approval-schedule-routine"),
+            requestKind: "command",
+            toolName: AKERU_CREATE_ROUTINE_TOOL_NAME,
+            createdAt: "2026-10-16T00:00:00.000Z",
+            args: { name: "Reminder", instructions: "Remind me.", schedule },
+          }}
+          pendingCount={1}
+        />,
+      );
+
+    expect(preview({ kind: "once", date: "2026-10-19", time: "09:00" })).toContain(
+      "Once October 19 at 09:00",
+    );
+    expect(
+      preview({ kind: "interval", everyMinutes: 120, time: "08:00", until: "22:00" }),
+    ).toContain("Every 2 hours, 08:00 – 22:00");
   });
 
   it("does not repeat schedule wording in a routine's task summary", () => {

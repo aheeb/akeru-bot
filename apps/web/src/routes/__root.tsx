@@ -1,3 +1,5 @@
+import { BotAttentionNotifications } from "../components/BotAttentionNotifications";
+import { RosterCreateDialogs } from "../components/roster/RosterCreateDialogs";
 import { type ServerLifecycleWelcomePayload } from "@akeru/contracts";
 import { squashAtomCommandFailure } from "@akeru/client-runtime/state/runtime";
 import { Outlet, createRootRoute, useLocation } from "@tanstack/react-router";
@@ -118,6 +120,7 @@ function RootRouteView() {
         <SshPasswordPromptDialog />
         <ConfirmDialogHost />
         <SlowRpcRequestToastCoordinator />
+        <BotAttentionNotifications />
         <SurfaceNavigationCoordinator />
         {primaryEnvironmentAuthenticated ? <EventRouter /> : null}
         {primaryEnvironmentAuthenticated ? <PlanAgentSelectionHeal /> : null}
@@ -125,6 +128,7 @@ function RootRouteView() {
           <VoiceCallProvider>{appShell}</VoiceCallProvider>
         </ReplyPlaybackProvider>
         <ProductFeedbackDialog />
+        <RosterCreateDialogs />
         <ComputerViewerDialog />
         <PolicyNotice />
         {/* Above the router: a theme draft is judged by walking the app, so the

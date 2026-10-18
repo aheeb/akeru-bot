@@ -71,7 +71,8 @@ mobile app does not manage plugins.
 
 ## Custom MCP servers
 
-Use **Add server** under **Custom MCP servers** when a connector is not in the directory. Installed
+On the **Installed** tab, open **Advanced** and use **Add server** under **Custom MCP servers** when a
+connector is not in the directory. Installed
 servers can be edited, disabled, or removed from the same section.
 
 Bots can also save short guidance for an MCP server, such as which tool

@@ -16,6 +16,10 @@
       "types": "./src/channelProject.ts",
       "import": "./src/channelProject.ts"
     },
+    "./messagePreview": {
+      "types": "./src/messagePreview.ts",
+      "import": "./src/messagePreview.ts"
+    },
     "./errorText": {
       "types": "./src/errorText.ts",
       "import": "./src/errorText.ts"

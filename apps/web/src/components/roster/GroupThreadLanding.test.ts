@@ -6,7 +6,7 @@ import { deriveProviderInstanceEntries } from "../../providerInstances";
 import { makeComposerTestProvider } from "../../test/composerTestProvider";
 import { botEngineCatalog, resolveStickyBotEngine } from "./botEngineSelection";
 import { isCurrentGroupPerson } from "./roster.logic";
-import { resolveAvailableGroupBoss, resolveGroupAddressedBot } from "./GroupThreadLanding";
+import { resolveAvailableGroupBoss, resolveGroupReplyAuthor } from "./GroupThreadLanding";
 
 describe("group thread person placement", () => {
   it("keeps legacy host messages on the right for the host", () => {
@@ -28,17 +28,25 @@ describe("group boss availability", () => {
   });
 });
 
-describe("group composer menus", () => {
-  it("offers the mentioned member's catalog and otherwise the boss's", () => {
-    const boss = { id: "boss" };
-    const specialist = { id: "specialist" };
-    const members = [boss, specialist];
+describe("group reply author", () => {
+  const ava = { id: "ava", name: "Ava" };
+  const max = { id: "max", name: "Max" };
 
-    expect(resolveGroupAddressedBot(members, boss, "specialist")).toBe(specialist);
-    expect(resolveGroupAddressedBot(members, boss, null)).toBe(boss);
-    expect(resolveGroupAddressedBot(members, boss, "left-group")).toBe(boss);
+  it("keeps a former member's reply under its own name", () => {
+    expect(resolveGroupReplyAuthor([ava, max], max, "ava")).toBe(ava);
   });
 
+  it("gives an unrecorded reply to the current boss", () => {
+    expect(resolveGroupReplyAuthor([ava, max], max, null)).toBe(max);
+    expect(resolveGroupReplyAuthor([ava, max], max, undefined)).toBe(max);
+  });
+
+  it("does not credit a deleted bot's reply to the boss", () => {
+    expect(resolveGroupReplyAuthor([max], max, "ava")).toBeNull();
+  });
+});
+
+describe("group provider catalog", () => {
   it("offers the boss's skills and commands when a specialist uses another provider", () => {
     const codex = {
       ...makeComposerTestProvider(),

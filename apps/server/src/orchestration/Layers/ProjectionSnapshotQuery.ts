@@ -2,6 +2,7 @@ import {
   AkeruDelegationRecord,
   BotAvatar,
   BotEngine,
+  BotProactivity,
   BotId,
   BotUsageCap,
   GroupId,
@@ -17,6 +18,9 @@ import {
   NonNegativeInt,
   OrchestrationCheckpointFile,
   OrchestrationMessageReaction,
+  ChatCard,
+  ChatCardReply,
+  ChatCardResponse,
   OrchestrationProposedPlanId,
   OrchestrationReadModel,
   OrchestrationThreadSearchSource,
@@ -42,6 +46,7 @@ import {
   ThreadId,
 } from "@akeru/contracts";
 import * as Arr from "effect/Array";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -66,7 +71,7 @@ import { RoutineRepository } from "../../routines/Repository.ts";
 import { RoutineRepositoryLive } from "../../routines/RepositoryLive.ts";
 import { ThreadBackgroundLivenessService } from "../ThreadBackgroundLiveness.ts";
 import { ThreadPlanProgressService } from "../ThreadPlanProgress.ts";
-import { deletedRoutineReceiptSources } from "../routineReceiptSources.ts";
+import { deletedRoutineReceiptSources, shellSnapshotRoutines } from "../routineReceiptSources.ts";
 import { ProjectionProject } from "../../persistence/Services/ProjectionProjects.ts";
 import { ProjectionState } from "../../persistence/Services/ProjectionState.ts";
 import { ProjectionThreadActivity } from "../../persistence/Services/ProjectionThreadActivities.ts";
@@ -115,6 +120,7 @@ const ProjectionBotDbRowSchema = ProjectionBot.mapFields(
     disabledMcpServerIds: Schema.fromJsonString(Schema.Array(McpServerId)),
     channelBindings: Schema.fromJsonString(Schema.Array(ChannelBinding)),
     voiceEnabled: Schema.Number,
+    proactivity: Schema.NullOr(Schema.fromJsonString(BotProactivity)),
   }),
 );
 const ProjectionGroupDbRowSchema = ProjectionGroup.mapFields(
@@ -138,6 +144,9 @@ const ProjectionThreadMessageDbRowSchema = ProjectionThreadMessage.mapFields(
     isStreaming: Schema.Number,
     attachments: Schema.NullOr(Schema.fromJsonString(Schema.Array(ChatAttachment))),
     reactions: Schema.fromJsonString(Schema.Array(OrchestrationMessageReaction)),
+    card: Schema.NullOr(Schema.fromJsonString(ChatCard)),
+    cardResponse: Schema.NullOr(Schema.fromJsonString(ChatCardResponse)),
+    cardReply: Schema.NullOr(Schema.fromJsonString(ChatCardReply)),
   }),
 );
 const ProjectionThreadProposedPlanDbRowSchema = ProjectionThreadProposedPlan;
@@ -164,6 +173,9 @@ const ProjectionTurnStartMessageDbRowSchema = Schema.Struct({
   text: ProjectionThreadMessage.fields.text,
   attachments: Schema.NullOr(Schema.fromJsonString(Schema.Array(ChatAttachment))),
   channelOrigin: Schema.NullOr(Schema.fromJsonString(ChannelMessageOrigin)),
+  card: Schema.NullOr(Schema.fromJsonString(ChatCard)),
+  cardResponse: Schema.NullOr(Schema.fromJsonString(ChatCardResponse)),
+  cardReply: Schema.NullOr(Schema.fromJsonString(ChatCardReply)),
   isStreaming: Schema.Number,
   createdAt: ProjectionThreadMessage.fields.createdAt,
   updatedAt: ProjectionThreadMessage.fields.updatedAt,
@@ -459,6 +471,7 @@ function mapBotRow(row: Schema.Schema.Type<typeof ProjectionBotDbRowSchema>): Or
     imageProvider: row.imageProvider,
     personalityTone: row.personalityTone,
     voiceEnabled: row.voiceEnabled === 1,
+    ...(row.proactivity !== null ? { proactivity: row.proactivity } : {}),
     channelBindings: row.channelBindings ?? [],
     groupId: row.groupId,
     archivedAt: row.archivedAt,
@@ -523,6 +536,9 @@ function mapThreadMessageRow(
     ...(row.channelOrigin ? { channelOrigin: row.channelOrigin } : {}),
     ...(row.channelDelivery ? { channelDelivery: row.channelDelivery } : {}),
     reactions: row.reactions,
+    ...(row.card ? { card: row.card } : {}),
+    ...(row.cardResponse ? { cardResponse: row.cardResponse } : {}),
+    ...(row.cardReply ? { cardReply: row.cardReply } : {}),
     streaming: row.isStreaming === 1,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
@@ -611,7 +627,8 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         engine_json AS "engine", sandbox, runtime_mode AS "runtimeMode",
         usage_cap_json AS "usageCap", image_provider AS "imageProvider", voice_enabled AS "voiceEnabled",
         personality_tone AS "personalityTone",
-        channel_bindings_json AS "channelBindings", group_id AS "groupId",
+        channel_bindings_json AS "channelBindings", proactivity_json AS "proactivity",
+        group_id AS "groupId",
         archived_at AS "archivedAt", created_at AS "createdAt", updated_at AS "updatedAt"
       FROM projection_bots
       ORDER BY created_at ASC, bot_id ASC
@@ -686,7 +703,8 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         engine_json AS "engine", sandbox, runtime_mode AS "runtimeMode",
         usage_cap_json AS "usageCap", voice_enabled AS "voiceEnabled",
         personality_tone AS "personalityTone",
-        channel_bindings_json AS "channelBindings", group_id AS "groupId",
+        channel_bindings_json AS "channelBindings", proactivity_json AS "proactivity",
+        group_id AS "groupId",
         archived_at AS "archivedAt", created_at AS "createdAt", updated_at AS "updatedAt"
       FROM projection_bots
       WHERE bot_id = ${botId}
@@ -770,6 +788,9 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           title_regeneration_request_id AS "titleRegenerationRequestId",
           title_regeneration_started_at AS "titleRegenerationStartedAt",
           latest_user_message_at AS "latestUserMessageAt",
+          latest_message_preview AS "latestMessagePreview",
+          latest_message_role AS "latestMessageRole",
+          latest_message_at AS "latestMessageAt",
           pending_approval_count AS "pendingApprovalCount",
           pending_user_input_count AS "pendingUserInputCount",
           has_actionable_proposed_plan AS "hasActionableProposedPlan",
@@ -813,6 +834,9 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           title_regeneration_request_id AS "titleRegenerationRequestId",
           title_regeneration_started_at AS "titleRegenerationStartedAt",
           latest_user_message_at AS "latestUserMessageAt",
+          latest_message_preview AS "latestMessagePreview",
+          latest_message_role AS "latestMessageRole",
+          latest_message_at AS "latestMessageAt",
           pending_approval_count AS "pendingApprovalCount",
           pending_user_input_count AS "pendingUserInputCount",
           has_actionable_proposed_plan AS "hasActionableProposedPlan",
@@ -858,6 +882,9 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           title_regeneration_request_id AS "titleRegenerationRequestId",
           title_regeneration_started_at AS "titleRegenerationStartedAt",
           latest_user_message_at AS "latestUserMessageAt",
+          latest_message_preview AS "latestMessagePreview",
+          latest_message_role AS "latestMessageRole",
+          latest_message_at AS "latestMessageAt",
           pending_approval_count AS "pendingApprovalCount",
           pending_user_input_count AS "pendingUserInputCount",
           has_actionable_proposed_plan AS "hasActionableProposedPlan",
@@ -893,6 +920,9 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           text,
           attachments_json AS "attachments",
           reactions_json AS "reactions",
+          card_json AS "card",
+          card_response_json AS "cardResponse",
+          card_reply_json AS "cardReply",
           is_streaming AS "isStreaming",
           created_at AS "createdAt",
           projection_thread_messages.updated_at AS "updatedAt"
@@ -1395,6 +1425,9 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           title_regeneration_request_id AS "titleRegenerationRequestId",
           title_regeneration_started_at AS "titleRegenerationStartedAt",
           latest_user_message_at AS "latestUserMessageAt",
+          latest_message_preview AS "latestMessagePreview",
+          latest_message_role AS "latestMessageRole",
+          latest_message_at AS "latestMessageAt",
           pending_approval_count AS "pendingApprovalCount",
           pending_user_input_count AS "pendingUserInputCount",
           has_actionable_proposed_plan AS "hasActionableProposedPlan",
@@ -1403,6 +1436,54 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         WHERE thread_id = ${threadId}
           AND deleted_at IS NULL
           AND archived_at IS NULL
+        LIMIT 1
+      `,
+  });
+
+  const getThreadRowIncludingArchivedById = SqlSchema.findOneOption({
+    Request: ThreadIdLookupInput,
+    Result: ProjectionThreadDbRowSchema,
+    execute: ({ threadId }) =>
+      sql`
+        SELECT
+          thread_id AS "threadId",
+          project_id AS "projectId",
+          bot_id AS "botId",
+          group_id AS "groupId",
+          parent_thread_id AS "parentThreadId",
+          parent_delegation_id AS "parentDelegationId",
+          responding_bot_id AS "respondingBotId",
+          title,
+          model_selection_json AS "modelSelection",
+          runtime_mode AS "runtimeMode",
+          interaction_mode AS "interactionMode",
+          branch,
+          worktree_path AS "worktreePath",
+          linked_pull_request_json AS "linkedPullRequest",
+          latest_turn_id AS "latestTurnId",
+          created_at AS "createdAt",
+          updated_at AS "updatedAt",
+          archived_at AS "archivedAt",
+          settled_override AS "settledOverride",
+          settled_at AS "settledAt",
+          unsettled_at AS "unsettledAt",
+          snoozed_until AS "snoozedUntil",
+          snoozed_at AS "snoozedAt",
+          pinned_at AS "pinnedAt",
+          pin_order_key AS "pinOrderKey",
+          title_regeneration_request_id AS "titleRegenerationRequestId",
+          title_regeneration_started_at AS "titleRegenerationStartedAt",
+          latest_user_message_at AS "latestUserMessageAt",
+          latest_message_preview AS "latestMessagePreview",
+          latest_message_role AS "latestMessageRole",
+          latest_message_at AS "latestMessageAt",
+          pending_approval_count AS "pendingApprovalCount",
+          pending_user_input_count AS "pendingUserInputCount",
+          has_actionable_proposed_plan AS "hasActionableProposedPlan",
+          deleted_at AS "deletedAt"
+        FROM projection_threads
+        WHERE thread_id = ${threadId}
+          AND deleted_at IS NULL
         LIMIT 1
       `,
   });
@@ -1431,6 +1512,9 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           text,
           attachments_json AS "attachments",
           reactions_json AS "reactions",
+          card_json AS "card",
+          card_response_json AS "cardResponse",
+          card_reply_json AS "cardReply",
           is_streaming AS "isStreaming",
           created_at AS "createdAt",
           projection_thread_messages.updated_at AS "updatedAt"
@@ -1655,6 +1739,9 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         text,
         attachments_json AS "attachments",
         channel_origin_json AS "channelOrigin",
+        card_json AS "card",
+        card_response_json AS "cardResponse",
+        card_reply_json AS "cardReply",
         is_streaming AS "isStreaming",
         created_at AS "createdAt",
         updated_at AS "updatedAt",
@@ -1780,6 +1867,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           AND event_type IN (
             'thread.message-sent',
             'thread.message-reaction-set',
+            'thread.message-card-responded',
             'thread.proposed-plan-upserted',
             'thread.activity-appended',
             'thread.turn-diff-completed',
@@ -1865,6 +1953,9 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           text,
           attachments_json AS "attachments",
           reactions_json AS "reactions",
+          card_json AS "card",
+          card_response_json AS "cardResponse",
+          card_reply_json AS "cardReply",
           is_streaming AS "isStreaming",
           created_at AS "createdAt",
           projection_thread_messages.updated_at AS "updatedAt"
@@ -2332,6 +2423,9 @@ pending_approval_requests AS (
                   ...(row.channelOrigin ? { channelOrigin: row.channelOrigin } : {}),
                   ...(row.channelDelivery ? { channelDelivery: row.channelDelivery } : {}),
                   reactions: row.reactions,
+                  ...(row.card ? { card: row.card } : {}),
+                  ...(row.cardResponse ? { cardResponse: row.cardResponse } : {}),
+                  ...(row.cardReply ? { cardReply: row.cardReply } : {}),
                   streaming: row.isStreaming === 1,
                   createdAt: row.createdAt,
                   updatedAt: row.updatedAt,
@@ -2489,6 +2583,16 @@ pending_approval_requests AS (
         }),
       );
 
+  const listAnsweredCardRows = SqlSchema.findAll({
+    Request: Schema.Void,
+    Result: Schema.Struct({ messageId: MessageId }),
+    execute: () => sql`
+      SELECT message_id AS "messageId"
+      FROM projection_thread_messages
+      WHERE card_response_json IS NOT NULL
+    `,
+  });
+
   const getCommandReadModel: ProjectionSnapshotQueryShape["getCommandReadModel"] = () =>
     sql
       .withTransaction(
@@ -2569,6 +2673,14 @@ pending_approval_requests AS (
               ),
             ),
           ),
+          listAnsweredCardRows(undefined).pipe(
+            Effect.mapError(
+              toPersistenceSqlOrDecodeError(
+                "ProjectionSnapshotQuery.getCommandReadModel:listAnsweredCards:query",
+                "ProjectionSnapshotQuery.getCommandReadModel:listAnsweredCards:decodeRows",
+              ),
+            ),
+          ),
         ]),
       )
       .pipe(
@@ -2587,6 +2699,7 @@ pending_approval_requests AS (
             sessionRows,
             latestTurnRows,
             stateRows,
+            answeredCardRows,
           ]) =>
             Effect.sync(() => {
               let updatedAt: string | null = null;
@@ -2749,6 +2862,7 @@ pending_approval_requests AS (
                 routineRuns,
                 skillAssignments,
                 threads,
+                answeredCardMessageIds: answeredCardRows.map((row) => row.messageId),
                 updatedAt: updatedAt ?? "1970-01-01T00:00:00.000Z",
               } satisfies OrchestrationReadModel;
             }),
@@ -2852,6 +2966,8 @@ pending_approval_requests AS (
             stateRows,
           ]) =>
             Effect.gen(function* () {
+              const shellRoutines = shellSnapshotRoutines(routines, yield* Clock.currentTimeMillis);
+              const shellRoutineIds = new Set(shellRoutines.map((routine) => routine.id));
               let updatedAt: string | null = null;
               for (const row of projectRows) {
                 updatedAt = maxIso(updatedAt, row.updatedAt);
@@ -2909,9 +3025,9 @@ pending_approval_requests AS (
                 groups: groupRows.map(mapGroupRow),
                 delegations: delegationRows.map((row) => toShellDelegation(row.delegation)),
                 mcpServers,
-                routines: routines.filter((routine) => routine.deletedAt === null),
+                routines: shellRoutines,
                 routineReceiptSources: deletedRoutineReceiptSources(routines),
-                routineRuns,
+                routineRuns: routineRuns.filter((run) => shellRoutineIds.has(run.routineId)),
                 skillAssignments,
                 threads: Arr.filterMap(threadRows, (row) =>
                   row.deletedAt === null
@@ -2946,6 +3062,15 @@ pending_approval_requests AS (
                         titleRegeneration: mapTitleRegeneration(row),
                         session: sessionByThread.get(row.threadId) ?? null,
                         latestUserMessageAt: row.latestUserMessageAt,
+                        ...(row.latestMessagePreview
+                          ? {
+                              latestMessagePreview: {
+                                role: row.latestMessageRole ?? "assistant",
+                                text: row.latestMessagePreview,
+                                ...(row.latestMessageAt ? { createdAt: row.latestMessageAt } : {}),
+                              },
+                            }
+                          : {}),
                         hasPendingApprovals: row.pendingApprovalCount > 0,
                         hasPendingUserInput: row.pendingUserInputCount > 0,
                         hasActionableProposedPlan: row.hasActionableProposedPlan > 0,
@@ -3125,6 +3250,15 @@ pending_approval_requests AS (
                     titleRegeneration: mapTitleRegeneration(row),
                     session: sessionByThread.get(row.threadId) ?? null,
                     latestUserMessageAt: row.latestUserMessageAt,
+                    ...(row.latestMessagePreview
+                      ? {
+                          latestMessagePreview: {
+                            role: row.latestMessageRole ?? "assistant",
+                            text: row.latestMessagePreview,
+                            ...(row.latestMessageAt ? { createdAt: row.latestMessageAt } : {}),
+                          },
+                        }
+                      : {}),
                     hasPendingApprovals: row.pendingApprovalCount > 0,
                     hasPendingUserInput: row.pendingUserInputCount > 0,
                     hasActionableProposedPlan: row.hasActionableProposedPlan > 0,
@@ -3377,10 +3511,17 @@ pending_approval_requests AS (
       });
     });
 
-  const getThreadShellById: ProjectionSnapshotQueryShape["getThreadShellById"] = (threadId) =>
+  const getThreadShellById: ProjectionSnapshotQueryShape["getThreadShellById"] = (
+    threadId,
+    options,
+  ) =>
     Effect.gen(function* () {
+      const getThreadRow =
+        options?.includeArchived === true
+          ? getThreadRowIncludingArchivedById
+          : getActiveThreadRowById;
       const [threadRow, latestTurnRow, sessionRow] = yield* Effect.all([
-        getActiveThreadRowById({ threadId }).pipe(
+        getThreadRow({ threadId }).pipe(
           Effect.mapError(
             toPersistenceSqlOrDecodeError(
               "ProjectionSnapshotQuery.getThreadShellById:getThread:query",
@@ -3441,6 +3582,17 @@ pending_approval_requests AS (
         titleRegeneration: mapTitleRegeneration(threadRow.value),
         session: Option.isSome(sessionRow) ? mapSessionRow(sessionRow.value) : null,
         latestUserMessageAt: threadRow.value.latestUserMessageAt,
+        ...(threadRow.value.latestMessagePreview
+          ? {
+              latestMessagePreview: {
+                role: threadRow.value.latestMessageRole ?? "assistant",
+                text: threadRow.value.latestMessagePreview,
+                ...(threadRow.value.latestMessageAt
+                  ? { createdAt: threadRow.value.latestMessageAt }
+                  : {}),
+              },
+            }
+          : {}),
         hasPendingApprovals: threadRow.value.pendingApprovalCount > 0,
         hasPendingUserInput: threadRow.value.pendingUserInputCount > 0,
         hasActionableProposedPlan: threadRow.value.hasActionableProposedPlan > 0,
@@ -3544,6 +3696,9 @@ pending_approval_requests AS (
         updatedAt: row.updatedAt,
         ...(row.attachments !== null ? { attachments: row.attachments } : {}),
         ...(row.channelOrigin !== null ? { channelOrigin: row.channelOrigin } : {}),
+        ...(row.card !== null ? { card: row.card } : {}),
+        ...(row.cardResponse !== null ? { cardResponse: row.cardResponse } : {}),
+        ...(row.cardReply !== null ? { cardReply: row.cardReply } : {}),
       },
       hasOtherUserMessages: row.hasOtherUserMessages === 1 || row.hasOtherUserMessages === true,
     }));

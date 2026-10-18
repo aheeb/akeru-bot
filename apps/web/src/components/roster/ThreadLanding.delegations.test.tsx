@@ -68,7 +68,11 @@ vi.mock("../../i18n", async () => {
   const translator = createTranslator("en");
   return { useI18n: () => ({ ...translator, t: translator.translate }) };
 });
-vi.mock("../../hooks/useSettings", () => ({ usePrimarySettings: () => ({}) }));
+vi.mock("../../hooks/useSettings", () => ({
+  usePrimarySettings: () => ({}),
+  useClientSettings: (select: (settings: { timestampFormat: "locale" }) => unknown) =>
+    select({ timestampFormat: "locale" }),
+}));
 vi.mock("../../modelSelection", () => ({
   getCustomModelOptionsByInstance: () => new Map(),
   resolveAppModelSelectionState: () => null,
@@ -96,8 +100,10 @@ vi.mock("../chat/ChatActionsMenu", () => ({
 }));
 vi.mock("../../state/entities", () => ({
   useThreadActivities: () => mocks.activities,
+  useThreadOlderTurns: () => ({ status: "complete", load: () => undefined }),
 }));
 vi.mock("../../state/query", () => ({ useEnvironmentQuery: () => ({ data: { inbox: [] } }) }));
+vi.mock("./useBotModelSettingsEntry", () => ({ useBotModelSettingsEntry: () => undefined }));
 vi.mock("../../state/server", () => ({
   primaryServerProvidersAtom: mocks.providersAtom,
   serverEnvironment: { subscriptionAuth: () => null, routineThreadRuns: () => null },
@@ -155,6 +161,10 @@ vi.mock("./rosterStore", () => {
   useRosterStore.getState = () => ({ selectBot: vi.fn() });
   return { useRosterStore };
 });
+vi.mock("./messageFocusStore", () => ({
+  useMessageFocusStore: (selector: (state: unknown) => unknown) =>
+    selector({ request: null, requestFocus: vi.fn(), settle: vi.fn() }),
+}));
 vi.mock("./useBotThreadRuntime", () => ({
   useBotThreadRuntime: () => ({
     sending: false,

@@ -282,7 +282,7 @@ export function BotChannelsSheet({
                     onChange={(next) =>
                       setPickedProjects((current) => ({ ...current, [connection.id]: next }))
                     }
-                    label={t("Project for {name}", { name: connection.name })}
+                    label={t("Folder for {name}", { name: connection.name })}
                     disabled={busyId !== null}
                   />
                 ) : null}
@@ -312,7 +312,7 @@ export function BotChannelsSheet({
                       disabled={busyId !== null}
                       onClick={() => moveToProject(connection)}
                     >
-                      {t("Move to this project")}
+                      {t("Move to this folder")}
                     </Button>
                   ) : null}
                   {ownedByCurrentBot && binding?.status === "connected" ? (

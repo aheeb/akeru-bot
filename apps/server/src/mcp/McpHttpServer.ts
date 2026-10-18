@@ -18,6 +18,7 @@ import {
   AKERU_MEMORY_TOOL_DESCRIPTION,
   AkeruMemoryToolInputSchema,
 } from "../memory/BotMemoryToolHandlers.ts";
+import { AkeruToolsRegistrationLive } from "./McpAkeruTools.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpMemoryToolSession from "./McpMemoryToolSession.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
@@ -522,6 +523,7 @@ export const PreviewToolkitRegistrationLive = Layer.mergeAll(
   PreviewSnapshotRegistrationLive,
   Layer.effectDiscard(registerMemoryTool()),
   Layer.effectDiscard(registerImageTool()),
+  AkeruToolsRegistrationLive,
 );
 
 const McpTransportLive = McpServer.layerHttp({

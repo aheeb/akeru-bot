@@ -22,6 +22,15 @@ changes the default to Local.
 The default applies to a bot without its own sandbox choice. A bot-specific choice stays in place,
 so connect that service before you start the bot.
 
+## Commands on a local workspace or your computer
+
+A command a bot runs on a local workspace or on your computer stops after 2 minutes, or after up to
+10 minutes when the bot asks for longer. The bot then reads that the command was stopped, so it can
+try another way. Commands run without keyboard input: one that waits for a password or another
+answer fails at once or stops at the time limit instead of holding up the chat. Commands the bot
+starts in the background keep running until they finish or you stop the reply. Stopping a reply also
+stops any command it is still waiting for.
+
 ## Session behavior
 
 Akeru pauses remote sandboxes other than Railway while bots are idle and reconnects to the saved provider workspace when

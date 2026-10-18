@@ -30,6 +30,7 @@ const routine: RoutineAdapterItem = {
   enabled: true,
   paused: false,
   pausedByAkeru: false,
+  done: false,
   nextRunAt: null,
   lastRunAt: null,
   latestRun: null,

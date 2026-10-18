@@ -7,11 +7,12 @@ import { type EnvironmentId } from "@akeru/contracts";
 import { Fragment, useCallback, useEffect, useId, useMemo, useState } from "react";
 
 import { selectOpenBotInboxItems } from "../../botInbox";
+import { useClientSettings } from "../../hooks/useSettings";
 import { openSettings } from "../../settingsDialogStore";
 import { usePrimaryEnvironmentId } from "../../state/environments";
 import { environmentPeopleAtom } from "../../state/bots";
 import { useEnvironmentQuery } from "../../state/query";
-import { useThreadActivities } from "../../state/entities";
+import { useThreadActivities, useThreadOlderTurns } from "../../state/entities";
 import { serverEnvironment } from "../../state/server";
 import { environmentSnapshotAtom } from "../../state/shell";
 import { SidebarInset } from "../ui/sidebar";
@@ -37,6 +38,11 @@ import { BotUserInputPrompt } from "./BotUserInputPrompt";
 import { BotInboxAlertStack } from "./BotInboxAlertStack";
 import { BotAvatarView } from "./BotAvatarView";
 import { BotConversationScrollArea } from "./BotConversationScrollArea";
+import {
+  ChatHeaderPill,
+  FLOATING_CHAT_HEADER_ACTIONS_CLASS_NAME,
+  FLOATING_CHAT_HEADER_CLASS_NAME,
+} from "./ChatHeaderPill";
 import { DelegationCard } from "./DelegationCard";
 import { RosterLoadStatus } from "./RosterLoadStatus";
 import { GroupMemberStack } from "./GroupMemberStack";
@@ -79,13 +85,17 @@ export function resolveAvailableGroupBoss<T extends { readonly id: string }>(
   return members.find((bot) => bot.id === bossBotId) ?? null;
 }
 
-/** The bot a group draft goes to: the mentioned member, otherwise the boss. */
-export function resolveGroupAddressedBot<T extends { readonly id: string }>(
-  members: ReadonlyArray<T>,
+/**
+ * The bot that wrote a group reply. A reply keeps its author after that bot
+ * leaves the group or the boss changes; only replies without a recorded bot
+ * fall back to the current boss.
+ */
+export function resolveGroupReplyAuthor<T extends { readonly id: string }>(
+  bots: ReadonlyArray<T>,
   boss: T | null,
-  addressedBotId: string | null,
+  respondingBotId: string | null | undefined,
 ): T | null {
-  return members.find((bot) => bot.id === addressedBotId) ?? boss;
+  return respondingBotId ? (bots.find((bot) => bot.id === respondingBotId) ?? null) : boss;
 }
 
 export function GroupThreadLanding({ groupId }: { readonly groupId: string }) {
@@ -106,7 +116,6 @@ export function GroupThreadLanding({ groupId }: { readonly groupId: string }) {
     environmentId,
     threadRef: runtime.linkedThreadRef,
     projectId: runtime.defaultProject?.id,
-    cwd: runtime.defaultProject?.workspaceRoot,
   });
   const respondingBot = bots.find((bot) => bot.id === runtime.respondingBotId) ?? null;
   // Names the provider behind a failed reply, like a bot chat does.
@@ -122,10 +131,6 @@ export function GroupThreadLanding({ groupId }: { readonly groupId: string }) {
   const boss = group ? resolveAvailableGroupBoss(members, group.bossBotId) : null;
   // The boss answers a group message first, so its provider's skills label sent messages.
   const bossCatalog = useBotEngineAvailability(boss?.engine ?? null).catalog;
-  // A mention sends the draft to that member, so the `$` and `/` pickers offer its provider's catalog.
-  const [addressedBotId, setAddressedBotId] = useState<string | null>(null);
-  const addressedBot = resolveGroupAddressedBot(members, boss, addressedBotId);
-  const composerCatalog = useBotEngineAvailability(addressedBot?.engine ?? null).catalog;
   const noProviderNoticeId = useId();
   const replyPlayback = useOptionalReplyPlayback();
   const voiceCall = useOptionalVoiceCall();
@@ -133,6 +138,7 @@ export function GroupThreadLanding({ groupId }: { readonly groupId: string }) {
   const approvalState = useRosterPendingApproval(runtime.linkedThreadRef);
   const enableAutoReview = useEnableBotAutoReview();
   const activities = useThreadActivities(runtime.linkedThreadRef);
+  const olderTurns = useThreadOlderTurns(runtime.linkedThreadRef);
   const memoryApprovals = useMemo(() => pendingMemoryApprovals(activities), [activities]);
   const stepMeters = useMemo(() => buildBotStepMeters(activities), [activities]);
   const botActivity = useMemo(
@@ -178,9 +184,10 @@ export function GroupThreadLanding({ groupId }: { readonly groupId: string }) {
   );
   const today = useLocalDay();
   const todayLabel = t("Today");
+  const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
   const entries = useMemo(
-    () => buildBotConversationEntries(messages, today, todayLabel, locale),
-    [messages, today, todayLabel, locale],
+    () => buildBotConversationEntries(messages, today, todayLabel, locale, timestampFormat),
+    [messages, today, todayLabel, locale, timestampFormat],
   );
   const arrivedMessageIds = useMessageArrivals(
     { owner: groupId, thread: runtime.linkedThreadRef?.threadId ?? null },
@@ -237,18 +244,24 @@ export function GroupThreadLanding({ groupId }: { readonly groupId: string }) {
       className="h-dvh min-h-0 overflow-hidden bg-background text-foreground"
       data-testid="group-thread-landing"
     >
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-        <WorkspacePageHeader className="border-b border-border" detailsPanelOpen={detailsPanelOpen}>
-          <div className="flex min-w-0 items-center gap-2">
-            <GroupMemberStack group={group} bots={bots} />
-            <span className="truncate text-sm font-medium">{group.name}</span>
-          </div>
-          <div data-chat-header-actions className="ml-auto flex items-center">
+      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+        <WorkspacePageHeader
+          className={FLOATING_CHAT_HEADER_CLASS_NAME}
+          detailsPanelOpen={detailsPanelOpen}
+        >
+          <ChatHeaderPill
+            avatar={<GroupMemberStack group={group} bots={bots} />}
+            name={group.name}
+            label={t("{name} details", { name: group.name })}
+          />
+          <div data-chat-header-actions className={FLOATING_CHAT_HEADER_ACTIONS_CLASS_NAME}>
             <ChatActionsMenu threadRef={runtime.linkedThreadRef} />
           </div>
         </WorkspacePageHeader>
         <BotConversationScrollArea
           followKey={messages.findLast((message) => message.role === "user")?.id}
+          olderMessages={olderTurns}
+          underHeader
         >
           {timeline.length === 0 ? (
             <div className="flex flex-1 flex-col items-center justify-center gap-3 py-12">
@@ -283,9 +296,7 @@ export function GroupThreadLanding({ groupId }: { readonly groupId: string }) {
               if (item._tag !== "Message") return null;
               const { message, separator, startsGroup } = item.message.entry;
               if (message.role === "assistant") {
-                const respondingBot = message.respondingBotId
-                  ? members.find((bot) => bot.id === message.respondingBotId)
-                  : boss;
+                const respondingBot = resolveGroupReplyAuthor(bots, boss, message.respondingBotId);
                 return (
                   <Fragment key={message.id}>
                     {separator ? <ConversationSeparator label={separator} /> : null}
@@ -375,8 +386,6 @@ export function GroupThreadLanding({ groupId }: { readonly groupId: string }) {
         ) : null}
         <BotPromptComposer
           mentionScope={mentionScope}
-          commandCatalog={composerCatalog}
-          onAddressedBotChange={setAddressedBotId}
           botName={group.name}
           draftKey={`group:${group.id}`}
           busy={working && pendingApproval === null}
@@ -394,6 +403,7 @@ export function GroupThreadLanding({ groupId }: { readonly groupId: string }) {
             pendingApproval ? (
               <BotApprovalPrompt
                 approval={pendingApproval}
+                botName={activeBot?.name ?? null}
                 pendingCount={approvalState.pendingCount}
                 responding={approvalState.responding}
                 error={approvalState.responseError}

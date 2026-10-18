@@ -29,6 +29,10 @@ vi.mock("expo-file-system", () => {
       if (contents === undefined) throw new Error("Missing file");
       return contents;
     }
+
+    async bytes(): Promise<Uint8Array> {
+      return new TextEncoder().encode(await this.text());
+    }
   }
 
   return {
@@ -54,6 +58,7 @@ import {
   resolveThreadOutboxDeliveryAction,
   resolveThreadOutboxFailureAction,
   resolveQueuedThreadSettings,
+  restoredQueuedMessageDraft,
   shouldRetryThreadOutboxDelivery,
   threadOutboxHydrationRetryDelayMs,
   threadOutboxRetryDelayMs,
@@ -956,22 +961,67 @@ describe("thread outbox", () => {
     ).toBe(true);
   });
 
-  it("retains queued messages when settings synchronization fails before startTurn", () => {
-    const deterministicFailure = new Error("Thread no longer exists");
+  // A refused settings sync would be refused on every retry and block every
+  // later message in the chat behind it, so it settles like a refused send.
+  it("discards a refused command at every stage and retries transport failures", () => {
+    const refused = new OrchestrationDispatchCommandError({ message: "Thread no longer exists" });
+    const dropped = new Error("Socket is not connected");
 
-    expect(
-      resolveThreadOutboxFailureAction({
-        stage: "settings-sync",
-        error: deterministicFailure,
-        interrupted: false,
-      }),
-    ).toBe("retry");
-    expect(
-      resolveThreadOutboxFailureAction({
-        stage: "start-turn",
-        error: deterministicFailure,
-        interrupted: false,
-      }),
-    ).toBe("discard");
+    for (const stage of ["settings-sync", "start-turn"] as const) {
+      expect(resolveThreadOutboxFailureAction({ stage, error: refused, interrupted: false })).toBe(
+        "discard",
+      );
+      expect(resolveThreadOutboxFailureAction({ stage, error: dropped, interrupted: false })).toBe(
+        "retry",
+      );
+      expect(resolveThreadOutboxFailureAction({ stage, error: refused, interrupted: true })).toBe(
+        "retry",
+      );
+    }
+  });
+
+  it("puts a discarded message back into its chat's message box", () => {
+    const image = {
+      id: "image-1",
+      type: "image" as const,
+      name: "photo.jpg",
+      mimeType: "image/jpeg",
+      sizeBytes: 3,
+      dataUrl: "data:image/jpeg;base64,AAA",
+      previewUri: "file:///photo.jpg",
+    };
+    const plain = {
+      ...queuedMessage({ messageId: "message-1", createdAt: "2026-06-08T10:00:01.000Z" }),
+      text: "Book the table",
+      attachments: [image],
+    };
+    expect(restoredQueuedMessageDraft(plain)).toEqual({
+      draftKey: "environment-1:thread-1",
+      text: "Book the table",
+      attachments: [image],
+      replyTarget: null,
+    });
+
+    // A reply comes back as its body with the quote above it, not as raw quote text.
+    const reply = {
+      ...plain,
+      text: "> Replying to Inbox bot\n> Lunch at noon?\n\nYes please",
+    };
+    expect(restoredQueuedMessageDraft(reply)).toMatchObject({
+      text: "Yes please",
+      replyTarget: { label: "Inbox bot", text: "Lunch at noon?" },
+    });
+
+    // A pending task goes back to its project's new-chat draft.
+    const creation = {
+      ...plain,
+      creation: {
+        projectId: ProjectId.make("project-1"),
+        workspaceMode: "local" as const,
+        branch: null,
+        worktreePath: null,
+      },
+    };
+    expect(restoredQueuedMessageDraft(creation).draftKey).toBe("new-task:environment-1:project-1");
   });
 });

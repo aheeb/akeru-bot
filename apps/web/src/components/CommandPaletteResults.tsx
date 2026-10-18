@@ -33,12 +33,14 @@ export function CommandPaletteResults(props: CommandPaletteResultsProps) {
     <CommandList>
       {props.groups.map((group) => (
         <CommandGroup items={group.items} key={group.value}>
-          <CommandGroupLabel className="ps-[9px]">{group.label}</CommandGroupLabel>
+          <CommandGroupLabel className={group.labelHidden ? "sr-only" : "ps-[9px]"}>
+            {group.label}
+          </CommandGroupLabel>
           <CommandCollection>
             {(item: CommandPaletteActionItem) =>
               item.disabled ? (
                 <div
-                  className="flex min-h-8 select-none items-center gap-2 rounded-sm px-2 py-1.5 text-base opacity-64 sm:min-h-7 sm:text-sm"
+                  className="flex min-h-8 select-none items-center gap-3 rounded-lg px-2 py-1.5 text-base opacity-64 sm:min-h-7 sm:text-sm"
                   key={item.value}
                 >
                   <CommandPaletteItemLabel item={item} />
@@ -60,14 +62,29 @@ export function CommandPaletteResults(props: CommandPaletteResultsProps) {
   );
 }
 
+/**
+ * One row: an avatar, or an icon on a small tile, beside the title and, for
+ * two-line rows, a single muted line under it.
+ */
 function CommandPaletteItemLabel(props: { item: CommandPaletteActionItem }) {
   return (
     <>
-      {props.item.icon}
+      {props.item.avatar ? (
+        props.item.icon
+      ) : (
+        <span
+          aria-hidden="true"
+          className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-foreground/[0.06]"
+        >
+          {props.item.icon}
+        </span>
+      )}
       {props.item.description ? (
         <span className="flex min-w-0 flex-1 flex-col">
           <span className="truncate text-sm text-foreground">{props.item.title}</span>
-          <span className="min-w-0 text-muted-foreground/70 text-xs">{props.item.description}</span>
+          <span className="truncate text-muted-foreground text-xs leading-5">
+            {props.item.description}
+          </span>
         </span>
       ) : (
         <span className="min-w-0 flex-1 truncate text-sm text-foreground">{props.item.title}</span>
@@ -90,7 +107,7 @@ function CommandPaletteResultRow(props: {
     <CommandItem
       value={props.item.value}
       className={cn(
-        "cursor-pointer gap-2 hover:bg-transparent hover:text-inherit data-highlighted:bg-transparent data-highlighted:text-inherit data-selected:bg-transparent data-selected:text-inherit [&[data-highlighted][data-selected]]:bg-transparent [&[data-highlighted][data-selected]]:text-inherit",
+        "cursor-pointer gap-3 rounded-lg hover:bg-transparent hover:text-inherit data-highlighted:bg-transparent data-highlighted:text-inherit data-selected:bg-transparent data-selected:text-inherit [&[data-highlighted][data-selected]]:bg-transparent [&[data-highlighted][data-selected]]:text-inherit",
         props.isActive && "bg-accent! text-accent-foreground!",
       )}
       onMouseDown={(event) => {

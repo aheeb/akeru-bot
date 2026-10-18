@@ -7,6 +7,7 @@ import {
   VoiceTranscribeInput,
   VoiceSynthesizeInput,
   VoiceConnectInput,
+  VoiceProviderStatus,
   VOICE_AUDIO_MAX_BYTES,
   VOICE_PROVIDER_CAPABILITIES,
   voiceMissingApiProviders,
@@ -53,6 +54,30 @@ describe("voice provider contracts", () => {
         transcriptionProvider: "fish",
       }),
     ).toBe(false);
+  });
+  it("accepts Grok for transcription only and reports its login as optional status", () => {
+    const base = { enabled: true, voice: "alloy", provider: "chatgpt" };
+    expect(isSettings({ ...base, transcriptionProvider: "xai" })).toBe(true);
+    expect(decodePatch({ voice: { transcriptionProvider: "xai" } })).toEqual({
+      voice: { transcriptionProvider: "xai" },
+    });
+    expect(isSettings({ ...base, synthesisProvider: "xai" })).toBe(false);
+    expect(() => decodePatch({ voice: { synthesisProvider: "xai" } })).toThrow();
+    expect(VOICE_PROVIDER_CAPABILITIES.xai).toEqual({
+      realtime: false,
+      transcription: true,
+      synthesis: false,
+    });
+    const decodeStatus = Schema.decodeUnknownSync(VoiceProviderStatus);
+    expect(decodeStatus({ provider: "xai", connected: false, signedIn: true })).toEqual({
+      provider: "xai",
+      connected: false,
+      signedIn: true,
+    });
+    expect(decodeStatus({ provider: "openai", connected: true })).toEqual({
+      provider: "openai",
+      connected: true,
+    });
   });
   it("supports composed starts without SDP", () => {
     expect(decodeStart({ botId: "bot" })).toEqual({

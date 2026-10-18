@@ -8,6 +8,8 @@ import {
   type BotChatCompletion,
   type EnvironmentThreadStatus,
   mergeEnvironmentThread,
+  requestOlderThreadTurns,
+  type ThreadOlderTurnsStatus,
 } from "@akeru/client-runtime/state/threads";
 import type {
   OrchestrationMessage,
@@ -19,7 +21,7 @@ import type {
 } from "@akeru/contracts";
 import type { EnvironmentId, ThreadId } from "@akeru/contracts";
 import { Atom } from "effect/unstable/reactivity";
-import { useMemo } from "react";
+import { useCallback, useMemo } from "react";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentProjects } from "./projects";
 import { environmentServerConfigsAtom } from "./server";
@@ -60,6 +62,9 @@ const EMPTY_MESSAGES_ATOM = Atom.make(EMPTY_MESSAGES).pipe(
 );
 const EMPTY_ACTIVITIES_ATOM = Atom.make(EMPTY_ACTIVITIES).pipe(
   Atom.withLabel("web-thread-activities:empty"),
+);
+const EMPTY_OLDER_TURNS_ATOM = Atom.make<ThreadOlderTurnsStatus>("complete").pipe(
+  Atom.withLabel("web-thread-older-turns:empty"),
 );
 const EMPTY_SESSION_ATOM = Atom.make<OrchestrationSession | null>(null).pipe(
   Atom.withLabel("web-thread-session:empty"),
@@ -227,6 +232,27 @@ export function useThreadMessages(
   );
 }
 
+export interface ThreadOlderTurns {
+  readonly status: ThreadOlderTurnsStatus;
+  /** Fetches the next older page; a no-op while one is loading or none remain. */
+  readonly load: () => void;
+}
+
+/** The chat's turns older than the window this client loaded, and a way to load them. */
+export function useThreadOlderTurns(ref: ScopedThreadRef | null): ThreadOlderTurns {
+  const status = useAtomValue(
+    ref === null ? EMPTY_OLDER_TURNS_ATOM : environmentThreadDetails.olderTurnsAtom(ref),
+  );
+  const environmentId = ref?.environmentId ?? null;
+  const threadId = ref?.threadId ?? null;
+  const load = useCallback(() => {
+    if (environmentId !== null && threadId !== null) {
+      requestOlderThreadTurns(environmentId, threadId);
+    }
+  }, [environmentId, threadId]);
+  return useMemo(() => ({ status, load }), [load, status]);
+}
+
 export function useThreadActivities(
   ref: ScopedThreadRef | null,
 ): ReadonlyArray<OrchestrationThreadActivity> {
@@ -249,16 +275,6 @@ export function readThreadShell(ref: ScopedThreadRef): EnvironmentThreadShell | 
   return appAtomRegistry.get(environmentThreadShells.threadShellAtom(ref));
 }
 
-/** Whether the environment's server understands thread.settle/unsettle.
-    False for pre-settlement servers (capability defaults false on decode),
-    so clients under version skew fall back instead of erroring. */
-export function readEnvironmentSupportsSettlement(environmentId: EnvironmentId): boolean {
-  return (
-    appAtomRegistry.get(environmentServerConfigsAtom).get(environmentId)?.environment.capabilities
-      .threadSettlement === true
-  );
-}
-
 export function readEnvironmentSupportsFileAttachments(environmentId: EnvironmentId): boolean {
   return (
     appAtomRegistry.get(environmentServerConfigsAtom).get(environmentId)?.environment.capabilities
@@ -266,17 +282,9 @@ export function readEnvironmentSupportsFileAttachments(environmentId: Environmen
   );
 }
 
-/** Whether the environment's server understands thread.snooze/unsnooze.
-    Same version-skew contract as settlement. */
-export function readEnvironmentSupportsSnooze(environmentId: EnvironmentId): boolean {
-  return (
-    appAtomRegistry.get(environmentServerConfigsAtom).get(environmentId)?.environment.capabilities
-      .threadSnooze === true
-  );
-}
-
 /** Whether the environment's server understands thread.pin/unpin.
-    Same version-skew contract as settlement. */
+    False for older servers (capability defaults false on decode), so clients
+    under version skew fall back instead of erroring. */
 export function readEnvironmentSupportsPinning(environmentId: EnvironmentId): boolean {
   return (
     appAtomRegistry.get(environmentServerConfigsAtom).get(environmentId)?.environment.capabilities
@@ -285,7 +293,7 @@ export function readEnvironmentSupportsPinning(environmentId: EnvironmentId): bo
 }
 
 /** Whether the environment's server understands thread title regeneration.
-    Same version-skew contract as settlement. */
+    Same version-skew contract as pinning. */
 export function readEnvironmentSupportsTitleRegeneration(environmentId: EnvironmentId): boolean {
   return (
     appAtomRegistry.get(environmentServerConfigsAtom).get(environmentId)?.environment.capabilities
@@ -294,7 +302,7 @@ export function readEnvironmentSupportsTitleRegeneration(environmentId: Environm
 }
 
 /** Whether the environment's server understands thread.pin.reorder (and
-    orderKey on thread.pin). Same version-skew contract as settlement. */
+    orderKey on thread.pin). Same version-skew contract as pinning. */
 export function readEnvironmentSupportsPinReorder(environmentId: EnvironmentId): boolean {
   return (
     appAtomRegistry.get(environmentServerConfigsAtom).get(environmentId)?.environment.capabilities

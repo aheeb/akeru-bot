@@ -15,6 +15,7 @@ import {
 } from "../../state/client-cache-state";
 import { useSavedRemoteConnections } from "../../state/use-remote-environment-registry";
 import { SettingsSection } from "./components/SettingsSection";
+import { formatBytes } from "./lib/formatBytes";
 
 export function SettingsClientStorageRouteScreen() {
   const { t } = useMobileI18n();
@@ -215,10 +216,4 @@ function CacheEnvironmentRow(props: {
       </Pressable>
     </View>
   );
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(bytes < 10 * 1024 * 1024 ? 1 : 0)} MB`;
 }

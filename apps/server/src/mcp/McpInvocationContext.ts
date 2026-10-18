@@ -7,7 +7,8 @@ import {
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 
-export type McpCapability = "preview" | "memory" | "image";
+/** `akeru` grants the settings, card, credential, and routine tools in McpAkeruTools. */
+export type McpCapability = "preview" | "memory" | "image" | "akeru";
 
 export interface McpInvocationScope {
   readonly environmentId: EnvironmentId;

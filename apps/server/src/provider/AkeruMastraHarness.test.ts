@@ -7,7 +7,11 @@ import * as NodeSqlite from "node:sqlite";
 
 import { AuthStorage } from "@mastra/code-sdk/auth/storage";
 import type { createAnthropic } from "@ai-sdk/anthropic";
-import { MessageList, type Agent } from "@mastra/core/agent";
+import { Agent as MastraAgent, MessageList, type Agent } from "@mastra/core/agent";
+import {
+  AgentController as MastraAgentController,
+  type MastraDBMessage,
+} from "@mastra/core/agent-controller";
 import { RequestContext } from "@mastra/core/request-context";
 import { Memory } from "@mastra/memory";
 import { ObservationalMemory, type ObserveHooks } from "@mastra/memory/processors";
@@ -16,6 +20,7 @@ import {
   AKERU_PRODUCT_FEEDBACK_TOOL_NAME,
   AKERU_TOOL_CATALOG,
   ProviderDriverKind,
+  RoutineMailboxId,
   type AkeruConversationMemorySnapshot,
 } from "@akeru/contracts";
 import * as DateTime from "effect/DateTime";
@@ -35,6 +40,16 @@ import {
   AKERU_LIST_ROUTINES_TOOL_NAME,
   AkeruPassiveObservationalMemoryProcessor,
   akeruActionNeedsApproval,
+  akeruNativeWebSearchTool,
+  akeruWebSearchDisplay,
+  describeTimeGap,
+  timeGapNote,
+  akeruObservationModel,
+  akeruSummaryModelId,
+  akeruApprovalAction,
+  akeruApprovalRequestType,
+  akeruToolCallRuleAction,
+  akeruToolCategory,
   createAkeruObserveHooks,
   makeAkeruMastraHarness,
   AkeruObservationQueueClosedError,
@@ -43,9 +58,11 @@ import {
   type AkeruMastraHarnessOptions,
   createAkeruMastraMemory,
   criticalAkeruAction,
+  isTerminalCommandTool,
   mastraModelId,
   resolveAkeruInstructions,
   resolveAkeruMastraModel,
+  decodeRoutineToolInput,
   resolveAkeruTools,
   routineToolInputSchema,
   routineToolNeedsGlobalApproval,
@@ -55,6 +72,12 @@ import { AKERU_RECENT_TURN_LIMIT } from "./RecentConversation.ts";
 import { productFeedbackToolInputSchema } from "./AkeruMastraHarness.ts";
 import type { AkeruToolRuntime } from "./AkeruToolRuntime.ts";
 import { invalidateEntityMemoryObservations } from "../memory/EntityMemoryInvalidation.ts";
+
+const ROUTINE_DETAILS = {
+  instructions: "Do the work.",
+  schedule: '{"kind":"daily","time":"09:00"}',
+  timezone: "UTC",
+} as const;
 
 describe("Akeru action classifier", () => {
   it.each([
@@ -93,7 +116,8 @@ describe("Akeru action classifier", () => {
     ["find . -name important-file -exec sh -c 'rm -f \"$1\"' _ {} \\;", "delete"],
   ] as const)("classifies %s as %s", (command, action) => {
     expect(criticalAkeruAction("execute_command", { command })).toBe(action);
-    expect(akeruActionNeedsApproval("execute_command", { command })).toBe(true);
+    // The label stays for display; commands never ask on their words.
+    expect(akeruActionNeedsApproval("execute_command", { command })).toBe(false);
   });
 
   it.each([
@@ -107,12 +131,137 @@ describe("Akeru action classifier", () => {
     expect(akeruActionNeedsApproval("execute_command", { command })).toBe(false);
   });
 
-  it("requires approval when nested input exceeds the inspection limit", () => {
+  it("names the auto-review rule that covers a tool call", () => {
+    const local = { workspaceType: "local" } as const;
+    // Every command follows the "Use my computer" rule, whatever it says.
+    expect(akeruToolCallRuleAction("execute_command", { command: "rm -rf out" }, local)).toBe(
+      "user-computer",
+    );
+    expect(akeruToolCallRuleAction("execute_command", { command: "git push" }, local)).toBe(
+      "user-computer",
+    );
+    expect(akeruToolCallRuleAction("execute_command", { command: "pwd" }, local)).toBe(
+      "user-computer",
+    );
+    // A cloud sandbox is not the user's computer.
+    expect(
+      akeruToolCallRuleAction("execute_command", { command: "pwd" }, { workspaceType: "cloud" }),
+    ).toBeUndefined();
+    // A connector's own action wins over the connected-apps rule.
+    const writable = { connectorTool: { readOnly: false }, ...local };
+    expect(akeruToolCallRuleAction("gmail_send_email", { to: "a@b.c" }, writable)).toBe("send");
+    expect(akeruToolCallRuleAction("linear_update_issue", { id: "1" }, writable)).toBe(
+      "connected-apps",
+    );
+    expect(
+      akeruToolCallRuleAction(
+        "linear_get_issue",
+        { id: "1" },
+        {
+          connectorTool: { readOnly: true },
+        },
+      ),
+    ).toBeUndefined();
+    // Akeru catalog tools follow their approval class.
+    expect(akeruToolCallRuleAction("UninstallPlugin", { pluginId: "exa" }, local)).toBe("delete");
+    expect(akeruToolCallRuleAction("StopAgent", { botId: "b" }, local)).toBeUndefined();
+    expect(akeruToolCallRuleAction("Shell", { command: "ls" }, local)).toBe("user-computer");
+    // Signing and account changes have no rule.
+    expect(akeruToolCallRuleAction("docusign_sign", {}, local)).toBeUndefined();
+  });
+
+  it("puts local file reads and edits under the Use my computer rule", () => {
+    const local = { workspaceType: "local" } as const;
+    for (const toolName of ["view", "write_file", "string_replace_lsp", "find_files"]) {
+      expect(akeruToolCallRuleAction(toolName, { path: "notes.md" }, local)).toBe("user-computer");
+    }
+    // A credential file still follows the secrets rule.
+    expect(akeruToolCallRuleAction("view", { path: ".env" }, local)).toBe("secrets");
+    // A cloud sandbox is not the user's computer.
+    expect(
+      akeruToolCallRuleAction("view", { path: "notes.md" }, { workspaceType: "cloud" }),
+    ).toBeUndefined();
+    // Other read-like tools keep their own rules.
+    expect(akeruToolCallRuleAction("web_search", { query: "news" }, local)).toBeUndefined();
+  });
+
+  it("asks about input it cannot read only in modes that do not trust the computer", () => {
     let args: unknown = { action: "send" };
     for (let depth = 0; depth < 101; depth += 1) args = { nested: args };
 
     expect(criticalAkeruAction("custom_tool", args)).toBeNull();
     expect(akeruActionNeedsApproval("custom_tool", args)).toBe(true);
+    expect(akeruActionNeedsApproval("custom_tool", args, { trustsUserComputer: true })).toBe(false);
+    // An unknown verb is no protected action in Auto and Full access either.
+    expect(akeruActionNeedsApproval("notion_page", { action: "summarize" })).toBe(true);
+    expect(
+      akeruActionNeedsApproval(
+        "notion_page",
+        { action: "summarize" },
+        { trustsUserComputer: true },
+      ),
+    ).toBe(false);
+    // A named action still asks in every mode.
+    expect(
+      akeruActionNeedsApproval("notion_page", { action: "delete" }, { trustsUserComputer: true }),
+    ).toBe(true);
+  });
+
+  it("judges intent values, never argument names", () => {
+    for (const args of [
+      { query: "from:me", pageToken: "abc" },
+      { messageId: "m1", removeLabelIds: ["UNREAD"] },
+      { post_id: "42" },
+      { signature: "Best, Ada" },
+    ]) {
+      expect(criticalAkeruAction("gmail_search", args), JSON.stringify(args)).toBeNull();
+      expect(akeruActionNeedsApproval("gmail_search", args), JSON.stringify(args)).toBe(false);
+    }
+    expect(criticalAkeruAction("custom_tool", { operation: "delete" })).toBe("delete");
+    expect(criticalAkeruAction("custom_tool", { path: "~/.ssh/id_rsa" })).toBe("secrets");
+  });
+
+  it("does not judge a read-only connector tool by its name", () => {
+    for (const toolName of ["get_post", "retrieve_charge", "token_info", "sign_in"]) {
+      expect(criticalAkeruAction(toolName, {}), toolName).not.toBeNull();
+      expect(criticalAkeruAction(toolName, {}, { readOnly: true }), toolName).toBeNull();
+      expect(akeruActionNeedsApproval(toolName, {}, { readOnly: true }), toolName).toBe(false);
+    }
+    expect(
+      akeruToolCallRuleAction("get_post", {}, { connectorTool: { readOnly: true } }),
+    ).toBeUndefined();
+  });
+
+  it("titles approvals by the catalog class and opens them with a real request type", () => {
+    expect(akeruApprovalAction("InstallPlugin", { pluginId: "exa" })).toBe("production");
+    expect(akeruApprovalAction("ExternalShell", { command: "rm -rf out" })).toBeNull();
+    expect(akeruApprovalAction("execute_command", { command: "rm -rf out" })).toBeNull();
+    expect(akeruApprovalAction("ExternalRead", { path: "/home/ada/.env" })).toBe("secrets");
+    expect(akeruApprovalAction("gmail_send_email", { to: "a@b.c" })).toBe("send");
+    expect(akeruApprovalAction("ReactToMessage", { action: "remove" })).toBeNull();
+
+    expect(akeruApprovalRequestType("Shell")).toBe("command_execution_approval");
+    expect(akeruApprovalRequestType("ExternalShell")).toBe("command_execution_approval");
+    expect(akeruApprovalRequestType("execute_command")).toBe("command_execution_approval");
+    expect(akeruApprovalRequestType("ExternalRead")).toBe("file_read_approval");
+    expect(akeruApprovalRequestType("CopyToBox")).toBe("file_read_approval");
+    expect(akeruApprovalRequestType("view")).toBe("file_read_approval");
+    expect(akeruApprovalRequestType("CopyFromBox")).toBe("file_change_approval");
+    expect(akeruApprovalRequestType("write_file")).toBe("file_change_approval");
+    for (const toolName of ["supabase_execute_sql", "gmail_send_email", "SendToAgent"]) {
+      expect(akeruApprovalRequestType(toolName), toolName).toBe("dynamic_tool_call");
+    }
+  });
+
+  it("categorizes tools by whole words in their names", () => {
+    expect(akeruToolCategory("find_files")).toBe("read");
+    expect(akeruToolCategory("ExternalRead")).toBe("read");
+    expect(akeruToolCategory("write_file")).toBe("edit");
+    expect(akeruToolCategory("execute_command")).toBe("execute");
+    for (const toolName of ["sheets_spreadsheet_update", "slack_thread_reply", "preview_click"]) {
+      expect(akeruToolCategory(toolName), toolName).not.toBe("read");
+    }
+    expect(akeruToolCategory("spotify_playlist_add")).toBe("other");
   });
 });
 
@@ -2188,6 +2337,146 @@ describe("AkeruMastraHarness", () => {
     assert.equal(criticalAkeruAction("RestartMcpServers"), "production");
   });
 
+  it("sends connected-app writes to the review only when the chat's rules or mode ask", async () => {
+    const requestContext = new RequestContext();
+    requestContext.setRaw("controller", {
+      resourceId: "thread-1",
+      session: { modelId: "openai/gpt-5.6-sol" },
+    });
+    const runtime = {
+      toolsForThread: () => [],
+      requiresApproval: async () => false,
+      execute: async () => undefined,
+    } as unknown as AkeruToolRuntime;
+    const writeTool = { id: "notion_update_page", execute: async () => undefined };
+    const readTool = {
+      id: "notion_search",
+      execute: async () => undefined,
+      mcp: { annotations: { readOnlyHint: true } },
+    };
+    let approval = { trustsUserComputer: true, reviewWrite: false };
+    const reviewed: Array<readonly [string, boolean]> = [];
+    const tools = await resolveAkeruTools(requestContext, {
+      authStorage: new AuthStorage("/tmp/akeru-unused-auth.json"),
+      getThreadTools: () => ({ notion_update_page: writeTool, get_post: readTool }),
+      connectorApproval: () => approval,
+      syncThreadToolApproval: async (_threadId, toolName, protectedAction) => {
+        reviewed.push([toolName, protectedAction]);
+      },
+      toolRuntime: runtime,
+    });
+    const needs = (name: string) =>
+      (tools[name] as unknown as { readonly needsApprovalFn: (input: unknown) => Promise<boolean> })
+        .needsApprovalFn;
+
+    // Auto with no rule: an ordinary write runs, and so does unreadable input.
+    assert.isFalse(await needs("notion_update_page")({ pageId: "p1" }));
+    assert.isFalse(await needs("notion_update_page")({ action: "archive-ish" }));
+    // An "Ask me first" rule for connected apps, or a mode that asks first, reviews it.
+    approval = { trustsUserComputer: true, reviewWrite: true };
+    assert.isTrue(await needs("notion_update_page")({ pageId: "p1" }));
+    // A read-only tool never asks for being a write, nor for its name.
+    assert.isFalse(await needs("get_post")({ query: "launch" }));
+    assert.deepEqual(reviewed, [
+      ["notion_update_page", false],
+      ["notion_update_page", false],
+      ["notion_update_page", true],
+      ["get_post", false],
+    ]);
+  });
+
+  it("offers follow-ups when available and keeps routine reviews out of quiet runs", async () => {
+    const runtime = {
+      toolsForThread: () => [],
+      requiresApproval: async () => false,
+      execute: async () => undefined,
+    } as unknown as AkeruToolRuntime;
+    const followUps: unknown[] = [];
+    const options = {
+      authStorage: new AuthStorage("/tmp/akeru-unused-auth.json"),
+      getThreadTools: () => ({}),
+      toolRuntime: runtime,
+      createRoutine: async () => undefined,
+      updateRoutine: async () => undefined,
+      listRoutines: async () => ({ routines: [] }),
+      deleteRoutines: async () => ({ status: "deleted" as const, deletedRoutineIds: [] }),
+      isQuietThread: (threadId: string) => threadId.startsWith("quiet-thread-"),
+      followUp: {
+        available: async (threadId: string) => threadId !== "thread-off",
+        run: async (_threadId: string, input: unknown) => {
+          followUps.push(input);
+          return { status: "scheduled" };
+        },
+      },
+    };
+    const toolsFor = async (threadId: string) => {
+      const requestContext = new RequestContext();
+      requestContext.setRaw("controller", { resourceId: threadId });
+      return resolveAkeruTools(requestContext, options);
+    };
+
+    const chat = await toolsFor("thread-1");
+    assert.containsAllKeys(chat, [
+      "akeru_follow_up",
+      AKERU_CREATE_ROUTINE_TOOL_NAME,
+      "akeru_update_routine",
+      "akeru_delete_routines",
+    ]);
+    const quiet = await toolsFor("quiet-thread-abc");
+    assert.property(quiet, "akeru_follow_up");
+    assert.property(quiet, "akeru_list_routines");
+    assert.notProperty(quiet, AKERU_CREATE_ROUTINE_TOOL_NAME);
+    assert.notProperty(quiet, "akeru_update_routine");
+    assert.notProperty(quiet, "akeru_delete_routines");
+    assert.notProperty(await toolsFor("thread-off"), "akeru_follow_up");
+
+    const followUp = chat.akeru_follow_up as unknown as {
+      readonly execute: (input: unknown, context: unknown) => Promise<unknown>;
+    };
+    await followUp.execute(
+      {
+        action: "schedule",
+        title: "Check CI",
+        note: "PR 42",
+        inMinutes: 20,
+        date: null,
+        time: null,
+        followUpId: null,
+      },
+      {},
+    );
+    assert.deepEqual(followUps, [
+      { action: "schedule", title: "Check CI", note: "PR 42", inMinutes: 20 },
+    ]);
+    assert.isFalse(routineToolNeedsGlobalApproval("akeru_follow_up"));
+  });
+
+  it("lets a card reply send its own draft without asking again", async () => {
+    const requestContext = new RequestContext();
+    requestContext.setRaw("controller", { resourceId: "thread-1" });
+    const pluginTool = { id: "plugin", execute: async () => undefined, requireApproval: false };
+    const grantChecks: Array<[string, unknown]> = [];
+    const tools = await resolveAkeruTools(requestContext, {
+      authStorage: new AuthStorage("/tmp/akeru-unused-auth.json"),
+      getThreadTools: () => ({ gmail_send_email: pluginTool }),
+      toolRuntime: {
+        toolsForThread: () => [],
+        requiresApproval: async () => false,
+        execute: async () => undefined,
+      } as unknown as AkeruToolRuntime,
+      consumeCardSendGrant: (_threadId, toolName, args) => {
+        grantChecks.push([toolName, args]);
+        return JSON.stringify(args).includes("sam@example.com");
+      },
+    });
+    const send = tools.gmail_send_email as unknown as {
+      readonly needsApprovalFn: (input: unknown) => Promise<boolean>;
+    };
+    assert.isFalse(await send.needsApprovalFn({ operation: "send", to: "sam@example.com" }));
+    assert.isTrue(await send.needsApprovalFn({ operation: "send", to: "eve@example.com" }));
+    assert.equal(grantChecks.length, 2);
+  });
+
   it("keeps product feedback draft-only and approval-gated", async () => {
     const valid = await productFeedbackToolInputSchema["~standard"].validate({
       feedback: "The button is unresponsive.",
@@ -2334,22 +2623,125 @@ describe("AkeruMastraHarness", () => {
     ]);
   });
 
+  it("decodes one-time and windowed interval schedules from routine tool arguments", async () => {
+    const once = routineToolInputSchema.parse({
+      name: "Dentist",
+      instructions: "Remind me to call the dentist.",
+      schedule: { kind: "once", date: "2026-10-23", time: "09:00" },
+    });
+    assert.deepEqual((await decodeRoutineToolInput(once)).schedule, {
+      kind: "once",
+      date: "2026-10-23",
+      time: "09:00",
+    });
+    const window = routineToolInputSchema.parse({
+      name: "Stretch",
+      instructions: "Remind me to stretch.",
+      schedule: { kind: "interval", everyMinutes: 120, time: "08:00", until: "22:00" },
+    });
+    assert.deepEqual((await decodeRoutineToolInput(window)).schedule, {
+      kind: "interval",
+      everyMinutes: 120,
+      time: "08:00",
+      until: "22:00",
+    });
+    // Strict providers send null for an optional field; it means all day.
+    const allDay = routineToolInputSchema.parse({
+      name: "Stretch",
+      instructions: "Remind me to stretch.",
+      schedule: { kind: "interval", everyMinutes: 120, time: "08:00", until: null },
+    });
+    assert.deepEqual((await decodeRoutineToolInput(allDay)).schedule, {
+      kind: "interval",
+      everyMinutes: 120,
+      time: "08:00",
+    });
+    assert.isFalse(
+      routineToolInputSchema.safeParse({
+        name: "Dentist",
+        instructions: "Remind me.",
+        schedule: { kind: "once", date: "Friday", time: "09:00" },
+      }).success,
+    );
+    // The contract rejects a calendar date that does not exist.
+    const impossible = routineToolInputSchema.parse({
+      name: "Dentist",
+      instructions: "Remind me.",
+      schedule: { kind: "once", date: "2026-02-30", time: "09:00" },
+    });
+    let impossibleError: unknown;
+    try {
+      await decodeRoutineToolInput(impossible);
+    } catch (error) {
+      impossibleError = error;
+    }
+    assert.isDefined(impossibleError);
+  });
+
+  it("decodes webhook and email schedules from routine tool arguments", async () => {
+    const webhook = routineToolInputSchema.parse({
+      name: "Deploy notes",
+      instructions: "Summarize the deploy.",
+      schedule: { kind: "webhook" },
+    });
+    assert.deepEqual((await decodeRoutineToolInput(webhook)).schedule, { kind: "webhook" });
+    // Strict providers send null for the mailbox and unused rules.
+    const email = routineToolInputSchema.parse({
+      name: "Landlord mail",
+      instructions: "Summarize it.",
+      schedule: {
+        kind: "email",
+        mailboxId: null,
+        match: { to: "you+akeru@gmail.com", from: "landlord@", subjectContains: null },
+      },
+    });
+    assert.deepEqual((await decodeRoutineToolInput(email)).schedule, {
+      kind: "email",
+      match: { to: "you+akeru@gmail.com", from: "landlord@" },
+    });
+    const named = routineToolInputSchema.parse({
+      name: "Landlord mail",
+      instructions: "Summarize it.",
+      schedule: { kind: "email", mailboxId: "mailbox-1", match: {} },
+    });
+    assert.deepEqual((await decodeRoutineToolInput(named)).schedule, {
+      kind: "email",
+      mailboxId: RoutineMailboxId.make("mailbox-1"),
+      match: {},
+    });
+    assert.isFalse(
+      routineToolInputSchema.safeParse({
+        name: "Landlord mail",
+        instructions: "Summarize it.",
+        schedule: { kind: "email" },
+      }).success,
+    );
+  });
+
   it("lets the model inspect this bot's routine states without approval", async () => {
     const calls: string[] = [];
     const requestContext = new RequestContext();
     requestContext.setRaw("controller", { resourceId: "thread-1" });
     const result = {
       routines: [
-        { id: "routine-1", name: "Morning brief", enabled: true, lifecycle: "enabled" as const },
+        {
+          id: "routine-1",
+          name: "Morning brief",
+          ...ROUTINE_DETAILS,
+          enabled: true,
+          lifecycle: "enabled" as const,
+        },
         {
           id: "routine-2",
           name: "Weekly review",
+          ...ROUTINE_DETAILS,
           enabled: false,
           lifecycle: "approved" as const,
         },
         {
           id: "routine-3",
           name: "Inbox check",
+          ...ROUTINE_DETAILS,
           enabled: false,
           lifecycle: "paused" as const,
         },
@@ -2386,8 +2778,20 @@ describe("AkeruMastraHarness", () => {
       toolRuntime: { toolsForThread: () => [] } as unknown as AkeruToolRuntime,
       listRoutines: async () => ({
         routines: [
-          { id: "routine-1", name: "Morning brief", enabled: true, lifecycle: "enabled" },
-          { id: "routine-2", name: "Weekly review", enabled: false, lifecycle: "paused" },
+          {
+            id: "routine-1",
+            name: "Morning brief",
+            ...ROUTINE_DETAILS,
+            enabled: true,
+            lifecycle: "enabled",
+          },
+          {
+            id: "routine-2",
+            name: "Weekly review",
+            ...ROUTINE_DETAILS,
+            enabled: false,
+            lifecycle: "paused",
+          },
         ],
       }),
       deleteRoutines: async (threadId, routineIds) => {
@@ -2462,5 +2866,341 @@ describe("AkeruMastraHarness", () => {
     );
     assert.isFalse(suspended);
     assert.isFalse(deleted);
+  });
+});
+
+describe("terminal command tools", () => {
+  it("are matched by exact name, so connector tools keep their protection", () => {
+    expect(isTerminalCommandTool("ExternalShell")).toBe(true);
+    expect(isTerminalCommandTool("execute_command")).toBe(true);
+    expect(isTerminalCommandTool("supabase_execute_sql")).toBe(false);
+    expect(isTerminalCommandTool("stripe_process_payment")).toBe(false);
+  });
+});
+
+describe("native web search", () => {
+  const webSearchRuntime = {
+    toolsForThread: () => AKERU_TOOL_CATALOG.filter((tool) => tool.id === "WebSearch"),
+    requiresApproval: async () => false,
+    execute: async () => ({ status: "unavailable" }),
+  } as unknown as AkeruToolRuntime;
+  const toolsFor = (modelId: string) => {
+    const requestContext = new RequestContext();
+    requestContext.setRaw("controller", { resourceId: "thread-1", session: { modelId } });
+    return resolveAkeruTools(requestContext, {
+      authStorage: new AuthStorage("/tmp/akeru-unused-auth.json"),
+      getThreadTools: () => ({}),
+      toolRuntime: webSearchRuntime,
+    });
+  };
+  const providerToolId = (tool: unknown) =>
+    (tool as { readonly type?: string }).type === "provider"
+      ? (tool as { readonly id: string }).id
+      : undefined;
+
+  it("gives Claude and ChatGPT models the provider's own search and keeps the fallback for others", async () => {
+    expect(providerToolId((await toolsFor("anthropic/claude-sonnet-4-5")).WebSearch)).toBe(
+      "anthropic.web_search_20250305",
+    );
+    expect(providerToolId((await toolsFor("anthropic/claude-opus-4-6[1m]")).WebSearch)).toBe(
+      "anthropic.web_search_20250305",
+    );
+    expect(providerToolId((await toolsFor("openai/gpt-5.6-sol")).WebSearch)).toBe(
+      "openai.web_search",
+    );
+    for (const modelId of ["xai/grok-4.6", "kimi-for-coding/k2", "opencode-go/glm-5"]) {
+      const tools = await toolsFor(modelId);
+      assert.property(tools, "WebSearch");
+      expect(providerToolId(tools.WebSearch)).toBeUndefined();
+    }
+  });
+
+  it("does not add web search to a chat whose bot cannot use it", async () => {
+    const requestContext = new RequestContext();
+    requestContext.setRaw("controller", {
+      resourceId: "thread-1",
+      session: { modelId: "anthropic/claude-sonnet-4-5" },
+    });
+    const tools = await resolveAkeruTools(requestContext, {
+      authStorage: new AuthStorage("/tmp/akeru-unused-auth.json"),
+      getThreadTools: () => ({}),
+      toolRuntime: { ...webSearchRuntime, toolsForThread: () => [] } as AkeruToolRuntime,
+    });
+    assert.notProperty(tools, "WebSearch");
+  });
+
+  it("shows the work log the query and source pages, never the encrypted page content", async () => {
+    const tool = akeruNativeWebSearchTool("anthropic/claude-sonnet-4-5") as unknown as {
+      readonly transform: {
+        readonly display: {
+          readonly input: (context: { toolCallId: string; input?: unknown }) => unknown;
+          readonly output: (context: { toolCallId: string; output?: unknown }) => unknown;
+        };
+      };
+    };
+    expect(
+      tool.transform.display.input({ toolCallId: "call-1", input: { query: "zurich" } }),
+    ).toEqual({ query: "zurich" });
+    expect(
+      tool.transform.display.output({
+        toolCallId: "call-1",
+        output: [
+          {
+            type: "web_search_result",
+            url: "https://meteoswiss.admin.ch",
+            title: "MeteoSwiss",
+            pageAge: null,
+            encryptedContent: "secret",
+          },
+        ],
+      }),
+    ).toEqual({
+      query: "zurich",
+      sources: [{ url: "https://meteoswiss.admin.ch", title: "MeteoSwiss" }],
+    });
+    expect(
+      akeruWebSearchDisplay({
+        action: { type: "search", query: "zurich weather" },
+        sources: [
+          { type: "url", url: "https://weather.com" },
+          { type: "api", name: "oai-weather" },
+        ],
+      }),
+    ).toEqual({ query: "zurich weather", sources: [{ url: "https://weather.com" }] });
+    expect(akeruNativeWebSearchTool("xai/grok-4.6")).toBeUndefined();
+  });
+
+  it("asks Claude and ChatGPT bots to cite what they searched", () => {
+    const context = (modelId: string) => {
+      const requestContext = new RequestContext();
+      requestContext.setRaw("controller", {
+        session: { modelId },
+        state: { botConversation: true },
+      });
+      return resolveAkeruInstructions(requestContext);
+    };
+    expect(context("anthropic/claude-sonnet-4-5")).toContain("cite the pages you used");
+    expect(context("openai/gpt-5.6-sol")).toContain("cite the pages you used");
+    expect(context("xai/grok-4.6")).not.toContain("cite the pages you used");
+  });
+});
+
+describe("time gap note", () => {
+  const userMessage = (id: string, createdAt: string, role: "user" | "assistant" = "user") => ({
+    id,
+    role,
+    createdAt: new Date(createdAt),
+    content: { format: 2 as const, parts: [{ type: "text" as const, text: id }] },
+    threadId: "thread-gap",
+    resourceId: "thread-gap",
+  });
+
+  it("tells the bot how long the user was away after a long pause", async () => {
+    const engine = {
+      getThreadContext: vi.fn(() => ({ threadId: "thread-gap", resourceId: "thread-gap" })),
+      loadUnobservedMessages: vi.fn(async () => []),
+      getOrCreateRecord: vi.fn(async () => ({ activeObservations: "" })),
+      buildContextSystemMessages: vi.fn(async () => []),
+    } as unknown as ObservationalMemory;
+    const recall = vi.fn(async () => ({
+      messages: [
+        userMessage("earlier", "2026-10-13T08:00:00.000Z"),
+        userMessage("reply", "2026-10-13T08:00:05.000Z", "assistant"),
+      ],
+      hasMore: false,
+    }));
+    const processor = new AkeruPassiveObservationalMemoryProcessor(engine, {
+      recall,
+    } as unknown as Memory);
+    const messageList = new MessageList({ threadId: "thread-gap", resourceId: "thread-gap" });
+    messageList.add(userMessage("now", "2026-10-17T09:00:00.000Z"), "input");
+
+    await processor.processInputStep({ stepNumber: 0, messageList } as never);
+
+    expect(recall).toHaveBeenCalledWith({ threadId: "thread-gap", perPage: 200 });
+    expect(messageList.getSystemMessages("akeru-time-gap").map(({ content }) => content)).toEqual([
+      expect.stringContaining("The user's last message in this chat was 4 days ago."),
+    ]);
+  });
+
+  it("stays quiet for a short pause, a first message, or the current message itself", () => {
+    const current = userMessage("now", "2026-10-17T09:00:00.000Z");
+    expect(timeGapNote([userMessage("a", "2026-10-17T04:00:00.000Z")], [current])).toBeUndefined();
+    expect(timeGapNote([], [current])).toBeUndefined();
+    expect(timeGapNote([current], [current])).toBeUndefined();
+    expect(timeGapNote([userMessage("a", "2026-10-17T02:59:00.000Z")], [current])).toContain(
+      "6 hours ago",
+    );
+  });
+
+  it("describes pauses in the unit a person would use", () => {
+    const hour = 3_600_000;
+    expect(describeTimeGap(7 * hour)).toBe("7 hours");
+    expect(describeTimeGap(25 * hour)).toBe("1 day");
+    expect(describeTimeGap(4 * 24 * hour)).toBe("4 days");
+    expect(describeTimeGap(21 * 24 * hour)).toBe("3 weeks");
+    expect(describeTimeGap(150 * 24 * hour)).toBe("5 months");
+  });
+});
+
+describe("observational memory summary model", () => {
+  it("picks the same provider's small model and nothing for providers without one", () => {
+    expect(akeruSummaryModelId("anthropic/claude-opus-5")).toBe("anthropic/claude-haiku-4-5");
+    expect(akeruSummaryModelId("anthropic/claude-opus-4-6[1m]")).toBe("anthropic/claude-haiku-4-5");
+    expect(akeruSummaryModelId("openai/gpt-6-sol")).toBe("openai/gpt-5.6-luna");
+    expect(akeruSummaryModelId("anthropic/claude-haiku-4-5")).toBeUndefined();
+    expect(akeruSummaryModelId("openai/gpt-5.6-luna")).toBeUndefined();
+    for (const modelId of ["xai/grok-4.6", "kimi-for-coding/k3", "opencode-go/gpt-5.6-luna"]) {
+      expect(akeruSummaryModelId(modelId)).toBeUndefined();
+    }
+  });
+
+  it("summarizes on the small model over the chat's own instance and falls back to the chat model", () => {
+    const connections: string[] = [];
+    const resolveModel = akeruObservationModel({
+      authStorage: new AuthStorage("/tmp/akeru-unused-auth.json"),
+      getModelConnection: (instanceId) => {
+        connections.push(instanceId);
+        return {
+          environment: {},
+          instanceEnvironment: { ANTHROPIC_API_KEY: "instance-key" },
+          useSavedCredential: false,
+          instanceId,
+        };
+      },
+    });
+    const context = (modelId: string) => {
+      const requestContext = new RequestContext();
+      requestContext.setRaw("controller", {
+        session: { modelId },
+        state: { providerInstanceId: "claude-work" },
+      });
+      return { requestContext };
+    };
+
+    const claude = resolveModel(context("anthropic/claude-opus-5")) as unknown as ReadonlyArray<{
+      readonly model: { readonly modelId: string; readonly provider: string };
+      readonly maxRetries: number;
+    }>;
+    expect(claude.map(({ model }) => model.modelId)).toEqual(["claude-haiku-4-5", "claude-opus-5"]);
+    expect(new Set(claude.map(({ model }) => model.provider)).size).toBe(1);
+    expect(claude.every(({ maxRetries }) => maxRetries === 0)).toBe(true);
+    expect(connections).toEqual(["claude-work"]);
+
+    const grok = resolveModel({
+      requestContext: (() => {
+        const requestContext = new RequestContext();
+        requestContext.setRaw("controller", { session: { modelId: "xai/grok-4.6" } });
+        return requestContext;
+      })(),
+    });
+    expect(Array.isArray(grok)).toBe(false);
+  });
+});
+
+describe("stopped turns", () => {
+  it("keep the user's message and the partial reply for the next turn and memory", async () => {
+    const directory = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "akeru-stopped-turn-"));
+    const memoryParts = await createAkeruMastraMemory({
+      authStorage: new AuthStorage(NodePath.join(directory, "auth.json")),
+      memoryDbPath: NodePath.join(directory, "observational-memory.sqlite"),
+    });
+    const usage = { inputTokens: { total: 1 }, outputTokens: { total: 1 } };
+    const prompts: string[] = [];
+    const model = {
+      specificationVersion: "v3" as const,
+      provider: "akeru-test",
+      modelId: "slow",
+      supportedUrls: {},
+      doGenerate: async () => {
+        throw new Error("Only streaming is used.");
+      },
+      doStream: async (options: {
+        readonly prompt: unknown;
+        readonly abortSignal?: AbortSignal;
+      }) => {
+        const call = prompts.push(JSON.stringify(options.prompt));
+        return {
+          stream: new ReadableStream({
+            async start(controller) {
+              controller.enqueue({ type: "stream-start", warnings: [] });
+              controller.enqueue({ type: "text-start", id: "text" });
+              controller.enqueue({
+                type: "text-delta",
+                id: "text",
+                delta: call === 1 ? "Partial answer" : "Second answer",
+              });
+              // The first reply stalls until the user stops it.
+              if (call === 1) {
+                await new Promise<void>((resolve) => {
+                  if (options.abortSignal?.aborted) resolve();
+                  options.abortSignal?.addEventListener("abort", () => resolve(), { once: true });
+                });
+              }
+              controller.enqueue({ type: "text-end", id: "text" });
+              controller.enqueue({
+                type: "finish",
+                finishReason: { unified: "stop", raw: "stop" },
+                usage,
+              });
+              controller.close();
+            },
+          }),
+        };
+      },
+    };
+    const agent = new MastraAgent({
+      id: "akeru-stop-test",
+      name: "Akeru",
+      instructions: "Answer.",
+      model: model as never,
+      memory: memoryParts.memory,
+      inputProcessors: [memoryParts.processor],
+      outputProcessors: [memoryParts.processor],
+    });
+    const controller = new MastraAgentController({
+      id: "akeru-stop-test",
+      agent,
+      storage: memoryParts.storage,
+      memory: memoryParts.memory,
+      modes: [{ id: "build", name: "Build", defaultModelId: "akeru-test/slow" }],
+      defaultModeId: "build",
+    });
+    const textOf = (message: MastraDBMessage) =>
+      message.content.parts.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("");
+    try {
+      await controller.init();
+      const session = await controller.createSession({
+        id: "thread-stop",
+        ownerId: "akeru-test",
+        resourceId: "thread-stop",
+        threadId: "thread-stop",
+      });
+      const unsubscribe = session.subscribe((event) => {
+        if (event.type === "message_update" && JSON.stringify(event.message).includes("Partial")) {
+          session.abort();
+        }
+      });
+
+      await session.sendMessage({ content: "Tell me a long story." });
+      unsubscribe();
+      // The user's next message runs right after the stop, as a queued message does.
+      await session.sendMessage({ content: "Shorter, please." });
+
+      expect(prompts).toHaveLength(2);
+      expect(prompts[1]).toContain("Tell me a long story.");
+      expect(prompts[1]).toContain("Partial answer");
+      const stored = await memoryParts.memory.recall({ threadId: "thread-stop", perPage: false });
+      expect(stored.messages.map(textOf)).toEqual([
+        "Tell me a long story.",
+        "Partial answer",
+        "Shorter, please.",
+        "Second answer",
+      ]);
+    } finally {
+      await controller.destroy();
+      await memoryParts.close();
+      NodeFS.rmSync(directory, { recursive: true, force: true });
+    }
   });
 });

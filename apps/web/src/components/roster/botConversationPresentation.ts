@@ -1,6 +1,8 @@
 import { channelProviderLabel as sharedChannelProviderLabel } from "@akeru/client-runtime/channel-presentation";
 import { formatDate } from "@akeru/client-runtime/i18n";
 import type { OrchestrationMessage } from "@akeru/contracts";
+import type { TimestampFormat } from "@akeru/contracts/settings";
+import { getTimestampFormatOptions } from "../../timestampFormat";
 import type { RosterPresence } from "./roster.logic";
 
 export const channelProviderLabel = sharedChannelProviderLabel;
@@ -31,39 +33,12 @@ export function isBotConversationWorking(input: {
 }
 
 const SESSION_GAP_MS = 4 * 60 * 60 * 1000;
-const WEEKDAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
-const MONTH_NAMES = [
-  "Jan",
-  "Feb",
-  "Mar",
-  "Apr",
-  "May",
-  "Jun",
-  "Jul",
-  "Aug",
-  "Sep",
-  "Oct",
-  "Nov",
-  "Dec",
-] as const;
-
-function clockLabel(date: Date): string {
-  const hours = date.getHours();
-  const suffix = hours < 12 ? "AM" : "PM";
-  const hour12 = hours % 12 === 0 ? 12 : hours % 12;
-  return `${hour12}:${String(date.getMinutes()).padStart(2, "0")} ${suffix}`;
-}
 
 const SEPARATOR_DAY_OPTIONS: Intl.DateTimeFormatOptions = {
   weekday: "short",
   month: "short",
   day: "numeric",
 };
-const SEPARATOR_TIME_OPTIONS: Intl.DateTimeFormatOptions = { hour: "numeric", minute: "2-digit" };
-
-function isEnglish(locale: string): boolean {
-  return locale === "en" || locale.startsWith("en-");
-}
 
 function isSameDay(left: Date, right: Date): boolean {
   return (
@@ -77,8 +52,8 @@ function isSameDay(left: Date, right: Date): boolean {
  * Label for the separator above a message, or null when it continues the same sitting.
  * A separator appears for the first message, when the day changes, and after a long
  * enough gap that the next message reads as a new session. Callers pass the translated
- * `todayLabel` and the interface locale; English keeps its fixed "Sun, Aug 16 1:54 PM"
- * form and other locales use their own date and time order.
+ * `todayLabel`, the interface locale, and the Time format setting, so English reads
+ * "Sun, Aug 16 1:54 PM" (or "13:54" on a 24-hour clock).
  */
 export function conversationSeparatorLabel(
   createdAt: string,
@@ -86,6 +61,7 @@ export function conversationSeparatorLabel(
   now: Date = new Date(),
   todayLabel = "Today",
   locale = "en",
+  timestampFormat: TimestampFormat = "locale",
 ): string | null {
   const current = new Date(createdAt);
   if (Number.isNaN(current.getTime())) return null;
@@ -99,15 +75,11 @@ export function conversationSeparatorLabel(
     if (settled) return null;
   }
 
-  const today = isSameDay(current, now);
-  if (!isEnglish(locale)) {
-    const day = today ? todayLabel : formatDate(locale, current, SEPARATOR_DAY_OPTIONS);
-    return `${day} ${formatDate(locale, current, SEPARATOR_TIME_OPTIONS)}`;
-  }
-  const day = today
+  const day = isSameDay(current, now)
     ? todayLabel
-    : `${WEEKDAY_NAMES[current.getDay()]}, ${MONTH_NAMES[current.getMonth()]} ${current.getDate()}`;
-  return `${day} ${clockLabel(current)}`;
+    : formatDate(locale, current, SEPARATOR_DAY_OPTIONS);
+  const time = formatDate(locale, current, getTimestampFormatOptions(timestampFormat, false));
+  return `${day} ${time}`;
 }
 
 export interface BotConversationEntry {
@@ -127,6 +99,7 @@ export function buildBotConversationEntries(
   now: Date = new Date(),
   todayLabel = "Today",
   locale = "en",
+  timestampFormat: TimestampFormat = "locale",
 ): ReadonlyArray<BotConversationEntry> {
   return messages.map((message, index) => {
     const previous = index === 0 ? null : messages[index - 1];
@@ -136,6 +109,7 @@ export function buildBotConversationEntries(
       now,
       todayLabel,
       locale,
+      timestampFormat,
     );
     const sameAuthor =
       previous !== null &&
@@ -147,39 +121,50 @@ export function buildBotConversationEntries(
   });
 }
 
+/** A card post (readable or not) or a bot message carrying files: never folded into its turn. */
+function standsAlone(message: OrchestrationMessage): boolean {
+  return message.card !== undefined || (message.attachments?.length ?? 0) > 0;
+}
+
 /**
  * Bot chat shows each user message and one final assistant answer per turn.
  * Provider progress and intermediate assistant records stay behind the working
- * status so one provider turn cannot appear as several bot replies.
+ * status so one provider turn cannot appear as several bot replies. A message
+ * sent while the bot works joins its running turn, so each user message starts
+ * a new segment of that turn and every segment keeps its last answer. Cards are
+ * the exception: they wait for the user, so they show as soon as they arrive.
+ * That includes a card this build cannot read (decoded to null), which shows
+ * its text fallback. Files the bot sent stay too, since the Library links to
+ * them. Settled messages outside any turn (a check-in that messaged the user,
+ * a delegation result) are whole posts of their own, so each one stays visible.
  */
 export function visibleBotChatMessages(
   messages: ReadonlyArray<OrchestrationMessage>,
   working = false,
 ): ReadonlyArray<OrchestrationMessage> {
-  const latestAssistantIndexByResponse = new Map<string, number>();
-  let precedingUserId = "before-first-user";
+  const latestAssistantIndexBySegment = new Map<string, number>();
+  const segmentByIndex = new Map<number, string>();
   let lastUserIndex = -1;
 
   messages.forEach((message, index) => {
     if (message.role === "user" && String(message.id).startsWith("routine:")) return;
     if (message.role === "user") {
-      precedingUserId = message.id;
       lastUserIndex = index;
       return;
     }
-    if (message.role !== "assistant" || message.streaming) return;
-    latestAssistantIndexByResponse.set(message.turnId ?? precedingUserId, index);
+    if (message.role !== "assistant" || message.streaming || standsAlone(message)) return;
+    if (message.turnId == null) return;
+    const segment = `${message.turnId}:${lastUserIndex}`;
+    segmentByIndex.set(index, segment);
+    latestAssistantIndexBySegment.set(segment, index);
   });
 
-  precedingUserId = "before-first-user";
   return messages.filter((message, index) => {
-    if (message.role === "user" && String(message.id).startsWith("routine:")) return false;
-    if (message.role === "user") {
-      precedingUserId = message.id;
-      return true;
-    }
+    if (message.role === "user") return !String(message.id).startsWith("routine:");
     if (message.role !== "assistant" || message.streaming) return false;
+    if (standsAlone(message) || message.turnId == null) return true;
     if (working && index > lastUserIndex) return false;
-    return latestAssistantIndexByResponse.get(message.turnId ?? precedingUserId) === index;
+    const segment = segmentByIndex.get(index);
+    return segment !== undefined && latestAssistantIndexBySegment.get(segment) === index;
   });
 }

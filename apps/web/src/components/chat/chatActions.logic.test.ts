@@ -11,8 +11,6 @@ import {
 
 const NOW = "2026-09-27T12:00:00.000Z";
 const ALL_SUPPORTED: ChatActionSupport = {
-  settlement: true,
-  snooze: true,
   pinning: true,
   titleRegeneration: true,
 };
@@ -55,54 +53,42 @@ describe("resolveChatMenuState", () => {
       shell: shell(),
       supports: ALL_SUPPORTED,
       lastVisitedAt: "2026-09-27T10:01:00.000Z",
-      now: NOW,
     });
 
     expect(state).toMatchObject({
       isPinned: false,
-      isSettled: false,
-      isSnoozed: false,
-      canSettle: true,
-      canSnooze: true,
       canArchive: true,
       canMarkUnread: true,
       isRegeneratingTitle: false,
     });
   });
 
-  it("reports each reverse state so the menu can offer the way out", () => {
+  it("reports a pinned chat so the menu can offer the way out", () => {
+    const state = resolveChatMenuState({
+      shell: shell({ pinnedAt: "2026-09-27T11:00:00.000Z" }),
+      supports: ALL_SUPPORTED,
+      lastVisitedAt: undefined,
+    });
+
+    expect(state.isPinned).toBe(true);
+  });
+
+  it("keeps a chat settled or snoozed by an older version fully actionable", () => {
     const state = resolveChatMenuState({
       shell: shell({
-        pinnedAt: "2026-09-27T11:00:00.000Z",
         settledOverride: "settled",
         settledAt: "2026-09-27T11:00:00.000Z",
         snoozedUntil: "2026-09-28T09:00:00.000Z",
         snoozedAt: "2026-09-27T11:00:00.000Z",
       }),
       supports: ALL_SUPPORTED,
-      lastVisitedAt: undefined,
-      now: NOW,
+      lastVisitedAt: "2026-09-27T10:01:00.000Z",
     });
 
-    expect(state.isPinned).toBe(true);
-    expect(state.isSettled).toBe(true);
-    expect(state.isSnoozed).toBe(true);
-    expect(state.snoozedUntil).toBe("2026-09-28T09:00:00.000Z");
+    expect(state).toMatchObject({ canArchive: true, canMarkUnread: true });
   });
 
-  it("treats a snooze whose wake time passed as awake", () => {
-    const state = resolveChatMenuState({
-      shell: shell({ snoozedUntil: "2026-09-27T11:00:00.000Z" }),
-      supports: ALL_SUPPORTED,
-      lastVisitedAt: undefined,
-      now: NOW,
-    });
-
-    expect(state.isSnoozed).toBe(false);
-    expect(state.snoozedUntil).toBeNull();
-  });
-
-  it("blocks archive and settle while a turn runs", () => {
+  it("blocks archive while a turn runs", () => {
     const state = resolveChatMenuState({
       shell: shell({
         session: {
@@ -117,11 +103,9 @@ describe("resolveChatMenuState", () => {
       }),
       supports: ALL_SUPPORTED,
       lastVisitedAt: undefined,
-      now: NOW,
     });
 
     expect(state.canArchive).toBe(false);
-    expect(state.canSettle).toBe(false);
   });
 
   it("blocks archive while a session starts", () => {
@@ -139,26 +123,9 @@ describe("resolveChatMenuState", () => {
       }),
       supports: ALL_SUPPORTED,
       lastVisitedAt: undefined,
-      now: NOW,
     });
 
     expect(state.canArchive).toBe(false);
-  });
-
-  it("does not claim settled or snoozed on a server that cannot do either", () => {
-    const state = resolveChatMenuState({
-      shell: shell({
-        settledOverride: "settled",
-        settledAt: "2026-09-27T11:00:00.000Z",
-        snoozedUntil: "2026-09-28T09:00:00.000Z",
-      }),
-      supports: { ...ALL_SUPPORTED, settlement: false, snooze: false },
-      lastVisitedAt: undefined,
-      now: NOW,
-    });
-
-    expect(state.isSettled).toBe(false);
-    expect(state.isSnoozed).toBe(false);
   });
 
   it("only offers Mark unread when there is a finished turn that is not already unread", () => {
@@ -166,17 +133,32 @@ describe("resolveChatMenuState", () => {
       shell: shell(),
       supports: ALL_SUPPORTED,
       lastVisitedAt: "2026-09-27T10:00:59.999Z",
-      now: NOW,
     });
     const noTurn = resolveChatMenuState({
       shell: shell({ latestTurn: null }),
       supports: ALL_SUPPORTED,
       lastVisitedAt: undefined,
-      now: NOW,
     });
 
     expect(unread.canMarkUnread).toBe(false);
     expect(noTurn.canMarkUnread).toBe(false);
+  });
+
+  it("counts a message the bot posted on its own as a reply to mark unread", () => {
+    const posted = resolveChatMenuState({
+      shell: shell({
+        latestTurn: null,
+        latestMessagePreview: {
+          role: "assistant",
+          text: "CI is green",
+          createdAt: "2026-09-27T10:30:00.000Z",
+        },
+      }),
+      supports: ALL_SUPPORTED,
+      lastVisitedAt: "2026-09-27T10:30:00.000Z",
+    });
+
+    expect(posted.canMarkUnread).toBe(true);
   });
 });
 

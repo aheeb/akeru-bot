@@ -29,6 +29,7 @@ import { createModelCapabilities } from "@akeru/shared/model";
 import { resolveSpawnCommand } from "@akeru/shared/shell";
 import { codexAppServerArgs, resolveCodexLaunchArgs } from "./codexLaunchArgs.ts";
 import {
+  readableModelName,
   AUTH_PROBE_TIMEOUT_MS,
   buildServerProvider,
   type ServerProviderDraft,
@@ -244,7 +245,7 @@ function appendCustomCodexModels(
     seen.add(slug);
     customEntries.push({
       slug,
-      name: slug,
+      name: readableModelName(slug),
       isCustom: true,
       capabilities: fallbackCapabilities,
     });
@@ -362,7 +363,7 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
   // `~` is not shell-expanded when env vars are set via `child_process.spawn`,
   // so `CODEX_HOME=~/.codex_work` would reach codex verbatim and trip
   // "CODEX_HOME points to '~/.codex_work', but that path does not exist".
-  // Expand here for parity with `CodexTextGeneration`/`CodexSessionRuntime`.
+  // Expand here for parity with `CodexSessionRuntime`.
   const resolvedHomePath = input.homePath ? expandHomePath(input.homePath) : undefined;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const environment = {

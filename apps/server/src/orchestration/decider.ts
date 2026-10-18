@@ -1,15 +1,21 @@
 import {
+  CHAT_CARD_REPLACED_ACTION_ID,
+  chatCardReplyText,
   AKERU_DELEGATION_MAX_CONCURRENCY,
   AKERU_MEMORY_APPROVAL_REQUESTED_ACTIVITY,
   AKERU_DELEGATION_MAX_DEPTH,
   AKERU_DELEGATION_TRANSITIONS,
   acknowledgeAkeruDelegation,
   isAkeruDelegationResultPending,
+  isQuietRoutine,
+  isRoutineTriggerSchedule,
+  QUIET_RUN_LIMITS,
   releaseAkeruDelegationAcknowledgement,
   type AkeruDelegationPhase,
   type AkeruDelegationRecord,
   BALANCED_BOT_PERSONALITY_TONE,
   BotId,
+  DEFAULT_BOT_PROACTIVITY,
   DEFAULT_LOCAL_EXECUTION_MODE,
   DEFAULT_RUNTIME_MODE,
   EventId,
@@ -56,7 +62,7 @@ import {
   requireThreadNotArchived,
 } from "./commandInvariants.ts";
 import { projectEvent } from "./projector.ts";
-import { nextScheduledFor } from "../routines/schedule.ts";
+import { nextScheduledFor, onceScheduledAt, onceScheduleHasPassed } from "../routines/schedule.ts";
 
 const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
 
@@ -78,7 +84,47 @@ function userInputAnswerText(answers: Record<string, unknown>): string | null {
 // Session adoption takes seconds; a user message still unadopted after this
 // window is a failed/stale start, not pending work. Mirrors the client's
 // QUEUED_TURN_START_GRACE_MS in client-runtime threadSettled.ts.
+/** Why a one-time routine cannot be saved or turned on: its time is not in the future. */
+const ONCE_SCHEDULE_PASSED_DETAIL =
+  "A one-time routine needs a date and time in the future. Choose a new date to run it again.";
 const QUEUED_TURN_START_GRACE_MS = 2 * 60 * 1_000;
+/** Routine lifecycles that still hold a follow-up slot. */
+const PENDING_ROUTINE_LIFECYCLES = new Set(["approved", "enabled", "running"]);
+
+/**
+ * Why a bot-made routine breaks the follow-up and check-in caps, or null when
+ * it fits. Follow-ups are one-time and 5 minutes to 60 days out, with at most 5
+ * pending per bot; a bot has at most one check-in routine.
+ */
+const quietRoutineCapViolation = (
+  readModel: OrchestrationReadModel,
+  command: Extract<OrchestrationCommand, { type: "routine.create-approved" }>,
+): string | null => {
+  const sameBot = (readModel.routines ?? []).filter(
+    (routine) => routine.botId === command.botId && routine.lifecycle !== "deleted",
+  );
+  if (command.origin === "proactive") {
+    return sameBot.some((routine) => routine.origin === "proactive")
+      ? "This bot already has a check-in routine."
+      : null;
+  }
+  if (command.origin !== "bot") return null;
+  if (command.schedule.kind !== "once") return "A follow-up runs once; use a routine to repeat.";
+  const leadMs =
+    onceScheduledAt(command.schedule, command.timezone) - Date.parse(command.createdAt);
+  if (leadMs < QUIET_RUN_LIMITS.minFollowUpLeadMinutes * 60_000) {
+    return `A follow-up must be at least ${QUIET_RUN_LIMITS.minFollowUpLeadMinutes} minutes out.`;
+  }
+  if (leadMs > QUIET_RUN_LIMITS.maxFollowUpHorizonDays * 24 * 60 * 60_000) {
+    return `A follow-up can be at most ${QUIET_RUN_LIMITS.maxFollowUpHorizonDays} days out.`;
+  }
+  const pending = sameBot.filter(
+    (routine) => routine.origin === "bot" && PENDING_ROUTINE_LIFECYCLES.has(routine.lifecycle),
+  ).length;
+  return pending >= QUIET_RUN_LIMITS.activeFollowUpsPerBot
+    ? `This bot already has ${pending} follow-ups pending. Cancel one first.`
+    : null;
+};
 const TERMINAL_DELEGATION_PHASES = new Set<AkeruDelegationPhase["_tag"]>([
   "Failed",
   "Canceled",
@@ -259,11 +305,28 @@ function requireActiveResponder(input: {
 // The bot an assistant message is attributed to. A server-authored message may
 // name a bot explicitly: an active member of a group chat, or the chat's own bot
 // in a direct chat. Otherwise the thread's current responder answers.
+/** Answers are serialized here, so two devices racing on one card get one answer. */
+function cardAlreadyAnswered(
+  readModel: OrchestrationReadModel,
+  thread: OrchestrationReadModel["threads"][number],
+  messageId: MessageId,
+): boolean {
+  return (
+    (readModel.answeredCardMessageIds ?? []).includes(messageId) ||
+    thread.messages.some((message) => message.id === messageId && message.cardResponse)
+  );
+}
+
 const resolveAssistantMessageBot = Effect.fn("resolveAssistantMessageBot")(function* (input: {
   readonly readModel: OrchestrationReadModel;
   readonly command: Extract<
     OrchestrationCommand,
-    { type: "thread.message.assistant.delta" | "thread.message.assistant.complete" }
+    {
+      type:
+        | "thread.message.assistant.delta"
+        | "thread.message.assistant.complete"
+        | "thread.message.card.post";
+    }
   >;
   readonly thread: OrchestrationReadModel["threads"][number];
 }) {
@@ -410,6 +473,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
     case "thread.interaction-mode.set":
     case "thread.voice-transcript.append":
     case "thread.message.reaction.set":
+    case "thread.card.respond":
     case "thread.turn.interrupt":
     case "thread.approval.respond":
     case "thread.user-input.respond":
@@ -581,6 +645,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           imageProvider: command.imageProvider ?? null,
           personalityTone: command.personalityTone ?? BALANCED_BOT_PERSONALITY_TONE,
           voiceEnabled: command.voiceEnabled ?? false,
+          proactivity: command.proactivity ?? DEFAULT_BOT_PROACTIVITY,
           channelBindings: [],
           groupId: command.groupId,
           createdAt: command.createdAt,
@@ -711,6 +776,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             ? { personalityTone: command.personalityTone }
             : {}),
           ...(command.voiceEnabled !== undefined ? { voiceEnabled: command.voiceEnabled } : {}),
+          ...(command.proactivity !== undefined ? { proactivity: command.proactivity } : {}),
           ...(command.channelBindings !== undefined
             ? { channelBindings: command.channelBindings }
             : {}),
@@ -799,21 +865,62 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
     }
 
     case "bot.restore": {
-      yield* requireBotArchived({ readModel, command, botId: command.botId });
+      const archivedBot = yield* requireBotArchived({ readModel, command, botId: command.botId });
       const occurredAt = yield* nowIso;
-      return {
+      const restoredEvent = {
         ...(yield* withEventBase({
           aggregateKind: "bot",
           aggregateId: command.botId,
           occurredAt,
           commandId: command.commandId,
         })),
-        type: "bot.restored",
+        type: "bot.restored" as const,
         payload: {
           botId: command.botId,
           updatedAt: occurredAt,
         },
       };
+      // Archiving paused the bot's follow-ups at the archive time. Restoring
+      // turns back on the ones still ahead; check-ins come back on their own.
+      const resumedEvents: Array<Omit<OrchestrationEvent, "sequence">> = [];
+      for (const routine of readModel.routines ?? []) {
+        if (
+          routine.botId !== command.botId ||
+          routine.origin !== "bot" ||
+          routine.enabled ||
+          routine.lifecycle !== "paused" ||
+          routine.updatedAt !== archivedBot.archivedAt ||
+          routine.approvalVersion !== routine.procedureVersion
+        ) {
+          continue;
+        }
+        const nextRunAt = nextScheduledFor(
+          routine.schedule,
+          routine.timezone,
+          Date.parse(occurredAt),
+        );
+        if (nextRunAt === null) continue;
+        resumedEvents.push({
+          ...(yield* withEventBase({
+            aggregateKind: "routine",
+            aggregateId: routine.id,
+            occurredAt,
+            commandId: command.commandId,
+          })),
+          type: "routine.enabled",
+          payload: {
+            routine: {
+              ...routine,
+              enabled: true,
+              lifecycle: "enabled",
+              nextRunAt,
+              latestFailure: null,
+              updatedAt: occurredAt,
+            },
+          },
+        });
+      }
+      return resumedEvents.length === 0 ? restoredEvent : [restoredEvent, ...resumedEvents];
     }
 
     case "bot.delete": {
@@ -1806,8 +1913,24 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           detail: `Routine '${command.routineId}' already exists.`,
         });
       }
+      if (
+        onceScheduleHasPassed(command.schedule, command.timezone, Date.parse(command.createdAt))
+      ) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: ONCE_SCHEDULE_PASSED_DETAIL,
+        });
+      }
+      const capViolation = quietRoutineCapViolation(readModel, command);
+      if (capViolation !== null) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: capViolation,
+        });
+      }
       const routine = {
         id: command.routineId,
+        origin: command.origin ?? "user",
         botId: command.botId,
         targetThreadId: command.targetThreadId,
         job: command.job,
@@ -1854,6 +1977,13 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           detail: `Routine '${command.routineId}' is deleted.`,
         });
       }
+      // Follow-ups and check-ins are the bot's own: they can be canceled, not edited.
+      if (existing !== undefined && isQuietRoutine(existing)) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: `Routine '${command.routineId}' is a bot follow-up or check-in and cannot be edited.`,
+        });
+      }
       if (
         existing !== undefined &&
         command.expectedProcedureVersion !== undefined &&
@@ -1864,9 +1994,18 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           detail: `Routine '${command.routineId}' procedure version changed.`,
         });
       }
+      if (
+        onceScheduleHasPassed(command.schedule, command.timezone, Date.parse(command.createdAt))
+      ) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: ONCE_SCHEDULE_PASSED_DETAIL,
+        });
+      }
       const procedureVersion = (existing?.procedureVersion ?? 0) + 1;
       const routine = {
         id: command.routineId,
+        origin: "user" as const,
         botId: command.botId,
         targetThreadId: command.targetThreadId,
         job: command.job,
@@ -1950,15 +2089,24 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           detail: `Routine '${command.routineId}' requires approval before enable.`,
         });
       }
+      const nextRunAt = nextScheduledFor(
+        existing.schedule,
+        existing.timezone,
+        Date.parse(command.createdAt),
+      );
+      // Only a one-time routine runs out of slots; it needs a new date to run again.
+      // Webhook and email routines have no slots at all and wait for their event.
+      if (nextRunAt === null && !isRoutineTriggerSchedule(existing.schedule)) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: ONCE_SCHEDULE_PASSED_DETAIL,
+        });
+      }
       const routine = {
         ...existing,
         enabled: true,
         lifecycle: "enabled" as const,
-        nextRunAt: nextScheduledFor(
-          existing.schedule,
-          existing.timezone,
-          Date.parse(command.createdAt),
-        ),
+        nextRunAt,
         latestFailure: null,
         updatedAt: command.createdAt,
       };
@@ -2047,13 +2195,16 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         updatedAt: command.createdAt,
       };
       const run =
-        command.type === "routine.run.scheduled"
-          ? {
-              ...runBase,
-              trigger: command.trigger,
-              scheduledFor: command.scheduledFor,
-            }
-          : { ...runBase, trigger: command.trigger, scheduledFor: null };
+        command.type === "routine.run"
+          ? { ...runBase, trigger: command.trigger, scheduledFor: null }
+          : command.trigger === "webhook" || command.trigger === "email"
+            ? {
+                ...runBase,
+                trigger: command.trigger,
+                scheduledFor: command.scheduledFor,
+                event: command.event ?? { count: 1 },
+              }
+            : { ...runBase, trigger: command.trigger, scheduledFor: command.scheduledFor };
       const routine = {
         ...existing,
         lifecycle: "running" as const,
@@ -2087,10 +2238,9 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           detail: `Routine run '${command.runId}' does not exist.`,
         });
       }
-      // A run canceled or settled before it started stays ended, and a
-      // cancellation never overwrites a run that already ended.
+      // A run that ended keeps its outcome: nothing starts, settles, or
+      // cancels it again, so a late settlement cannot overwrite the first one.
       if (
-        (command.type === "routine.run.start" || command.type === "routine.run.cancel") &&
         existingRun.status !== "queued" &&
         existingRun.status !== "waiting-for-approval" &&
         existingRun.status !== "running"
@@ -2144,21 +2294,41 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
                     updatedAt: command.createdAt,
                   };
       const terminal = command.type !== "routine.run.start";
+      // A run a restart cut off fails without holding the routine against it:
+      // the routine keeps its state and moves on to its next slot. A one-time
+      // routine has no slot left, so it fails like any other run.
+      const interrupted = command.type === "routine.run.fail" && command.interrupted === true;
+      const interruptedNextRunAt =
+        interrupted && existing.enabled
+          ? nextScheduledFor(existing.schedule, existing.timezone, Date.parse(command.createdAt))
+          : null;
+      const keepsRoutine =
+        interrupted &&
+        (!existing.enabled ||
+          interruptedNextRunAt !== null ||
+          isRoutineTriggerSchedule(existing.schedule));
       const blockedOrFailed =
-        command.type === "routine.run.block" || command.type === "routine.run.fail";
+        (command.type === "routine.run.block" || command.type === "routine.run.fail") &&
+        !keepsRoutine;
+      // A one-time routine with no slot left after its run is done, not active.
+      const onceDone =
+        command.type === "routine.run.complete" &&
+        existing.schedule.kind === "once" &&
+        command.nextRunAt === null;
       const routine = {
         ...existing,
-        enabled: blockedOrFailed ? false : existing.enabled,
+        enabled: blockedOrFailed || onceDone ? false : existing.enabled,
         lifecycle:
           command.type === "routine.run.start"
             ? ("running" as const)
-            : command.type === "routine.run.block"
+            : command.type === "routine.run.block" && blockedOrFailed
               ? ("blocked" as const)
-              : command.type === "routine.run.fail"
+              : command.type === "routine.run.fail" && blockedOrFailed
                 ? ("failed" as const)
-                : command.type === "routine.run.complete" && existing.enabled
+                : command.type === "routine.run.complete" && existing.enabled && !onceDone
                   ? ("enabled" as const)
-                  : command.type === "routine.run.complete"
+                  : command.type === "routine.run.complete" &&
+                      (onceDone || existing.schedule.kind === "once")
                     ? ("completed" as const)
                     : existing.enabled
                       ? ("enabled" as const)
@@ -2166,14 +2336,17 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         nextRunAt:
           command.type === "routine.run.complete"
             ? command.nextRunAt
-            : blockedOrFailed
-              ? null
-              : existing.nextRunAt,
+            : interrupted
+              ? interruptedNextRunAt
+              : blockedOrFailed
+                ? null
+                : existing.nextRunAt,
         lastRunAt: terminal ? occurredAt : existing.lastRunAt,
         latestResult:
           command.type === "routine.run.complete" ? command.result : existing.latestResult,
         latestFailure:
-          command.type === "routine.run.block" || command.type === "routine.run.fail"
+          (command.type === "routine.run.block" || command.type === "routine.run.fail") &&
+          blockedOrFailed
             ? command.failure
             : existing.latestFailure,
         updatedAt: occurredAt,
@@ -3095,6 +3268,61 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         });
       }
 
+      // A card reply carries the card the normalizer loaded. The user message
+      // gets the bot-facing text, and the card records the answer in the same step.
+      const cardReply = command.message.cardReply;
+      const cardAction = cardReply?.card.actions.find((action) => action.id === cardReply.actionId);
+      if (cardReply && !cardAction) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: `Card action '${cardReply.actionId}' does not exist.`,
+        });
+      }
+      if (cardReply && cardAlreadyAnswered(readModel, targetThread, cardReply.messageId)) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: `Card '${cardReply.messageId}' was already answered.`,
+        });
+      }
+      const cardAnswer =
+        cardReply && cardAction
+          ? {
+              text: chatCardReplyText(
+                cardReply.card,
+                cardAction,
+                cardReply.values,
+                cardReply.messageId,
+              ),
+              reply: {
+                messageId: cardReply.messageId,
+                actionId: cardAction.id,
+                actionLabel: cardAction.label,
+              },
+              respondedEvent: {
+                ...(yield* withEventBase({
+                  aggregateKind: "thread",
+                  aggregateId: command.threadId,
+                  occurredAt: command.createdAt,
+                  commandId: command.commandId,
+                })),
+                type: "thread.message-card-responded",
+                payload: {
+                  threadId: command.threadId,
+                  messageId: cardReply.messageId,
+                  response: {
+                    actionId: cardAction.id,
+                    values: cardReply.values,
+                    respondedAt: command.createdAt,
+                    ...(command.senderPersonId !== undefined
+                      ? { personId: command.senderPersonId }
+                      : {}),
+                  },
+                  updatedAt: command.createdAt,
+                },
+              } satisfies Omit<OrchestrationEvent, "sequence">,
+            }
+          : null;
+
       const userMessageEvent: Omit<OrchestrationEvent, "sequence"> = {
         ...(yield* withEventBase({
           aggregateKind: "thread",
@@ -3107,8 +3335,9 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           threadId: command.threadId,
           messageId: command.message.messageId,
           role: "user",
-          text: command.message.text,
+          text: cardAnswer?.text ?? command.message.text,
           attachments: command.message.attachments,
+          ...(cardAnswer ? { cardReply: cardAnswer.reply } : {}),
           ...(command.message.channelOrigin !== undefined
             ? { channelOrigin: command.message.channelOrigin }
             : {}),
@@ -3201,6 +3430,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         ...(personAssignedEvent === null ? [] : [personAssignedEvent]),
         ...lifecycleResetEvents,
         ...acknowledgementEvents,
+        ...(cardAnswer ? [cardAnswer.respondedEvent] : []),
         userMessageEvent,
         turnStartRequestedEvent,
       ];
@@ -3556,18 +3786,109 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       };
     }
 
+    case "thread.message.card.post": {
+      const thread = yield* requireThread({
+        readModel,
+        command,
+        threadId: command.threadId,
+      });
+      const respondingBotId = yield* resolveAssistantMessageBot({ readModel, command, thread });
+      const posted: PlannedOrchestrationEvent = {
+        ...(yield* withEventBase({
+          aggregateKind: "thread",
+          aggregateId: command.threadId,
+          occurredAt: command.createdAt,
+          commandId: command.commandId,
+        })),
+        type: "thread.message-sent",
+        payload: {
+          threadId: command.threadId,
+          messageId: command.messageId,
+          role: "assistant",
+          text: command.text,
+          card: command.card,
+          turnId: command.turnId ?? null,
+          respondingBotId,
+          streaming: false,
+          createdAt: command.createdAt,
+          updatedAt: command.createdAt,
+        },
+      };
+      // A revision closes the card it replaces in the same step, so the earlier
+      // draft is never answerable once its revision is in the chat. The caller
+      // checked it is the bot's own card in this chat; one answered in the
+      // meantime keeps its answer and the revision posts alone.
+      const replaces = command.replacesMessageId;
+      if (replaces === undefined || cardAlreadyAnswered(readModel, thread, replaces)) {
+        return posted;
+      }
+      return [
+        posted,
+        {
+          ...(yield* withEventBase({
+            aggregateKind: "thread",
+            aggregateId: command.threadId,
+            occurredAt: command.createdAt,
+            commandId: command.commandId,
+          })),
+          type: "thread.message-card-responded",
+          payload: {
+            threadId: command.threadId,
+            messageId: replaces,
+            response: {
+              actionId: CHAT_CARD_REPLACED_ACTION_ID,
+              values: {},
+              respondedAt: command.createdAt,
+            },
+            updatedAt: command.createdAt,
+          },
+        },
+      ];
+    }
+
+    case "thread.card.respond": {
+      const thread = yield* requireThread({
+        readModel,
+        command,
+        threadId: command.threadId,
+      });
+      if (cardAlreadyAnswered(readModel, thread, command.messageId)) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: `Card '${command.messageId}' was already answered.`,
+        });
+      }
+      return {
+        ...(yield* withEventBase({
+          aggregateKind: "thread",
+          aggregateId: command.threadId,
+          occurredAt: command.createdAt,
+          commandId: command.commandId,
+        })),
+        type: "thread.message-card-responded",
+        payload: {
+          threadId: command.threadId,
+          messageId: command.messageId,
+          response: {
+            actionId: command.actionId,
+            values: command.values,
+            respondedAt: command.createdAt,
+            ...(command.personId !== undefined ? { personId: command.personId } : {}),
+          },
+          updatedAt: command.createdAt,
+        },
+      };
+    }
+
     case "thread.message.reaction.set": {
       const thread = yield* requireThread({
         readModel,
         command,
         threadId: command.threadId,
       });
-      if (!thread.messages.some((message) => message.id === command.messageId)) {
-        return yield* new OrchestrationCommandInvariantError({
-          commandType: command.type,
-          detail: `Message '${command.messageId}' is not visible in thread '${command.threadId}'.`,
-        });
-      }
+      // The command read model starts without messages after a restart, so the
+      // Normalizer (clients) and the channel runtime (bots) check that the
+      // message is in this thread against the projection.
       if (actor === undefined && command.botId === undefined) {
         return yield* new OrchestrationCommandInvariantError({
           commandType: command.type,
@@ -3777,6 +4098,73 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         },
       };
       return [unsettledEvent, activityAppendedEvent];
+    }
+
+    case "thread.restart-requests.expire": {
+      const thread = yield* requireThread({
+        readModel,
+        command,
+        threadId: command.threadId,
+      });
+      const eventBase = (metadata: OrchestrationEvent["metadata"] = {}) =>
+        withEventBase({
+          aggregateKind: "thread",
+          aggregateId: command.threadId,
+          occurredAt: command.createdAt,
+          commandId: command.commandId,
+          metadata,
+        });
+      const events: Array<Omit<OrchestrationEvent, "sequence">> = [];
+      for (const activity of command.activities) {
+        const requestId =
+          typeof activity.payload === "object" &&
+          activity.payload !== null &&
+          typeof (activity.payload as { requestId?: unknown }).requestId === "string"
+            ? ((activity.payload as { requestId: string })
+                .requestId as OrchestrationEvent["metadata"]["requestId"])
+            : undefined;
+        events.push({
+          ...(yield* eventBase(requestId !== undefined ? { requestId } : {})),
+          type: "thread.activity-appended",
+          payload: { threadId: command.threadId, activity },
+        });
+      }
+      const endTurn = command.endTurn;
+      if (endTurn !== undefined) {
+        const message = {
+          threadId: command.threadId,
+          messageId: endTurn.messageId,
+          role: "assistant" as const,
+          turnId: endTurn.turnId ?? null,
+          respondingBotId: thread.respondingBotId ?? null,
+          createdAt: command.createdAt,
+          updatedAt: command.createdAt,
+        };
+        events.push(
+          {
+            ...(yield* eventBase()),
+            type: "thread.message-sent",
+            payload: { ...message, text: endTurn.text, streaming: true },
+          },
+          {
+            ...(yield* eventBase()),
+            type: "thread.message-sent",
+            payload: { ...message, text: "", streaming: false },
+          },
+          {
+            ...(yield* eventBase()),
+            type: "thread.session-set",
+            payload: { threadId: command.threadId, session: endTurn.session },
+          },
+        );
+      }
+      if (events.length === 0) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: `Thread '${command.threadId}' has no restart requests to expire.`,
+        });
+      }
+      return events;
     }
 
     case "thread.history.restore": {

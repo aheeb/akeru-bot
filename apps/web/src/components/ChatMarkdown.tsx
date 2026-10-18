@@ -13,7 +13,13 @@ import {
   TriangleAlertIcon,
   WrapTextIcon,
 } from "lucide-react";
-import type { EnvironmentId, ScopedThreadRef, ServerProviderSkill } from "@akeru/contracts";
+import type {
+  EnvironmentId,
+  ExecutionEnvironmentPlatformOs,
+  FileManagerRevealKind,
+  ScopedThreadRef,
+  ServerProviderSkill,
+} from "@akeru/contracts";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -57,10 +63,6 @@ import { CHAT_FILE_TAG_CHIP_CLASS_NAME, FileTagChipContent } from "./chat/FileTa
 import { PierreEntryIcon } from "./chat/PierreEntryIcon";
 import { SettingsLinkChip } from "./chat/SettingsLinkChip";
 import {
-  revealInFileExplorerLabelForKind,
-  revealInFileExplorerLabelForOs,
-} from "./preview/fileExplorerLabel";
-import {
   resolveExternalWebLinkHost,
   showExternalLinkContextMenu,
 } from "./chat/externalLinkContextMenu";
@@ -75,9 +77,7 @@ import { recordVisitForThread } from "../browserHistoryStore";
 import {
   PreferredEditorEnvironmentRequiredError,
   useOpenInPreferredEditor,
-  usePreferredEditor,
 } from "../editorPreferences";
-import { openInEditorMenuLabel } from "../editorLabels";
 import { useI18n } from "../i18n";
 import { resolveDiffThemeName, type DiffThemeName } from "../lib/diffRendering";
 import { fnv1a32 } from "../lib/diffRendering";
@@ -123,7 +123,6 @@ import { writeTextToClipboard } from "../hooks/useCopyToClipboard";
 import { isPreviewSupportedInRuntime } from "../previewStateStore";
 import { MARKDOWN_DIFF_LANGUAGES, parseMarkdownDiff } from "../markdownDiff";
 import { parseSettingsDeepLink } from "../settingsDeepLink";
-import { DiffStatLabel, hasNonZeroStat } from "./chat/DiffStatLabel";
 import { resolvePathLinkTarget } from "../terminal-links";
 import {
   isBrowserPreviewFile,
@@ -829,15 +828,12 @@ function MarkdownCodeBlock({
   language,
   fenceTitle,
   theme,
-  headerDetail,
   children,
 }: {
   code: string;
   language: string;
   fenceTitle: string | null;
   theme: "light" | "dark";
-  /** Extra header content after the title, such as diff line counts. */
-  headerDetail?: ReactNode;
   children: ReactNode;
 }) {
   const [copied, setCopied] = useState(false);
@@ -898,7 +894,6 @@ function MarkdownCodeBlock({
             language={language}
             theme={theme}
           />
-          {headerDetail}
         </span>
         <span
           className="flex items-center gap-0.5"
@@ -955,7 +950,7 @@ function diffBlockTitle(fenceTitle: string | null, files: ReadonlyArray<string>)
 
 /**
  * ```diff and ```patch fences render as a change card: per-line add/remove
- * tints and a header with the file and line counts. Parsing is line-local, so
+ * tints under a header with the file name. Parsing is line-local, so
  * a streaming diff never repaints lines that already arrived.
  */
 function MarkdownDiffBlock({
@@ -971,27 +966,8 @@ function MarkdownDiffBlock({
 }) {
   const diff = useMemo(() => parseMarkdownDiff(code), [code]);
   const title = diffBlockTitle(fenceTitle, diff.files);
-  const fileCount = diff.files.length > 1 ? `${diff.files.length} files` : null;
   return (
-    <MarkdownCodeBlock
-      code={code}
-      language={language}
-      fenceTitle={title}
-      theme={theme}
-      headerDetail={
-        <>
-          {fileCount ? <span className="shrink-0">{fileCount}</span> : null}
-          {hasNonZeroStat(diff) ? (
-            <DiffStatLabel
-              additions={diff.additions}
-              deletions={diff.deletions}
-              layout="inline"
-              className="shrink-0"
-            />
-          ) : null}
-        </>
-      }
-    >
+    <MarkdownCodeBlock code={code} language={language} fenceTitle={title} theme={theme}>
       <pre className="chat-markdown-diff">
         <code>
           {diff.lines.map((line, index) => (
@@ -1089,19 +1065,33 @@ function UncachedShikiCodeBlock({
   );
 }
 
+/** The file manager an environment's OS reveals files in when the server names none. */
+function fileManagerKindForOs(os: ExecutionEnvironmentPlatformOs): FileManagerRevealKind {
+  if (os === "darwin") return "finder";
+  if (os === "windows") return "file-explorer";
+  return "files";
+}
+
+function showInFileManagerLabel(
+  kind: FileManagerRevealKind,
+  t: ReturnType<typeof useI18n>["t"],
+): string {
+  if (kind === "finder") return t("Show in Finder");
+  if (kind === "file-explorer") return t("Show in File Explorer");
+  return t("Show in Files");
+}
+
 interface MarkdownFileLinkProps {
   href: string;
   targetPath: string;
   iconPath: string;
-  displayPath: string;
   label: string;
   copyMarkdown: string;
   theme: "light" | "dark";
   onOpen?: ((targetPath: string) => Promise<AtomCommandResult<unknown, unknown>>) | undefined;
-  openInEditorMenuLabel: string;
   onOpenInBrowser?: (() => Promise<AtomCommandResult<unknown, unknown>>) | undefined;
   onReveal?: (() => Promise<AtomCommandResult<unknown, unknown>>) | undefined;
-  /** Platform-specific menu label ("Reveal in Finder", ...); required for the
+  /** Platform-specific menu label ("Show in Finder", ...); required for the
       reveal item to show. */
   revealLabel?: string | undefined;
   className?: string | undefined;
@@ -1461,12 +1451,10 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
   href,
   targetPath,
   iconPath,
-  displayPath,
   label,
   copyMarkdown,
   theme,
   onOpen,
-  openInEditorMenuLabel,
   onOpenInBrowser,
   onReveal,
   revealLabel,
@@ -1587,12 +1575,9 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
     })();
   }, [onReveal, t, targetPath]);
 
-  const handleCopy = useCallback(
-    (value: string, copyTarget: "Relative path" | "Full path") => {
-      const failedTitle =
-        copyTarget === "Relative path"
-          ? t("Failed to copy relative path")
-          : t("Failed to copy full path");
+  const handleCopyPath = useCallback(
+    (value: string) => {
+      const failedTitle = t("Couldn't copy the path");
       if (typeof window === "undefined" || !navigator.clipboard?.writeText) {
         toastManager.add(
           stackedThreadToast({
@@ -1608,16 +1593,12 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
         () => {
           toastManager.add({
             type: "success",
-            title:
-              copyTarget === "Relative path" ? t("Relative path copied") : t("Full path copied"),
+            title: t("Path copied"),
             description: value,
           });
         },
         (error) => {
-          reportMarkdownActionFailure(
-            { operation: "copy-file-path", target: targetPath, copyTarget },
-            error,
-          );
+          reportMarkdownActionFailure({ operation: "copy-file-path", target: targetPath }, error);
           toastManager.add(
             stackedThreadToast({
               type: "error",
@@ -1631,6 +1612,24 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
     [t, targetPath],
   );
 
+  const canOpenInEditor = onOpen !== undefined;
+  const canOpenInBrowser = onOpenInBrowser !== undefined;
+  const hasPrimaryAction = hasMarkdownFilePrimaryAction({ canOpenInEditor, canOpenInBrowser });
+  const useBrowserPrimaryAction = shouldUseMarkdownFileBrowserPrimaryAction({
+    iconPath,
+    canOpenInEditor,
+    canOpenInBrowser,
+  });
+
+  /** What a plain click does: preview files open in the browser, the rest with the default app. */
+  const handleOpen = useCallback(() => {
+    if (useBrowserPrimaryAction || !onOpen) {
+      handleOpenInBrowser();
+      return;
+    }
+    handleOpenInEditor();
+  }, [handleOpenInBrowser, handleOpenInEditor, onOpen, useBrowserPrimaryAction]);
+
   const showFileContextMenu = useCallback(
     async (position: { x: number; y: number }) => {
       const api = readLocalApi();
@@ -1639,35 +1638,23 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
       try {
         const clicked = await api.contextMenu.show(
           [
-            ...(onOpen ? ([{ id: "open", label: openInEditorMenuLabel }] as const) : []),
-            ...(onOpenInBrowser
-              ? ([{ id: "open-in-browser", label: t("Open in integrated browser") }] as const)
-              : []),
+            ...(hasPrimaryAction ? ([{ id: "open", label: t("Open") }] as const) : []),
             ...(onReveal && revealLabel ? ([{ id: "reveal", label: revealLabel }] as const) : []),
-            { id: "copy-relative", label: t("Copy relative path") },
-            { id: "copy-full", label: t("Copy full path") },
+            { id: "copy", label: t("Copy path") },
           ] as const,
           position,
         );
 
         if (clicked === "open") {
-          handleOpenInEditor();
-          return;
-        }
-        if (clicked === "open-in-browser") {
-          handleOpenInBrowser();
+          handleOpen();
           return;
         }
         if (clicked === "reveal") {
           handleRevealInFileManager();
           return;
         }
-        if (clicked === "copy-relative") {
-          handleCopy(displayPath, "Relative path");
-          return;
-        }
-        if (clicked === "copy-full") {
-          handleCopy(targetPath, "Full path");
+        if (clicked === "copy") {
+          handleCopyPath(targetPath);
         }
       } catch (cause) {
         reportMarkdownActionFailure(
@@ -1677,15 +1664,11 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
       }
     },
     [
-      displayPath,
-      handleCopy,
-      handleOpenInBrowser,
-      handleOpenInEditor,
+      handleCopyPath,
+      handleOpen,
       handleRevealInFileManager,
-      onOpenInBrowser,
-      onOpen,
+      hasPrimaryAction,
       onReveal,
-      openInEditorMenuLabel,
       revealLabel,
       t,
       targetPath,
@@ -1707,15 +1690,6 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
     },
     [showFileContextMenu],
   );
-
-  const canOpenInEditor = onOpen !== undefined;
-  const canOpenInBrowser = onOpenInBrowser !== undefined;
-  const hasPrimaryAction = hasMarkdownFilePrimaryAction({ canOpenInEditor, canOpenInBrowser });
-  const useBrowserPrimaryAction = shouldUseMarkdownFileBrowserPrimaryAction({
-    iconPath,
-    canOpenInEditor,
-    canOpenInBrowser,
-  });
 
   return (
     <Tooltip>
@@ -1789,12 +1763,10 @@ function areMarkdownFileLinkPropsEqual(
     previous.href === next.href &&
     previous.targetPath === next.targetPath &&
     previous.iconPath === next.iconPath &&
-    previous.displayPath === next.displayPath &&
     previous.label === next.label &&
     previous.copyMarkdown === next.copyMarkdown &&
     previous.theme === next.theme &&
     previous.onOpen === next.onOpen &&
-    previous.openInEditorMenuLabel === next.openInEditorMenuLabel &&
     previous.onOpenInBrowser === next.onOpenInBrowser &&
     previous.onReveal === next.onReveal &&
     previous.revealLabel === next.revealLabel &&
@@ -1811,6 +1783,7 @@ function useChatMarkdownState({
   isStreaming = false,
   skills = EMPTY_MARKDOWN_SKILLS,
 }: ChatMarkdownProps) {
+  const { t } = useI18n();
   const { resolvedTheme } = useTheme();
   const createAssetUrl = useAtomQueryRunner(assetEnvironment.createUrl, {
     reportFailure: false,
@@ -1827,22 +1800,22 @@ function useChatMarkdownState({
   const preparedConnection = usePreparedConnection(environmentId);
   const serverConfig = useAtomValue(serverEnvironment.configValueAtom(environmentId));
   const availableEditors = serverConfig?.availableEditors ?? [];
-  const [preferredEditor] = usePreferredEditor(availableEditors);
-  const preferredEditorMenuLabel = openInEditorMenuLabel(preferredEditor);
   const openInPreferredEditor = useOpenInPreferredEditor(environmentId, availableEditors);
   const openInEditor = useAtomCommand(shellEnvironment.openInEditor, {
     reportFailure: false,
   });
+  const canOpenWithDefaultApp =
+    environmentId !== null && serverConfig?.availableEditors.includes("file-manager") === true;
   const revealInFileManagerLabel =
-    environmentId !== null &&
-    serverConfig?.shellRevealInFileManager === true &&
-    serverConfig.availableEditors.includes("file-manager")
-      ? serverConfig.shellRevealInFileManagerKind === undefined
-        ? revealInFileExplorerLabelForOs(serverConfig.environment.platform.os)
-        : revealInFileExplorerLabelForKind(serverConfig.shellRevealInFileManagerKind)
+    canOpenWithDefaultApp && serverConfig?.shellRevealInFileManager === true
+      ? showInFileManagerLabel(
+          serverConfig.shellRevealInFileManagerKind ??
+            fileManagerKindForOs(serverConfig.environment.platform.os),
+          t,
+        )
       : undefined;
-  const revealFileInFileManager = useCallback(
-    (filePath: string) => {
+  const launchFileManager = useCallback(
+    (filePath: string, reveal: boolean) => {
       if (environmentId === null) {
         return Promise.resolve(
           AsyncResult.failure<void, PreferredEditorEnvironmentRequiredError>(
@@ -1852,7 +1825,7 @@ function useChatMarkdownState({
       }
       return openInEditor({
         environmentId,
-        input: { cwd: filePath, editor: "file-manager", reveal: true },
+        input: { cwd: filePath, editor: "file-manager", reveal },
       });
     },
     [environmentId, openInEditor],
@@ -1971,20 +1944,33 @@ function useChatMarkdownState({
     [cwd, environmentId, searchProjectEntries],
   );
   // A bare filename resolves to the workspace root, which is rarely where the
-  // file is, so ask the index before opening it in the editor.
-  const openMarkdownFileInEditor = useCallback(
+  // file is, so ask the index before opening it. Files open with the computer's
+  // default app; without a file manager they fall back to the preferred editor.
+  const openMarkdownFile = useCallback(
     async (fileLinkMeta: MarkdownFileLinkMeta) => {
       const workspaceRelativePath = fileLinkMeta.workspaceRelativePath;
       const match = workspaceRelativePath
         ? await findWorkspaceBasenameMatch(workspaceRelativePath)
         : null;
+      if (canOpenWithDefaultApp) {
+        return launchFileManager(
+          match && cwd ? resolvePathLinkTarget(match, cwd) : fileLinkMeta.filePath,
+          false,
+        );
+      }
       if (!match || !cwd) return openInPreferredEditor(fileLinkMeta.targetPath);
       const position = fileLinkMeta.line
         ? `:${fileLinkMeta.line}${fileLinkMeta.column ? `:${fileLinkMeta.column}` : ""}`
         : "";
       return openInPreferredEditor(`${resolvePathLinkTarget(match, cwd)}${position}`);
     },
-    [cwd, findWorkspaceBasenameMatch, openInPreferredEditor],
+    [
+      canOpenWithDefaultApp,
+      cwd,
+      findWorkspaceBasenameMatch,
+      launchFileManager,
+      openInPreferredEditor,
+    ],
   );
   const revealMarkdownFileInFileManager = useCallback(
     async (fileLinkMeta: MarkdownFileLinkMeta) => {
@@ -1993,9 +1979,9 @@ function useChatMarkdownState({
         ? await findWorkspaceBasenameMatch(workspaceRelativePath)
         : null;
       const filePath = match && cwd ? resolvePathLinkTarget(match, cwd) : fileLinkMeta.filePath;
-      return revealFileInFileManager(filePath);
+      return launchFileManager(filePath, true);
     },
-    [cwd, findWorkspaceBasenameMatch, revealFileInFileManager],
+    [cwd, findWorkspaceBasenameMatch, launchFileManager],
   );
   const fileLinkChip = useCallback(
     (fileLinkMeta: MarkdownFileLinkMeta, copyMarkdown: string, className?: string) => {
@@ -2017,12 +2003,10 @@ function useChatMarkdownState({
           href={fileLinkMeta.targetPath}
           targetPath={fileLinkMeta.targetPath}
           iconPath={fileLinkMeta.filePath}
-          displayPath={fileLinkMeta.displayPath}
           label={labelParts.join(" · ")}
           copyMarkdown={copyMarkdown}
           theme={resolvedTheme}
-          {...(canUseShellActions ? { onOpen: () => openMarkdownFileInEditor(fileLinkMeta) } : {})}
-          openInEditorMenuLabel={preferredEditorMenuLabel}
+          {...(canUseShellActions ? { onOpen: () => openMarkdownFile(fileLinkMeta) } : {})}
           onReveal={
             canUseShellActions && revealInFileManagerLabel !== undefined
               ? () => revealMarkdownFileInFileManager(fileLinkMeta)
@@ -2043,9 +2027,8 @@ function useChatMarkdownState({
     [
       canUseShellActions,
       fileLinkParentSuffixByPath,
-      openMarkdownFileInEditor,
+      openMarkdownFile,
       openMarkdownFileInPreview,
-      preferredEditorMenuLabel,
       resolvedTheme,
       revealInFileManagerLabel,
       revealMarkdownFileInFileManager,

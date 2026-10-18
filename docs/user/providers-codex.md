@@ -5,7 +5,7 @@ Akeru. You do not need the Codex CLI for Akeru bot turns.
 
 ## Connect ChatGPT
 
-1. Open **Settings > Providers**.
+1. Open **Settings > Accounts**.
 2. Find **ChatGPT** and select **Connect**.
 3. Copy the displayed device code, then open the sign-in page and enter it.
 4. Approve access with the ChatGPT account that this environment should use.
@@ -21,8 +21,8 @@ connect the ChatGPT image provider.
 New bots use GPT-6 Sol when it is available to the connected account. You can choose another model
 in the bot's settings.
 
-To use a second ChatGPT account, add a Codex instance on the same provider page, then connect its
-account in that instance's **Instance account** section. Choose the instance when assigning a bot or
+To use a second ChatGPT account, open **Advanced** on the same provider page and add a Codex
+instance there, then connect its account in that instance's **Instance account** section. Choose the instance when assigning a bot or
 selecting a model. Each instance keeps its own sign-in. Disconnecting one removes only its saved
 credential; deleting the instance removes its credential too.
 
@@ -55,7 +55,7 @@ See [Permission modes](./permission-modes.md) for the complete mode behavior.
 
 If Codex cannot start:
 
-1. Open **Settings > Providers**.
+1. Open **Settings > Accounts**.
 2. Check the ChatGPT status.
 3. Select **Check OAuth**.
 4. Select **Reconnect** if the check fails.

@@ -7,6 +7,7 @@
 export const SETTINGS_DEEP_LINK_IDS = [
   "general",
   "local-execution",
+  "auto-review",
   "appearance",
   "keybindings",
   "providers",

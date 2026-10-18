@@ -231,7 +231,8 @@ describe("derivePendingApprovals", () => {
     expect(derivePendingApprovals(activities)).toEqual([
       {
         requestId: "req-dynamic-tool",
-        requestKind: "command",
+        // A tool call is never shown as a command.
+        requestKind: "tool",
         createdAt: "2026-02-23T00:00:01.000Z",
         detail: "Search the web",
       },

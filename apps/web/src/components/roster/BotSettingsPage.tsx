@@ -9,6 +9,7 @@ import {
   botImageProviderOptionLabel,
   globalDefaultOptionLabel,
 } from "@akeru/client-runtime/image-generation";
+import { BOT_PROACTIVITY_LEVELS } from "@akeru/client-runtime/routines";
 import { driverSupportsDelegation } from "@akeru/shared/delegationProviders";
 import { Brain02Icon, Edit02Icon, Link02Icon } from "@hugeicons/core-free-icons";
 import { useBlocker, useCanGoBack, useNavigate } from "@tanstack/react-router";
@@ -26,6 +27,7 @@ import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { squashAtomCommandFailure } from "@akeru/client-runtime/state/runtime";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { AdvancedDisclosure } from "../settings/AdvancedDisclosure";
 import { SettingsPageContainer, SettingsRow, SettingsSection } from "../settings/settingsLayout";
 import { SidebarInset } from "../ui/sidebar";
 import {
@@ -183,11 +185,23 @@ function BotSettingsForm({
       : serverEnvironment.subscriptionAuth({ environmentId, input: {} }),
   );
   const draft = useBotProfileDraft(bot, onSave);
+  // Follow-ups and check-ins need Akeru's controller, like handing off work.
+  const canFollowUp = draft.activeEntry
+    ? driverSupportsDelegation(draft.activeEntry.driverKind)
+    : true;
+  const proactivityLevel =
+    BOT_PROACTIVITY_LEVELS.find((entry) => entry.level === draft.proactivityLevel) ??
+    BOT_PROACTIVITY_LEVELS[1];
   const [avatarOpen, setAvatarOpen] = useState(false);
   const [memoryOpen, setMemoryOpen] = useState(false);
   const [channelsOpen, setChannelsOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const deletedRef = useRef(false);
+  // A link to a section, such as a bot chat's Change model, lands on it.
+  useEffect(() => {
+    const section = window.location.hash.slice(1);
+    if (section) document.getElementById(section)?.scrollIntoView({ block: "start" });
+  }, []);
 
   const shouldBlockNavigation = useCallback(async () => {
     if (deletedRef.current || !draft.dirty) return false;
@@ -235,7 +249,8 @@ function BotSettingsForm({
         toastManager.add({
           type: "error",
           title: t("Could not delete {name}", { name: bot.name }),
-          description: error instanceof Error ? error.message : t("The command failed."),
+          description:
+            error instanceof Error ? error.message : t("Something went wrong. Try again."),
         });
         return;
       }
@@ -403,6 +418,46 @@ function BotSettingsForm({
               />
             }
           />
+
+          <SettingsRow
+            id="proactive"
+            title={t("Proactive")}
+            description={
+              canFollowUp
+                ? t(proactivityLevel.description)
+                : t(
+                    "This bot's provider cannot follow up or check in. Choose a model on another provider to turn this on.",
+                  )
+            }
+            control={
+              <Select
+                value={draft.proactivityLevel}
+                disabled={!canFollowUp}
+                onValueChange={(value) => {
+                  const level = BOT_PROACTIVITY_LEVELS.find((entry) => entry.level === value);
+                  if (!level) return;
+                  draft.setProactivityLevel(level.level);
+                  draft.markChanged();
+                }}
+              >
+                <SelectTrigger className="w-full sm:w-48" aria-label={t("Proactive")}>
+                  <SelectValue>{t(proactivityLevel.label)}</SelectValue>
+                </SelectTrigger>
+                <SelectPopup align="end" alignItemWithTrigger={false}>
+                  {BOT_PROACTIVITY_LEVELS.map((entry) => (
+                    <SelectItem key={entry.level} value={entry.level}>
+                      <span className="flex flex-col gap-0.5">
+                        <span>{t(entry.label)}</span>
+                        <span className="text-xs text-muted-foreground">
+                          {t(entry.description)}
+                        </span>
+                      </span>
+                    </SelectItem>
+                  ))}
+                </SelectPopup>
+              </Select>
+            }
+          />
         </SettingsSection>
 
         <SettingsSection id="model" title={t("Model & usage")}>
@@ -434,7 +489,7 @@ function BotSettingsForm({
 
           {draft.showModelOptions && draft.activeEntry ? (
             <SettingsRow
-              title={t("Reasoning")}
+              title={t("Thinking time")}
               description={t("How much thinking this bot spends before it answers.")}
               control={
                 <TraitsPicker
@@ -452,39 +507,6 @@ function BotSettingsForm({
             />
           ) : null}
 
-          {draft.resolvedUsageCap.available ? (
-            <SettingsRow
-              title={t("Token hard stop")}
-              description={t(
-                "Stop this bot once it has spent this many tokens. Leave empty for no limit.",
-              )}
-              control={
-                <Input
-                  className="w-full sm:w-40"
-                  aria-label={t("Token hard stop")}
-                  type="number"
-                  inputMode="numeric"
-                  min={1}
-                  step={1}
-                  value={draft.usageCap}
-                  placeholder={t("No limit")}
-                  onChange={(event) => {
-                    draft.setUsageCap(event.currentTarget.value);
-                    draft.markChanged();
-                  }}
-                />
-              }
-            />
-          ) : (
-            <SettingsRow
-              title={t("Token hard stop")}
-              description={t(
-                "This provider reports occupancy rather than tokens, so a token limit does not apply.",
-              )}
-              control={<span className="text-sm text-muted-foreground">{t("Unavailable")}</span>}
-            />
-          )}
-
           <SettingsRow title={t("Usage")} description={t("What this bot has spent so far.")}>
             <div className="mt-3 max-w-2xl pb-3.5">
               <BotUsageSection environmentId={environmentId} botId={bot.id} />
@@ -493,38 +515,6 @@ function BotSettingsForm({
         </SettingsSection>
 
         <SettingsSection id="workspace" title={t("Workspace")}>
-          <SettingsRow
-            title={t("Sandbox")}
-            description={t("Where this bot runs commands and edits files.")}
-            control={
-              <Select
-                value={draft.sandbox}
-                onValueChange={(value) => {
-                  if (value === null) return;
-                  if (
-                    value !== "default" &&
-                    !BOT_SANDBOX_OPTIONS.some((option) => option.value === value)
-                  )
-                    return;
-                  draft.setSandbox(value as typeof draft.sandbox);
-                  draft.markChanged();
-                }}
-              >
-                <SelectTrigger className="w-full sm:w-48" aria-label={t("Sandbox provider")}>
-                  <SelectValue>{botSandboxLabel(draft.sandbox, t)}</SelectValue>
-                </SelectTrigger>
-                <SelectPopup align="end" alignItemWithTrigger={false}>
-                  <SelectItem value="default">{botSandboxLabel("default", t)}</SelectItem>
-                  {BOT_SANDBOX_OPTIONS.map((option) => (
-                    <SelectItem key={option.value} value={option.value}>
-                      {botSandboxLabel(option.value, t)}
-                    </SelectItem>
-                  ))}
-                </SelectPopup>
-              </Select>
-            }
-          />
-
           <SettingsRow
             title={t("Image generation")}
             description={t(
@@ -610,6 +600,73 @@ function BotSettingsForm({
               </Button>
             }
           />
+
+          <AdvancedDisclosure summaryClassName="mx-3 my-2 sm:mx-4">
+            {draft.resolvedUsageCap.available ? (
+              <SettingsRow
+                title={t("Token hard stop")}
+                description={t(
+                  "Stop this bot once it has spent this many tokens. Leave empty for no limit.",
+                )}
+                control={
+                  <Input
+                    className="w-full sm:w-40"
+                    aria-label={t("Token hard stop")}
+                    type="number"
+                    inputMode="numeric"
+                    min={1}
+                    step={1}
+                    value={draft.usageCap}
+                    placeholder={t("No limit")}
+                    onChange={(event) => {
+                      draft.setUsageCap(event.currentTarget.value);
+                      draft.markChanged();
+                    }}
+                  />
+                }
+              />
+            ) : (
+              <SettingsRow
+                title={t("Token hard stop")}
+                description={t(
+                  "This provider reports occupancy rather than tokens, so a token limit does not apply.",
+                )}
+                control={<span className="text-sm text-muted-foreground">{t("Unavailable")}</span>}
+              />
+            )}
+
+            <SettingsRow
+              title={t("Sandbox")}
+              description={t("Where this bot does its work.")}
+              control={
+                <Select
+                  value={draft.sandbox}
+                  onValueChange={(value) => {
+                    if (value === null) return;
+                    if (
+                      value !== "default" &&
+                      !BOT_SANDBOX_OPTIONS.some((option) => option.value === value)
+                    )
+                      return;
+                    draft.setSandbox(value as typeof draft.sandbox);
+                    draft.markChanged();
+                  }}
+                >
+                  <SelectTrigger className="w-full sm:w-48" aria-label={t("Sandbox provider")}>
+                    <SelectValue>{botSandboxLabel(draft.sandbox, t)}</SelectValue>
+                  </SelectTrigger>
+                  <SelectPopup align="end" alignItemWithTrigger={false}>
+                    <SelectItem value="default">{botSandboxLabel("default", t)}</SelectItem>
+                    {BOT_SANDBOX_OPTIONS.map((option) => (
+                      <SelectItem key={option.value} value={option.value}>
+                        {botSandboxLabel(option.value, t)}
+                      </SelectItem>
+                    ))}
+                  </SelectPopup>
+                </Select>
+              }
+            />
+          </AdvancedDisclosure>
         </SettingsSection>
 
         <BotToolsSection

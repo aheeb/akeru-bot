@@ -1,21 +1,24 @@
 import { type NavigationProp, type ParamListBase, useNavigation } from "@react-navigation/native";
 import { useCallback, useLayoutEffect, useState } from "react";
-import { ActivityIndicator, Linking, Pressable, View } from "react-native";
+import { ActivityIndicator, Linking, Platform, Pressable, View } from "react-native";
 import { WebView } from "react-native-webview";
 
-import { AppText as Text } from "../../../components/AppText";
 import { LoadingStrip } from "../../../components/LoadingStrip";
 import { SymbolView } from "../../../components/AppSymbol";
+import { useMobileI18n } from "../../../lib/i18n";
 import { useThemeColor } from "../../../lib/useThemeColor";
+import { withNativeGlassHeaderItem } from "../../layout/native-glass-header-items";
 import { isLegalDocumentUrl, LEGAL_URL } from "../lib/legal-document-url";
+import { LegalDocumentError } from "./LegalDocumentError";
 
 export function SettingsLegalDocumentCloseHeaderButton() {
+  const { t } = useMobileI18n();
   const navigation = useNavigation();
   const iconColor = useThemeColor("--color-icon");
 
   return (
     <Pressable
-      accessibilityLabel="Close legal document"
+      accessibilityLabel={t("Close")}
       accessibilityRole="button"
       hitSlop={12}
       onPress={() => navigation.goBack()}
@@ -37,12 +40,13 @@ export function SettingsLegalDocumentExternalHeaderButton({
 }: {
   readonly externalUrl?: string;
 }) {
+  const { t } = useMobileI18n();
   const iconColor = useThemeColor("--color-icon");
   const safeExternalUrl = isLegalDocumentUrl(externalUrl) ? externalUrl : LEGAL_URL;
 
   return (
     <Pressable
-      accessibilityLabel="Open legal documents in external browser"
+      accessibilityLabel={t("Open in Browser")}
       accessibilityRole="button"
       hitSlop={12}
       onPress={() => void Linking.openURL(safeExternalUrl).catch(() => undefined)}
@@ -60,72 +64,70 @@ export function SettingsLegalDocumentExternalHeaderButton({
 }
 
 interface SettingsLegalDocumentRouteScreenProps {
-  readonly documentName: string;
   readonly documentUrl: string;
 }
 
 export function SettingsLegalDocumentRouteScreen({
-  documentName,
   documentUrl,
 }: SettingsLegalDocumentRouteScreenProps) {
+  const { t } = useMobileI18n();
   const navigation = useNavigation<NavigationProp<ParamListBase>>();
-  const iconColor = useThemeColor("--color-icon");
   const [reloadKey, setReloadKey] = useState(0);
   const [loadProgress, setLoadProgress] = useState(0);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [externalUrl, setExternalUrl] = useState(documentUrl);
   const renderExternalHeaderButton = useCallback(
     () => <SettingsLegalDocumentExternalHeaderButton externalUrl={externalUrl} />,
     [externalUrl],
   );
-
-  useLayoutEffect(() => {
-    navigation.setOptions({
-      headerRight: renderExternalHeaderButton,
-    });
-  }, [navigation, renderExternalHeaderButton]);
-
   const openExternalUrl = useCallback((url: string) => {
     void Linking.openURL(url).catch(() => undefined);
   }, []);
-  if (loadError) {
+
+  useLayoutEffect(() => {
+    if (Platform.OS !== "ios") {
+      navigation.setOptions({ headerRight: renderExternalHeaderButton });
+      return;
+    }
+    // iOS: native glass ✕ and Safari buttons in place of the drawn ones.
+    const safeExternalUrl = isLegalDocumentUrl(externalUrl) ? externalUrl : LEGAL_URL;
+    navigation.setOptions({
+      headerLeft: undefined,
+      headerRight: undefined,
+      unstable_headerLeftItems: () => [
+        withNativeGlassHeaderItem({
+          type: "button" as const,
+          label: "",
+          accessibilityLabel: t("Close"),
+          icon: { type: "sfSymbol" as const, name: "xmark" as never },
+          onPress: () => navigation.goBack(),
+        }),
+      ],
+      unstable_headerRightItems: () => [
+        withNativeGlassHeaderItem({
+          type: "button" as const,
+          label: "",
+          accessibilityLabel: t("Open in Browser"),
+          icon: { type: "sfSymbol" as const, name: "safari" as never },
+          onPress: () => openExternalUrl(safeExternalUrl),
+        }),
+      ],
+    } as object);
+  }, [externalUrl, navigation, openExternalUrl, renderExternalHeaderButton, t]);
+
+  if (loadFailed) {
     return (
-      <View className="flex-1 items-center justify-center gap-4 bg-sheet px-8">
-        <SymbolView
-          name="exclamationmark.triangle"
-          size={32}
-          tintColor={iconColor}
-          type="monochrome"
-          weight="regular"
-        />
-        <View className="items-center gap-2">
-          <Text className="text-center font-t3-bold text-lg text-foreground">
-            Couldn&apos;t load the {documentName.toLowerCase()}
-          </Text>
-          <Text selectable className="text-center text-sm leading-normal text-foreground-muted">
-            {loadError}
-          </Text>
-        </View>
-        <View className="w-full max-w-[320px] gap-2">
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => {
-              setLoadError(null);
-              setReloadKey((value) => value + 1);
-            }}
-            className="items-center rounded-xl bg-foreground px-4 py-3 active:opacity-80"
-          >
-            <Text className="font-t3-bold text-base text-sheet">Try Again</Text>
-          </Pressable>
-          <Pressable
-            accessibilityRole="link"
-            onPress={() => openExternalUrl(documentUrl)}
-            className="items-center rounded-xl px-4 py-3 active:bg-foreground/5"
-          >
-            <Text className="font-t3-medium text-base text-foreground-muted">Open in Browser</Text>
-          </Pressable>
-        </View>
-      </View>
+      <LegalDocumentError
+        title={t("Couldn't load this page")}
+        message={t("Check your internet connection and try again.")}
+        retryLabel={t("Try again")}
+        openExternallyLabel={t("Open in Browser")}
+        onRetry={() => {
+          setLoadFailed(false);
+          setReloadKey((value) => value + 1);
+        }}
+        onOpenExternally={() => openExternalUrl(documentUrl)}
+      />
     );
   }
 
@@ -157,7 +159,7 @@ export function SettingsLegalDocumentRouteScreen({
         }}
         onLoadStart={() => {
           setLoadProgress(0.05);
-          setLoadError(null);
+          setLoadFailed(false);
         }}
         onLoadEnd={(event) => {
           if (isLegalDocumentUrl(event.nativeEvent.url)) {
@@ -165,14 +167,14 @@ export function SettingsLegalDocumentRouteScreen({
           }
           setLoadProgress(0);
         }}
-        onError={(event) => {
+        onError={() => {
           setLoadProgress(0);
-          setLoadError(event.nativeEvent.description || "The page could not be loaded.");
+          setLoadFailed(true);
         }}
         onHttpError={(event) => {
           if (!isLegalDocumentUrl(event.nativeEvent.url)) return;
           setLoadProgress(0);
-          setLoadError(`The server returned status ${event.nativeEvent.statusCode}.`);
+          setLoadFailed(true);
         }}
         renderLoading={() => (
           <View className="absolute inset-0 items-center justify-center bg-sheet">

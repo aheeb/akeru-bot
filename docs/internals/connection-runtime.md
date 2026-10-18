@@ -115,6 +115,11 @@ Finite requests, durable subscriptions, and commands are separate APIs:
   shell and thread state factories (`createEnvironmentShellAtoms`,
   `createEnvironmentThreadStateAtoms`).
 - Web and mobile own their Atom runtimes, React hooks, and feature composition.
+- A thread state atom stays alive for `THREAD_STATE_IDLE_TTL_MS` after its last
+  subscriber. Mobile starts it before the chat screen mounts
+  (`apps/mobile/src/state/thread-prefetch.ts`): on press-in for chat rows and
+  favorites, and for the top few Home chats, so the transcript is in memory for
+  the screen's first render and paints while the push slides in.
 
 The Promise bridge exists only at the React/Atom boundary. Runtime and business
 logic remain Effect-native.

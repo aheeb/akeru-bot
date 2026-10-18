@@ -93,6 +93,7 @@ export type AppendVoiceTranscriptInput = CommandInput<"thread.voice-transcript.a
 export type InterruptThreadTurnInput = CommandInput<"thread.turn.interrupt">;
 export type RespondToThreadApprovalInput = CommandInput<"thread.approval.respond">;
 export type RespondToThreadUserInputInput = CommandInput<"thread.user-input.respond">;
+export type RespondToThreadCardInput = CommandInput<"thread.card.respond">;
 export type StopThreadSessionInput = CommandInput<"thread.session.stop">;
 export type CancelDelegationInput = CommandInput<"delegation.cancel">;
 export type RetryDelegationInput = CommandInput<"delegation.retry">;
@@ -779,6 +780,19 @@ export const respondToThreadUserInput: (input: RespondToThreadUserInputInput) =>
       createdAt: metadata.createdAt,
     });
   });
+
+/** Records a card action that does not wake the bot. Waking actions use `startThreadTurn`. */
+export const respondToThreadCard: (input: RespondToThreadCardInput) => CommandEffect = Effect.fn(
+  "EnvironmentCommands.respondToThreadCard",
+)(function* (input) {
+  const metadata = yield* timestampedCommandMetadata(input);
+  return yield* dispatch({
+    ...input,
+    type: "thread.card.respond",
+    commandId: metadata.commandId,
+    createdAt: metadata.createdAt,
+  });
+});
 
 export const stopThreadSession: (input: StopThreadSessionInput) => CommandEffect = Effect.fn(
   "EnvironmentCommands.stopThreadSession",

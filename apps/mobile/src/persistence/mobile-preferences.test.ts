@@ -56,4 +56,82 @@ describe("mobile preferences fallback migration", () => {
       expect((yield* preferences.load).baseFontSize).not.toBe(17);
     }),
   );
+
+  it.effect("keeps favorite bot keys in order and drops entries that are not strings", () =>
+    Effect.gen(function* () {
+      let stored: StoredPreferencesJson | null = {
+        payload: JSON.stringify({ favoriteBotKeys: ["env:bot-b", 7, "env:bot-a", null] }),
+        updatedAt: 1,
+      };
+      const database = MobileDatabase.of({
+        loadCache: () => Effect.succeed(Option.none()),
+        saveCache: () => Effect.void,
+        removeCache: () => Effect.void,
+        clearCacheKind: () => Effect.void,
+        clearEnvironmentCache: () => Effect.void,
+        clearAllCaches: Effect.void,
+        inspectCaches: Effect.succeed([]),
+        loadPreferencesJson: Effect.suspend(() =>
+          Effect.succeed(Option.fromUndefinedOr(stored ?? undefined)),
+        ),
+        savePreferencesJson: (payload, updatedAt) =>
+          Effect.sync(() => {
+            stored = { payload, updatedAt };
+          }),
+      });
+      const secureStorage = MobileSecureStorage.of({
+        getItem: () => Effect.succeed(null),
+        setItem: () => Effect.void,
+        removeItem: () => Effect.void,
+      });
+      const preferences = yield* make().pipe(
+        Effect.provideService(MobileDatabase, database),
+        Effect.provideService(MobileSecureStorage, secureStorage),
+      );
+
+      expect((yield* preferences.load).favoriteBotKeys).toEqual(["env:bot-b", "env:bot-a"]);
+      yield* preferences.savePatch({ favoriteBotKeys: ["env:bot-a"] });
+      expect((yield* preferences.load).favoriteBotKeys).toEqual(["env:bot-a"]);
+    }),
+  );
+
+  it.effect("keeps the feedback preferences and drops values of the wrong type", () =>
+    Effect.gen(function* () {
+      let stored: StoredPreferencesJson | null = {
+        payload: JSON.stringify({ feedbackShakeEnabled: "no", feedbackProjectKey: "env:repo" }),
+        updatedAt: 1,
+      };
+      const database = MobileDatabase.of({
+        loadCache: () => Effect.succeed(Option.none()),
+        saveCache: () => Effect.void,
+        removeCache: () => Effect.void,
+        clearCacheKind: () => Effect.void,
+        clearEnvironmentCache: () => Effect.void,
+        clearAllCaches: Effect.void,
+        inspectCaches: Effect.succeed([]),
+        loadPreferencesJson: Effect.suspend(() =>
+          Effect.succeed(Option.fromUndefinedOr(stored ?? undefined)),
+        ),
+        savePreferencesJson: (payload, updatedAt) =>
+          Effect.sync(() => {
+            stored = { payload, updatedAt };
+          }),
+      });
+      const secureStorage = MobileSecureStorage.of({
+        getItem: () => Effect.succeed(null),
+        setItem: () => Effect.void,
+        removeItem: () => Effect.void,
+      });
+      const preferences = yield* make().pipe(
+        Effect.provideService(MobileDatabase, database),
+        Effect.provideService(MobileSecureStorage, secureStorage),
+      );
+
+      const loaded = yield* preferences.load;
+      expect(loaded.feedbackShakeEnabled).toBeUndefined();
+      expect(loaded.feedbackProjectKey).toBe("env:repo");
+      yield* preferences.savePatch({ feedbackShakeEnabled: false });
+      expect((yield* preferences.load).feedbackShakeEnabled).toBe(false);
+    }),
+  );
 });

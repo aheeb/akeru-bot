@@ -19,7 +19,7 @@ describe("ComposerPendingApprovalActions", () => {
     );
 
     expect(markup).toContain(">Cancel<");
-    expect(markup).toContain("Always allow this session");
+    expect(markup).toContain("Always allow in this chat");
     expect(markup).not.toContain(">Always allow<");
     expect(markup).toContain("h-7");
     expect(markup).toContain("sm:h-6");
@@ -45,7 +45,7 @@ describe("ComposerPendingApprovalActions", () => {
 
     expect(markup).toContain("Always allow Safari");
     expect(markup).toContain(">Approve<");
-    expect(markup).not.toContain("Always allow this session");
+    expect(markup).not.toContain("Always allow in this chat");
   });
 
   it("limits provider-supplied approval labels so narrow rows can wrap", () => {

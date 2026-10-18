@@ -95,11 +95,6 @@ export const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/appearance",
   },
   {
-    id: "terminal-font",
-    title: "Terminal font",
-    to: "/settings/appearance",
-  },
-  {
     id: "font-smoothing",
     title: "Font smoothing",
     to: "/settings/appearance",
@@ -158,14 +153,20 @@ export const SETTINGS_SEARCH_ITEMS = [
   },
   {
     id: "memory-shared-project",
-    title: "Save shared project memory automatically",
+    title: "Save shared memory automatically",
     to: "/settings/privacy",
     keywords: ["memory", "approval"],
   },
   {
     id: "local-execution",
-    title: "Local execution",
+    title: "Permissions",
     to: "/settings/sandbox",
+  },
+  {
+    id: "auto-review-rules",
+    title: "Auto-review rules",
+    to: "/settings/sandbox",
+    keywords: ["approval", "permission", "allow", "ask", "protected actions"],
   },
   {
     id: "voice-enabled",
@@ -192,7 +193,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "voice-transcription-provider",
     title: "Transcription provider",
     to: "/settings/providers",
-    keywords: ["speech to text", "OpenAI", "ElevenLabs", "Cartesia"],
+    keywords: ["speech to text", "dictation", "OpenAI", "ElevenLabs", "Cartesia", "Grok", "xAI"],
   },
   {
     id: "voice-synthesis-provider",
@@ -209,7 +210,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "voice-api-connections",
     title: "Voice API connections",
     to: "/settings/providers",
-    keywords: ["API key", "OpenAI", "ElevenLabs", "Cartesia", "Fish Audio", "billing"],
+    keywords: ["API key", "OpenAI", "ElevenLabs", "Cartesia", "Fish Audio", "xAI", "billing"],
   },
   {
     id: "image-generation",
@@ -295,7 +296,7 @@ export const SETTINGS_SEARCH_ITEMS = [
   },
   {
     id: "providers",
-    title: "Providers",
+    title: "Accounts",
     to: "/settings/providers",
     keywords: ["ChatGPT", "Codex", "Claude", "Grok", "Kimi", "OpenCode", "API key", "Subscription"],
   },
@@ -353,6 +354,22 @@ export const SETTINGS_SEARCH_ITEMS = [
       "messaging",
       "webhook",
       "credentials",
+    ],
+  },
+  {
+    // The Email section on the Channels page, where email routines' mailboxes connect.
+    id: "routine-email",
+    title: "Email",
+    to: "/settings/channels",
+    keywords: [
+      "mailbox",
+      "IMAP",
+      "Gmail",
+      "iCloud",
+      "Outlook",
+      "app password",
+      "routine",
+      "trigger",
     ],
   },
   {

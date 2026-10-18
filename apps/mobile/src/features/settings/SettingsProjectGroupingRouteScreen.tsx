@@ -27,18 +27,20 @@ export function SettingsProjectGroupingRouteScreen() {
   }> = [
     {
       mode: "repository",
-      label: t("Group by repository"),
-      description: t("Matching repositories appear as one project."),
+      label: t("Same repository"),
+      description: t(
+        "Projects from the same Git repository show as one, even on different computers.",
+      ),
     },
     {
       mode: "repository_path",
-      label: t("Group by repository path"),
-      description: t("Keep monorepo paths separate."),
+      label: t("Same repository and folder"),
+      description: t("Like Same repository, but each folder inside a repository stays separate."),
     },
     {
       mode: "separate",
-      label: t("Keep separate"),
-      description: t("Show every workspace as its own project."),
+      label: t("Every folder separately"),
+      description: t("Each project folder shows on its own."),
     },
   ];
   const navigation = useNavigation();
@@ -56,7 +58,10 @@ export function SettingsProjectGroupingRouteScreen() {
       {Platform.OS === "android" ? (
         <>
           <NativeStackScreenOptions options={{ headerShown: false }} />
-          <AndroidScreenHeader title={t("Project Grouping")} onBack={() => navigation.goBack()} />
+          <AndroidScreenHeader
+            title={t("Group chats by project")}
+            onBack={() => navigation.goBack()}
+          />
         </>
       ) : null}
       <ScrollView

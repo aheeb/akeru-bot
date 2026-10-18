@@ -12,10 +12,17 @@ describe("NewBotDialog", () => {
     expect(source).toContain("Enter a name to create this bot.");
   });
 
-  it("makes the disabled create action visibly distinct", () => {
-    expect(source).toContain("disabled:bg-muted");
-    expect(source).toContain("disabled:text-muted-foreground");
-    expect(source).toContain("disabled:opacity-100");
+  it("waits for the person to leave the name field before showing the error", () => {
+    expect(source).toContain("nameTouched && trimmedName.length === 0");
+    expect(source).toContain("onBlur={() => setNameTouched(true)}");
+  });
+
+  it("makes the disabled create action visibly distinct through the shared primary button", () => {
+    const button = NodeFS.readFileSync(new URL("../ui/button.tsx", import.meta.url), "utf8");
+    expect(button).toContain(
+      "disabled:bg-muted disabled:text-muted-foreground disabled:opacity-100",
+    );
+    expect(source).not.toContain("disabled:bg-muted");
   });
 
   it("warns when no provider can run the new bot's default model", () => {

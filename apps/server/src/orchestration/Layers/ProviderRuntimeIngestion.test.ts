@@ -489,6 +489,8 @@ describe("ProviderRuntimeIngestion", () => {
       shutdownChannels: () => withChannels((channels) => channels.shutdown),
       channels: () => withChannels((channels) => Effect.succeed(channels)),
       readModel: () => Effect.runPromise(snapshotQuery.getSnapshot()),
+      listPendingTurnStarts: () =>
+        runtime!.runPromise(snapshotQuery.listPendingTurnStarts?.() ?? Effect.succeed([])),
       readThreadShell: () =>
         runtime!.runPromise(
           snapshotQuery
@@ -1260,6 +1262,67 @@ describe("ProviderRuntimeIngestion", () => {
       inputTokens: 100,
       outputTokens: 50,
     });
+  });
+
+  it.each([
+    ["adopts a steered message's turn start when the running turn is announced again", true],
+    ["keeps a queued message's turn start after the running turn ends", false],
+  ] as const)("%s", async (_name, steered) => {
+    const harness = await createHarness();
+    const threadId = asThreadId("thread-1");
+    const turnId = asTurnId("turn-running");
+    const base = { provider: ProviderDriverKind.make("codex"), threadId, turnId };
+    const startTurn = (messageId: string, createdAt: string) =>
+      harness.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make(`cmd-${messageId}`),
+        threadId,
+        message: {
+          messageId: asMessageId(messageId),
+          role: "user",
+          text: messageId,
+          attachments: [],
+        },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt,
+      });
+    await startTurn("message-first", "2026-01-01T00:00:01.000Z");
+    harness.emit({
+      ...base,
+      eventId: asEventId("evt-running-started"),
+      createdAt: "2026-01-01T00:00:02.000Z",
+      type: "turn.started",
+      payload: {},
+    });
+    await harness.drain();
+
+    await startTurn("message-second", "2026-01-01T00:00:03.000Z");
+    if (steered) {
+      harness.emit({
+        ...base,
+        eventId: asEventId("evt-running-again"),
+        createdAt: "2026-01-01T00:00:04.000Z",
+        type: "session.state.changed",
+        payload: { state: "running" },
+      });
+    }
+    harness.emit({
+      ...base,
+      eventId: asEventId("evt-running-completed"),
+      createdAt: "2026-01-01T00:00:05.000Z",
+      type: "turn.completed",
+      payload: { state: "completed" },
+    });
+    await harness.drain();
+
+    const pending = await harness.listPendingTurnStarts();
+    expect(pending.map((turnStart) => turnStart.messageId)).toEqual(
+      steered ? [] : ["message-second"],
+    );
+    const shell = await harness.readThreadShell();
+    expect(shell.latestTurn).toMatchObject({ turnId, state: "completed" });
+    expect(shell.session).toMatchObject({ status: "ready", activeTurnId: null });
   });
 
   it("does not charge a replacement reservation from stale turn events", async () => {
@@ -3208,6 +3271,133 @@ describe("ProviderRuntimeIngestion", () => {
     );
     expect(message?.text).toBe("buffer me");
     expect(message?.streaming).toBe(false);
+  });
+
+  it.each([
+    [
+      "stays silent when a routine run ends on the silent reply",
+      "routine:run-1:message",
+      ["Checking the vault.", "NO_REPLY"],
+      [],
+    ],
+    [
+      "posts a routine run's replies when it has news",
+      "routine:run-1:message",
+      ["Checking the vault.", "NO_REPLY", "A deadline moved to Monday."],
+      ["Checking the vault.", "A deadline moved to Monday."],
+    ],
+    ["posts a chat message's reply as written", "message-chat", ["NO_REPLY"], ["NO_REPLY"]],
+  ] as const)("%s", async (_name, requestMessageId, replies, expected) => {
+    const harness = await createHarness();
+    const threadId = asThreadId("thread-1");
+    const turnId = asTurnId("turn-routine");
+    const base = { provider: ProviderDriverKind.make("codex"), threadId, turnId };
+    await harness.dispatch({
+      type: "thread.turn.start",
+      commandId: CommandId.make("cmd-routine-turn"),
+      threadId,
+      message: {
+        messageId: asMessageId(requestMessageId),
+        role: "user",
+        text: "Run the routine.",
+        attachments: [],
+      },
+      interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+      runtimeMode: "approval-required",
+      createdAt: "2026-01-01T00:00:01.000Z",
+    });
+    harness.emit({
+      ...base,
+      eventId: asEventId("evt-routine-started"),
+      createdAt: "2026-01-01T00:00:02.000Z",
+      type: "turn.started",
+      payload: {},
+    });
+    await harness.drain();
+    replies.forEach((reply, index) => {
+      const itemId = asItemId(`item-routine-${index}`);
+      harness.emit({
+        ...base,
+        eventId: asEventId(`evt-routine-delta-${index}`),
+        createdAt: "2026-01-01T00:00:03.000Z",
+        itemId,
+        type: "content.delta",
+        payload: { streamKind: "assistant_text", delta: reply },
+      });
+      harness.emit({
+        ...base,
+        eventId: asEventId(`evt-routine-item-${index}`),
+        createdAt: "2026-01-01T00:00:03.000Z",
+        itemId,
+        type: "item.completed",
+        payload: { itemType: "assistant_message", status: "completed" },
+      });
+    });
+    await harness.drain();
+    const assistantTexts = async () =>
+      (await harness.readModel()).threads
+        .find((entry) => entry.id === threadId)!
+        .messages.filter((message: ProviderRuntimeTestMessage) => message.role === "assistant")
+        .map((message: ProviderRuntimeTestMessage) => message.text);
+    // A routine run's replies wait for the end of its turn.
+    expect(await assistantTexts()).toEqual(requestMessageId === "message-chat" ? expected : []);
+
+    harness.emit({
+      ...base,
+      eventId: asEventId("evt-routine-completed"),
+      createdAt: "2026-01-01T00:00:04.000Z",
+      type: "turn.completed",
+      payload: { state: "completed" },
+    });
+    await harness.drain();
+    expect(await assistantTexts()).toEqual(expected);
+  });
+
+  it("ends the session and keeps buffered text when a turn is aborted", async () => {
+    const harness = await createHarness();
+    const now = "2026-01-01T00:00:00.000Z";
+
+    harness.emit({
+      type: "turn.started",
+      eventId: asEventId("evt-turn-started-aborted"),
+      provider: ProviderDriverKind.make("codex"),
+      createdAt: now,
+      threadId: asThreadId("thread-1"),
+      turnId: asTurnId("turn-aborted"),
+    });
+    harness.emit({
+      type: "content.delta",
+      eventId: asEventId("evt-message-delta-aborted"),
+      provider: ProviderDriverKind.make("codex"),
+      createdAt: now,
+      threadId: asThreadId("thread-1"),
+      turnId: asTurnId("turn-aborted"),
+      itemId: asItemId("item-aborted"),
+      payload: { streamKind: "assistant_text", delta: "half an answer" },
+    });
+    harness.emit({
+      type: "turn.aborted",
+      eventId: asEventId("evt-turn-aborted"),
+      provider: ProviderDriverKind.make("codex"),
+      createdAt: now,
+      threadId: asThreadId("thread-1"),
+      turnId: asTurnId("turn-aborted"),
+      payload: { reason: "Turn aborted" },
+    });
+    await harness.drain();
+
+    const thread = (await harness.readModel()).threads.find(
+      (entry) => entry.id === ThreadId.make("thread-1"),
+    );
+    expect(thread?.session).toMatchObject({ status: "ready", activeTurnId: null });
+    const message = thread?.messages.find(
+      (entry: ProviderRuntimeTestMessage) => entry.id === "assistant:item-aborted",
+    );
+    expect(message).toMatchObject({ text: "half an answer", streaming: false });
+    // A stopped turn gets no "finished without a response" filler.
+    expect(
+      thread?.messages.filter((entry: ProviderRuntimeTestMessage) => entry.role === "assistant"),
+    ).toHaveLength(1);
   });
 
   it("flushes and completes buffered assistant text when an approval request opens", async () => {

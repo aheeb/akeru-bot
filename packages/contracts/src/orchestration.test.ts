@@ -4,6 +4,7 @@ import * as Schema from "effect/Schema";
 
 import { ChannelConnectionId, MessageId, ProjectId } from "./baseSchemas.ts";
 import {
+  OrchestrationMessage,
   BotAvatar,
   BotEngine,
   CHANNEL_TRANSPORT_CAPABILITIES,
@@ -13,6 +14,7 @@ import {
   ClientOrchestrationCommand,
   ModelSelection,
   OrchestrationBot,
+  botProactivity,
   OrchestrationCommand,
   OrchestrationDispatchCommandError,
   OrchestrationEvent,
@@ -372,6 +374,26 @@ it.effect("defaults omitted bot channel bindings", () =>
     });
 
     assert.deepEqual(bot.channelBindings, []);
+  }),
+);
+
+it.effect("defaults an omitted bot proactivity to light", () =>
+  Effect.gen(function* () {
+    const bot = yield* decodeOrchestrationBot({
+      id: "bot-1",
+      name: "Akeru",
+      title: "Agent",
+      avatar: { kind: "dither", seed: "akeru" },
+      engine: null,
+      sandbox: "local",
+      groupId: null,
+      archivedAt: null,
+      createdAt: "2026-08-27T20:00:00.000Z",
+      updatedAt: "2026-08-27T20:00:00.000Z",
+    });
+
+    assert.strictEqual(bot.proactivity, undefined);
+    assert.deepEqual(botProactivity(bot), { level: "light", timezone: null });
   }),
 );
 
@@ -1525,3 +1547,62 @@ it("isProviderSendTurnSupportedImageMimeType accepts raster formats and rejects 
   assert.strictEqual(isProviderSendTurnSupportedImageMimeType("IMAGE/JPEG"), true);
   assert.strictEqual(isProviderSendTurnSupportedImageMimeType("image/svg+xml"), false);
 });
+
+it.effect("reads a card this build does not know as no card, keeping the message", () =>
+  Effect.gen(function* () {
+    const message = yield* Schema.decodeUnknownEffect(OrchestrationMessage)({
+      id: "message-future-card",
+      role: "assistant",
+      text: "Here is something newer clients show as a card.",
+      card: {
+        kind: "from-the-future",
+        title: "Future card",
+        fields: [],
+        actions: [{ id: "ok", label: "OK" }],
+      },
+      turnId: null,
+      streaming: false,
+      createdAt: "2026-10-16T18:00:00.000Z",
+      updatedAt: "2026-10-16T18:00:00.000Z",
+    });
+    assert.strictEqual(message.card, null);
+    assert.strictEqual(message.text, "Here is something newer clients show as a card.");
+  }),
+);
+
+it.effect("decodes a live message event whose card this build does not know", () =>
+  Effect.gen(function* () {
+    const event = yield* decodeOrchestrationEvent({
+      sequence: 7,
+      eventId: "event-future-card",
+      aggregateKind: "thread",
+      aggregateId: "thread-1",
+      type: "thread.message-sent",
+      occurredAt: "2026-10-16T18:00:00.000Z",
+      commandId: "cmd-future-card",
+      causationEventId: null,
+      correlationId: "cmd-future-card",
+      metadata: {},
+      payload: {
+        threadId: "thread-1",
+        messageId: "message-future-card",
+        role: "assistant",
+        text: "Here is something newer clients show as a card.",
+        card: {
+          kind: "from-the-future",
+          title: "Future card",
+          fields: [],
+          actions: [{ id: "ok", label: "OK" }],
+        },
+        turnId: null,
+        streaming: false,
+        createdAt: "2026-10-16T18:00:00.000Z",
+        updatedAt: "2026-10-16T18:00:00.000Z",
+      },
+    });
+    assert.strictEqual(event.type, "thread.message-sent");
+    if (event.type !== "thread.message-sent") return;
+    assert.strictEqual(event.payload.card, null);
+    assert.strictEqual(event.payload.text, "Here is something newer clients show as a card.");
+  }),
+);

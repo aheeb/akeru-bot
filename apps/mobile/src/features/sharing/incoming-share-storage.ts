@@ -1,6 +1,7 @@
 import * as Schema from "effect/Schema";
 
 import { decodeIncomingShareDraft, type IncomingShareDraft } from "./incoming-share-model";
+import { asciiJson, readUtf8Text } from "../../lib/utf8File";
 
 const INCOMING_SHARE_DIRECTORY = "incoming-shares";
 
@@ -42,7 +43,7 @@ export async function loadIncomingShareDrafts(): Promise<ReadonlyArray<IncomingS
         continue;
       }
       try {
-        drafts.push(decodeIncomingShareDraft(JSON.parse(await entry.text()) as unknown));
+        drafts.push(decodeIncomingShareDraft(JSON.parse(await readUtf8Text(entry)) as unknown));
       } catch (cause) {
         console.warn(
           "[incoming-share] ignored invalid persisted share",
@@ -62,7 +63,7 @@ export async function writeIncomingShareDraft(draft: IncomingShareDraft): Promis
     if (!file.exists) {
       file.create({ intermediates: true, overwrite: true });
     }
-    file.write(JSON.stringify(draft));
+    file.write(asciiJson(draft));
   } catch (cause) {
     throw new IncomingShareStorageError({ operation: "write", shareId: draft.id, cause });
   }

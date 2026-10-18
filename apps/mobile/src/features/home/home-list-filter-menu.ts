@@ -24,6 +24,9 @@ type HomeListFilterMenuSubmenu = {
   readonly items: HomeListFilterMenuAction[];
 };
 
+/** The screen's `t`; the menu copy follows the app language. */
+type Translate = (message: string) => string;
+
 export interface HomeListFilterMenu {
   readonly title: string;
   readonly items: Array<HomeListFilterMenuAction | HomeListFilterMenuSubmenu>;
@@ -36,17 +39,19 @@ export function buildHomeListFilterMenu(props: {
   readonly selectedProjectKey: string | null;
   readonly onEnvironmentChange: (environmentId: EnvironmentId | null) => void;
   readonly onProjectChange: (projectKey: string | null) => void;
+  readonly t: Translate;
 }): HomeListFilterMenu {
+  const { t } = props;
   const items: Array<HomeListFilterMenuAction | HomeListFilterMenuSubmenu> = [];
 
   items.push({
     type: "submenu",
-    title: "Environment",
+    title: t("Computer"),
     items: [
       {
         type: "action",
-        title: "All environments",
-        subtitle: "Show chats from every environment",
+        title: t("All computers"),
+        subtitle: t("Show chats from every computer"),
         state: props.selectedEnvironmentId === null ? "on" : "off",
         onPress: () => props.onEnvironmentChange(null),
       },
@@ -65,12 +70,12 @@ export function buildHomeListFilterMenu(props: {
   if (props.projects.length > 0) {
     items.push({
       type: "submenu",
-      title: "Project",
+      title: t("Project"),
       items: [
         {
           type: "action",
-          title: "All projects",
-          subtitle: "Show chats from every project",
+          title: t("All projects"),
+          subtitle: t("Show chats from every project"),
           state: props.selectedProjectKey === null ? "on" : "off",
           onPress: () => props.onProjectChange(null),
         },
@@ -85,7 +90,7 @@ export function buildHomeListFilterMenu(props: {
   }
 
   return {
-    title: "Chat list options",
+    title: t("Chat list options"),
     items,
   };
 }

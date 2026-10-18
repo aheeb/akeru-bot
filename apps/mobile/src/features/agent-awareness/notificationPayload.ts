@@ -87,10 +87,92 @@ export function extractAgentNotificationDeepLink(response: unknown): string | nu
   return null;
 }
 
+/** Category of bot notifications that offer Reply right on the notification. */
+export const BOT_REPLY_NOTIFICATION_CATEGORY = "bot-reply";
+export const BOT_REPLY_NOTIFICATION_ACTION = "reply";
+
+/** Category of approval notifications that can be answered with Approve or Deny. */
+export const BOT_APPROVAL_NOTIFICATION_CATEGORY = "bot-approval";
+export const APPROVE_NOTIFICATION_ACTION = "approve";
+export const DENY_NOTIFICATION_ACTION = "deny";
+
+export interface NotificationApprovalAnswer {
+  readonly notificationId: string;
+  readonly environmentId: string;
+  readonly threadId: string;
+  readonly requestId: string;
+  readonly decision: "accept" | "decline";
+}
+
+/** Approve or Deny chosen on an approval notification, with the request it answers. */
+export function extractNotificationApprovalAnswer(
+  response: unknown,
+): NotificationApprovalAnswer | null {
+  if (typeof response !== "object" || response === null) return null;
+  const { actionIdentifier } = response as { readonly actionIdentifier?: unknown };
+  const decision =
+    actionIdentifier === APPROVE_NOTIFICATION_ACTION
+      ? "accept"
+      : actionIdentifier === DENY_NOTIFICATION_ACTION
+        ? "decline"
+        : null;
+  if (decision === null) return null;
+  const data = dataFromNotificationResponse(response);
+  const notificationId = identifierFromNotificationResponse(response);
+  const { environmentId, threadId, requestId } = data ?? {};
+  if (
+    notificationId === null ||
+    typeof environmentId !== "string" ||
+    typeof threadId !== "string" ||
+    typeof requestId !== "string"
+  ) {
+    return null;
+  }
+  return { notificationId, environmentId, threadId, requestId, decision };
+}
+
+export interface NotificationQuickReply {
+  /** The notification answered; it keys the sent command so a repeat delivery is ignored. */
+  readonly notificationId: string;
+  readonly environmentId: string;
+  readonly threadId: string;
+  readonly text: string;
+}
+
+/** The text typed into a notification's Reply field, with the chat it answers. */
+export function extractNotificationQuickReply(response: unknown): NotificationQuickReply | null {
+  if (typeof response !== "object" || response === null) return null;
+  const { actionIdentifier, userText } = response as {
+    readonly actionIdentifier?: unknown;
+    readonly userText?: unknown;
+  };
+  if (actionIdentifier !== BOT_REPLY_NOTIFICATION_ACTION || typeof userText !== "string") {
+    return null;
+  }
+  const text = userText.trim();
+  const data = dataFromNotificationResponse(response);
+  const environmentId = data?.environmentId;
+  const threadId = data?.threadId;
+  const notificationId = identifierFromNotificationResponse(response);
+  if (
+    text.length === 0 ||
+    notificationId === null ||
+    typeof environmentId !== "string" ||
+    typeof threadId !== "string"
+  ) {
+    return null;
+  }
+  return { notificationId, environmentId, threadId, text };
+}
+
 export function routeAgentNotificationResponseOnce(input: {
   readonly handledResponseIds: Set<string>;
   readonly response: unknown;
   readonly navigate: (deepLink: string) => void;
+  /** Sends a reply typed into the notification; the app stays where it is. */
+  readonly sendQuickReply?: (reply: NotificationQuickReply) => void;
+  /** Sends Approve or Deny chosen on the notification; the app stays where it is. */
+  readonly answerApproval?: (answer: NotificationApprovalAnswer) => void;
 }): void {
   const responseId = identifierFromNotificationResponse(input.response);
   if (responseId && input.handledResponseIds.has(responseId)) {
@@ -98,6 +180,16 @@ export function routeAgentNotificationResponseOnce(input: {
   }
   if (responseId) {
     input.handledResponseIds.add(responseId);
+  }
+  const approvalAnswer = extractNotificationApprovalAnswer(input.response);
+  if (approvalAnswer) {
+    input.answerApproval?.(approvalAnswer);
+    return;
+  }
+  const quickReply = extractNotificationQuickReply(input.response);
+  if (quickReply) {
+    input.sendQuickReply?.(quickReply);
+    return;
   }
   const deepLink = extractAgentNotificationDeepLink(input.response);
   if (deepLink) {

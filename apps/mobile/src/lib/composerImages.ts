@@ -44,7 +44,11 @@ async function loadClipboard() {
   }
 }
 
-export async function pickComposerImages(input: { readonly existingCount: number }): Promise<{
+/** Photos from the library, or one new photo from the camera. */
+export async function pickComposerImages(input: {
+  readonly existingCount: number;
+  readonly source?: "library" | "camera";
+}): Promise<{
   readonly images: ReadonlyArray<DraftComposerImageAttachment>;
   readonly error: string | null;
 }> {
@@ -67,18 +71,49 @@ export async function pickComposerImages(input: { readonly existingCount: number
     };
   }
 
-  // The picker covers the Android activity, which reports the app as
-  // backgrounded; the guard keeps background-triggered restarts away mid-pick.
+  // The picker and the camera permission prompt cover the Android activity,
+  // which reports the app as backgrounded; the guard keeps
+  // background-triggered restarts away mid-pick.
   const endHandoff = beginForegroundHandoff();
   let result: Awaited<ReturnType<typeof imagePicker.launchImageLibraryAsync>>;
   try {
-    result = await imagePicker.launchImageLibraryAsync({
-      mediaTypes: ["images"],
-      allowsMultipleSelection: true,
-      selectionLimit: remainingSlots,
-      base64: true,
-      quality: 1,
-    });
+    if (input.source === "camera") {
+      const permission = await imagePicker.requestCameraPermissionsAsync();
+      if (!permission.granted) {
+        return {
+          images: [],
+          error: "Camera access is off. Turn it on in Settings to take photos.",
+        };
+      }
+    }
+    result =
+      input.source === "camera"
+        ? // A full-quality camera JPEG can pass the 10 MB limit; 0.8 stays well under it.
+          await imagePicker.launchCameraAsync({
+            mediaTypes: ["images"],
+            base64: true,
+            quality: 0.8,
+          })
+        : await imagePicker.launchImageLibraryAsync({
+            mediaTypes: ["images"],
+            allowsMultipleSelection: true,
+            selectionLimit: remainingSlots,
+            base64: true,
+            // iPhone photos are HEIC, which models can't read: ask for a JPEG copy.
+            preferredAssetRepresentationMode:
+              imagePicker.UIImagePickerPreferredAssetRepresentationMode.Compatible,
+            quality: 0.9,
+          });
+  } catch (error) {
+    return {
+      images: [],
+      error:
+        input.source === "camera"
+          ? "The camera isn't available on this device."
+          : error instanceof Error
+            ? error.message
+            : "Image attachments are unavailable right now.",
+    };
   } finally {
     endHandoff();
   }

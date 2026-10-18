@@ -37,6 +37,8 @@ export interface ComposerEditorProps {
   readonly onPasteImages?: (uris: ReadonlyArray<string>) => void;
   readonly onFocus?: () => void;
   readonly onBlur?: () => void;
+  /** Reports the laid-out text height (insets included) so a host can grow the editor with its content. */
+  readonly onContentHeightChange?: (height: number) => void;
   /** Invoked by the native editor when Command-Return is pressed on a hardware keyboard. */
   readonly onSubmit?: () => void;
 }

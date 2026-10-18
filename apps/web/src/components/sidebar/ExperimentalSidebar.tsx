@@ -1,4 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
+import { relativeRunTime, routineStatus, toRoutinePanelItem } from "@akeru/client-runtime/routines";
+import { isQuietRoutine } from "@akeru/contracts";
 import {
   Analytics01Icon,
   BubbleChatIcon,
@@ -17,7 +19,6 @@ import { useShallow } from "zustand/react/shallow";
 import { isElectron } from "../../env";
 import { useI18n } from "../../i18n";
 import { useChangedSinceMount } from "../../hooks/useChangedSinceMount";
-import { useClientSettings } from "../../hooks/useSettings";
 import { useTheme } from "../../hooks/useTheme";
 import { cn, isMacPlatform } from "../../lib/utils";
 import { openPlugins } from "../../pluginsDialogStore";
@@ -28,7 +29,7 @@ import { usePrimaryEnvironmentId } from "../../state/environments";
 import { environmentSnapshotAtom } from "../../state/shell";
 import BotRosterSidebar from "../roster/BotRosterSidebar";
 import { BotAvatarView } from "../roster/BotAvatarView";
-import { formatRosterTimestamp } from "../roster/roster.logic";
+import { useRoutineI18n } from "../roster/routineI18n";
 import { useRosterStore } from "../roster/rosterStore";
 import { SettingsPanelNav } from "../settings/SettingsSidebarNav";
 import { AppIcon } from "../ui/app-icon";
@@ -44,6 +45,9 @@ const EXPERIMENT = "places";
 const STORAGE_KEY = "akeru:sidebar-experiment";
 const RAIL_WIDTH = 60;
 const PANEL_WIDTH = 296;
+/** Below `NARROW_VIEWPORT_MAX`, the panel gives the chat more of the window. */
+const NARROW_PANEL_WIDTH = 248;
+const NARROW_VIEWPORT_MAX = 1024;
 
 function readExperiment(): boolean {
   const param = new URLSearchParams(window.location.search).get("sidebar");
@@ -57,8 +61,13 @@ export function useSidebarExperiment(): boolean {
   return enabled;
 }
 
-/** Rail plus panel use a fixed width; resizing is ignored while experimenting. */
-export const EXPERIMENTAL_SIDEBAR_WIDTH = RAIL_WIDTH + PANEL_WIDTH;
+/**
+ * Rail plus panel use a fixed width; resizing is ignored while experimenting.
+ * Narrow windows get a narrower panel. Keep in step with the panel's `lg:` width.
+ */
+export function experimentalSidebarWidth(viewportWidth: number): number {
+  return RAIL_WIDTH + (viewportWidth < NARROW_VIEWPORT_MAX ? NARROW_PANEL_WIDTH : PANEL_WIDTH);
+}
 /** Full-page places such as Plugins show only the rail. */
 export const EXPERIMENTAL_RAIL_ONLY_WIDTH = RAIL_WIDTH;
 
@@ -158,10 +167,7 @@ export function ExperimentalSidebar() {
       </nav>
       {/* The panel is a raised card; its row tokens are re-based on the card surface. */}
       {/* Fixed width so collapsing clips the panel instead of squeezing its rows. */}
-      <div
-        className={cn("flex shrink-0 py-2 pr-2", onPlugins && "hidden")}
-        style={{ width: PANEL_WIDTH }}
-      >
+      <div className={cn("flex w-[248px] shrink-0 py-2 pr-2 lg:w-[296px]", onPlugins && "hidden")}>
         <div className="flex min-w-0 flex-1 flex-col overflow-hidden rounded-2xl border border-sidebar-border/70 bg-sidebar shadow-[var(--shell-card-shadow)] [--sidebar-row-active:color-mix(in_srgb,var(--sidebar-foreground)_7%,transparent)] [--sidebar-row-hover:color-mix(in_srgb,var(--sidebar-foreground)_4%,transparent)] [--card:var(--shell-card)] [--sidebar:var(--shell-card)]">
           <div
             key={panel}
@@ -282,9 +288,12 @@ function RoutinesPanel() {
   const navigate = useNavigate();
   const snapshot = useEnvironmentSnapshot();
   const bots = useLiveBots();
-  const timestampFormat = useClientSettings((s) => s.timestampFormat);
   const { t } = useI18n();
-  const routines = (snapshot?.routines ?? []).filter((routine) => routine.lifecycle !== "deleted");
+  const routineI18n = useRoutineI18n();
+  // Follow-ups and check-ins show in each bot's Check-ins, not with the routines a person set up.
+  const routines = (snapshot?.routines ?? []).filter(
+    (routine) => routine.lifecycle !== "deleted" && !isQuietRoutine(routine),
+  );
   return (
     <>
       <PanelHeader title={t("Routines")} />
@@ -297,14 +306,14 @@ function RoutinesPanel() {
           <ul className="flex flex-col gap-0.5">
             {routines.map((routine) => {
               const bot = bots.find((candidate) => candidate.id === routine.botId);
-              const time = routine.nextRunAt
-                ? formatRosterTimestamp(routine.nextRunAt, timestampFormat)
-                : null;
-              const when = !routine.enabled
-                ? t("Paused")
-                : time
-                  ? t("Next {time}", { time })
-                  : t("Not scheduled");
+              // Same status words and next-run wording as the bot's routine cards.
+              const status = routineStatus(toRoutinePanelItem(routine, [], [], []));
+              const when =
+                status.label !== "Active"
+                  ? t(status.label)
+                  : routine.nextRunAt
+                    ? `${t("Next run")} ${relativeRunTime(routine.nextRunAt, Date.now(), routineI18n)}`
+                    : t("Not scheduled");
               return (
                 <PanelRow
                   key={routine.id}

@@ -1,8 +1,10 @@
+import { messagePreviewLine } from "@akeru/shared/messagePreview";
 import {
   ApprovalRequestId,
   isGroupBotMember,
   McpServerId,
   RoutineRunFailure,
+  RoutineRunEvent,
   RoutineRunResult,
   RoutineSchedule,
   SkillAssignmentId,
@@ -96,6 +98,7 @@ const encodeSkillAssignmentIds = Schema.encodeSync(
 );
 const encodeMcpServerIds = Schema.encodeSync(Schema.fromJsonString(Schema.Array(McpServerId)));
 const encodeRoutineResult = Schema.encodeSync(Schema.fromJsonString(RoutineRunResult));
+const encodeRoutineRunEvent = Schema.encodeSync(Schema.fromJsonString(RoutineRunEvent));
 const encodeRoutineFailure = Schema.encodeSync(Schema.fromJsonString(RoutineRunFailure));
 
 /**
@@ -410,6 +413,16 @@ const runAttachmentSideEffects = Effect.fn("runAttachmentSideEffects")(function*
   );
 });
 
+/** Chat-list preview: one plain line, short enough to keep shell payloads small. */
+const LIST_PREVIEW_MAX_CHARS = 160;
+function listPreviewText(text: string): string | null {
+  const line = messagePreviewLine(text);
+  if (line.length === 0) return null;
+  return line.length <= LIST_PREVIEW_MAX_CHARS
+    ? line
+    : `${line.slice(0, LIST_PREVIEW_MAX_CHARS - 1).trimEnd()}…`;
+}
+
 const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjectionPipeline")(
   function* () {
     const sql = yield* SqlClient.SqlClient;
@@ -517,6 +530,7 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
               imageProvider: event.payload.imageProvider,
               personalityTone: event.payload.personalityTone,
               voiceEnabled: event.payload.voiceEnabled,
+              proactivity: event.payload.proactivity,
               channelBindings: event.payload.channelBindings,
               groupId: event.payload.groupId,
               archivedAt: null,
@@ -553,6 +567,9 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
                 : {}),
               ...(event.payload.voiceEnabled !== undefined
                 ? { voiceEnabled: event.payload.voiceEnabled }
+                : {}),
+              ...(event.payload.proactivity !== undefined
+                ? { proactivity: event.payload.proactivity }
                 : {}),
               ...(event.payload.channelBindings !== undefined
                 ? { channelBindings: event.payload.channelBindings }
@@ -842,7 +859,7 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
           approval_version, schedule_json, timezone, skill_assignment_ids_json,
           connector_dependencies_json, sandbox, approval_policy, delegate_to_bot_id, enabled,
           lifecycle, next_run_at, last_run_at, latest_result_json, latest_failure_json,
-          created_at, updated_at, deleted_at
+          created_at, updated_at, deleted_at, origin
         ) VALUES (
           ${routine.id}, ${routine.botId}, ${routine.targetThreadId}, ${routine.projectId}, ${routine.job},
           ${routine.procedure}, ${routine.procedureVersion}, ${routine.approvalVersion},
@@ -854,7 +871,8 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
           ${routine.nextRunAt}, ${routine.lastRunAt},
           ${routine.latestResult === null ? null : encodeRoutineResult(routine.latestResult)},
           ${routine.latestFailure === null ? null : encodeRoutineFailure(routine.latestFailure)},
-          ${routine.createdAt}, ${routine.updatedAt}, ${routine.deletedAt}
+          ${routine.createdAt}, ${routine.updatedAt}, ${routine.deletedAt},
+          ${routine.origin ?? "user"}
         ) ON CONFLICT (routine_id) DO UPDATE SET
           bot_id = excluded.bot_id,
           target_thread_id = excluded.target_thread_id,
@@ -886,13 +904,14 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
         INSERT INTO projection_routine_runs (
           run_id, routine_id, procedure_version, trigger, scheduled_for, status,
           thread_ref, result_json, failure_json, usage_ref, started_at, completed_at,
-          created_at, updated_at
+          created_at, updated_at, event_json
         ) VALUES (
           ${run.id}, ${run.routineId}, ${run.procedureVersion}, ${run.trigger},
           ${run.scheduledFor}, ${run.status}, ${run.threadRef},
           ${run.result === null ? null : encodeRoutineResult(run.result)},
           ${run.failure === null ? null : encodeRoutineFailure(run.failure)},
-          ${run.usageRef}, ${run.startedAt}, ${run.completedAt}, ${run.createdAt}, ${run.updatedAt}
+          ${run.usageRef}, ${run.startedAt}, ${run.completedAt}, ${run.createdAt}, ${run.updatedAt},
+          ${"event" in run ? encodeRoutineRunEvent(run.event) : null}
         ) ON CONFLICT (run_id) DO UPDATE SET
           status = excluded.status,
           thread_ref = excluded.thread_ref,
@@ -934,22 +953,33 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
         return;
       }
 
-      const [latestUserMessageAt, hasActionableProposedPlan, activities, pendingApprovalCount] =
-        yield* Effect.all([
-          projectionThreadMessageRepository.getLatestUserMessageAt({ threadId }),
-          projectionThreadProposedPlanRepository.hasActionableByThreadId({
-            threadId,
-            latestTurnId: existingRow.value.latestTurnId,
-          }),
-          projectionThreadActivityRepository.listUserInputLifecycleByThreadId({ threadId }),
-          projectionPendingApprovalRepository.countPendingByThreadId({ threadId }),
-        ]);
+      const [
+        latestUserMessageAt,
+        hasActionableProposedPlan,
+        activities,
+        pendingApprovalCount,
+        preview,
+      ] = yield* Effect.all([
+        projectionThreadMessageRepository.getLatestUserMessageAt({ threadId }),
+        projectionThreadProposedPlanRepository.hasActionableByThreadId({
+          threadId,
+          latestTurnId: existingRow.value.latestTurnId,
+        }),
+        projectionThreadActivityRepository.listUserInputLifecycleByThreadId({ threadId }),
+        projectionPendingApprovalRepository.countPendingByThreadId({ threadId }),
+        projectionThreadMessageRepository
+          .getLatestPreview({ threadId })
+          .pipe(Effect.map(Option.getOrNull)),
+      ]);
 
       const pendingUserInputCount = derivePendingUserInputCountFromActivities(activities);
 
       yield* projectionThreadRepository.upsert({
         ...existingRow.value,
         latestUserMessageAt,
+        latestMessagePreview: preview ? listPreviewText(preview.text) : null,
+        latestMessageRole: preview?.role ?? null,
+        latestMessageAt: preview?.createdAt ?? null,
         pendingApprovalCount,
         pendingUserInputCount,
         hasActionableProposedPlan: hasActionableProposedPlan ? 1 : 0,
@@ -1283,6 +1313,15 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
             return;
           }
           const previousLatest = existingRow.value.latestUserMessageAt;
+          // Streaming deltas leave the preview alone; a settled message (whose
+          // full text the message projector just wrote) refreshes it.
+          const preview = event.payload.streaming
+            ? null
+            : Option.getOrNull(
+                yield* projectionThreadMessageRepository.getLatestPreview({
+                  threadId: event.payload.threadId,
+                }),
+              );
           yield* projectionThreadRepository.upsert({
             ...existingRow.value,
             updatedAt: event.occurredAt,
@@ -1291,11 +1330,19 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
               (previousLatest === null || event.payload.createdAt > previousLatest)
                 ? event.payload.createdAt
                 : previousLatest,
+            ...(event.payload.streaming
+              ? {}
+              : {
+                  latestMessagePreview: preview ? listPreviewText(preview.text) : null,
+                  latestMessageRole: preview?.role ?? null,
+                  latestMessageAt: preview?.createdAt ?? null,
+                }),
           });
           return;
         }
 
         case "thread.message-reaction-set":
+        case "thread.message-card-responded":
         case "thread.proposed-plan-upserted":
         case "thread.activity-appended":
         case "thread.approval-response-requested":
@@ -1459,6 +1506,9 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
             text: nextText,
             ...(nextAttachments !== undefined ? { attachments: [...nextAttachments] } : {}),
             reactions: previousMessage?.reactions ?? [],
+            card: event.payload.card ?? previousMessage?.card ?? null,
+            cardResponse: previousMessage?.cardResponse ?? null,
+            cardReply: event.payload.cardReply ?? previousMessage?.cardReply ?? null,
             isStreaming: false,
             createdAt: previousMessage?.createdAt ?? event.payload.createdAt,
             updatedAt: event.payload.updatedAt,
@@ -1474,6 +1524,19 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
           yield* projectionThreadMessageRepository.upsert({
             ...existingMessage.value,
             channelDelivery: event.payload.delivery,
+            updatedAt: event.payload.updatedAt,
+          });
+          return;
+        }
+
+        case "thread.message-card-responded": {
+          const existingMessage = yield* projectionThreadMessageRepository.getByMessageId({
+            messageId: event.payload.messageId,
+          });
+          if (Option.isNone(existingMessage)) return;
+          yield* projectionThreadMessageRepository.upsert({
+            ...existingMessage.value,
+            cardResponse: event.payload.response,
             updatedAt: event.payload.updatedAt,
           });
           return;
@@ -2213,6 +2276,7 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
           "thread.message-sent",
           "thread.channel-delivery-set",
           "thread.message-reaction-set",
+          "thread.message-card-responded",
           "thread.reverted",
         ]),
         apply: applyThreadMessagesProjection,
@@ -2292,6 +2356,7 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
           "thread.turn-start-requested",
           "thread.message-sent",
           "thread.message-reaction-set",
+          "thread.message-card-responded",
           "thread.proposed-plan-upserted",
           "thread.activity-appended",
           "thread.approval-response-requested",

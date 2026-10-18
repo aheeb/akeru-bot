@@ -7,7 +7,10 @@ On mobile, unsent drafts and queued messages stay on the device. If Akeru cannot
 it leaves the saved work in place instead of treating it as empty. Readable queued messages still
 send after reconnect. An unreadable queued-message file stays on the device until it can be read. A
 send that fails because the connection dropped stays queued and retries when the environment is
-reachable again.
+reachable again. If your computer turns a message down, it is not retried: Akeru puts the text and
+images back in the message box and tells you. A queued message uses the chat's model and access
+mode at send time unless you changed them on this device, so a change made on another device
+stays. The message you are replying to stays attached to the draft, also after the app restarts.
 
 ## Attach images
 
@@ -16,25 +19,23 @@ after every upload finishes. Retry or remove a failed upload.
 
 Web and desktop convert HEIC and HEIF photos to JPEG when you drag or paste them into the composer.
 
+On mobile, tap **+** and choose **Photo Library** to pick up to eight images, or **Take Photo** to
+attach a new photo from the camera. This works in a chat and when starting a new one.
+
 ## Commands and skills
 
-Type `/` to open the command menu. Type `$` to search for a skill and add its token to the message.
+On web and desktop, typing `/` or `$` in a bot or group chat doesn't open a menu. Just say what you
+want; a bot uses its skills on its own when your message calls for one.
 
-The list shows the skills of the provider the chat is using. Each result shows the skill's own
-emoji when it has one, or a glyph for where the skill came from. The source label reads App, Repo,
-Project, Personal, System, or Provider. A selected skill appears as a tinted chip in the composer
-with the same emoji, and sends as `$name`.
+Bot and group chats have no model chip in the composer, because a bot's model belongs to the bot.
+On web and desktop, change it under **Model & usage** in the bot's settings. **Change model** in the
+command palette, or its shortcut, opens that section from a bot chat. On iPhone, pick `/model`
+(**Change model**) from the command menu to open the chat's model and reasoning settings. Project
+chats keep the chip.
 
-Bot chats and group chats have the same `/` and `$` menus. A bot chat lists the skills and
-commands of the bot's provider. A group chat lists those of the group's boss, who answers first.
-
-The slash menu includes skills by default. Turn off **Show skills in slash menu** under
-**Settings > General** to keep it command-only. Slash-menu skill results use the
-`/skill:Skill Name` label and insert the same `$name` token. Akeru hides duplicate native provider
-commands when the same skill is already available.
-
-On Claude, picking a skill from the `$` menu is sent as a trailing `/name` command so Claude Code
-runs that skill. Codex still reads `$name` natively. The message you see in the chat stays `$name`.
+In bot and group chats on iPhone, `/` offers only **Change model**, and `$` doesn't open a skills
+menu. Chats without a bot on iPhone, such as feedback chats, keep the full menus, where a picked
+skill sends as `$name`.
 
 ## Dictate a message
 
@@ -48,12 +49,18 @@ If a transcription fails, the control stays in place as a retry button, even wit
 Retry records again. Dismiss the error to get the send arrow back. Your draft is never changed by a
 failed attempt.
 
+On iPhone, the microphone sits inside the text field and stays there while you type, so you can
+dictate into a draft you already started. The button at the right edge of the field starts voice
+chat when the bot has voice chat and the field is empty, turns into the send arrow once there is
+something to send, and shows Stop while the bot is working.
+
 Akeru keeps the text and cursor already in the draft and inserts the transcript at the cursor. If
 you switch chats or environments while a transcription is still running, that late result is
 discarded.
 
 Dictation needs a transcription provider for the connected environment. Turn on voice and connect
-a provider in **Settings > Providers > Voice**. Dictation is unavailable during an active voice call, while
+a provider in **Settings > Accounts > Voice**. With **Grok** as the transcription provider, your
+Grok sign-in is enough; see [Transcribe with Grok](voice.md#transcribe-with-grok). An OpenRouter key also works; see [Transcribe with OpenRouter](voice.md#transcribe-with-openrouter). Dictation is unavailable during an active voice call, while
 disconnected, or if the browser or device cannot use a microphone. On mobile, recording stops when
 Akeru leaves the foreground.
 
@@ -71,9 +78,8 @@ then the most recently updated. Type `@chat:` to list only chats. Archived chats
 background chats that bots create for delegated work never appear. Only chats on the same
 environment are listed.
 
-The menu also lists files from the project folder after the browser, bots, and chats, so typing
-`@src/comp` still finds `src/components`. When what you type looks like a path, a chat is only
-offered if its title matches.
+The menu never lists files or folders. In bot and group chats on iPhone, it also has no **Browser**
+row.
 
 When two bots share a name, the menu lists both and shows each one's role, or a short id if
 the roles match too. Picking one mentions that exact bot, and the reply comes from it.

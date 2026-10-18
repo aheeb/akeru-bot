@@ -92,14 +92,14 @@ export function BrowserSettingsSection() {
         </form>
       </SettingsRow>
       <SettingsRow
-        title={t("Agent browser access")}
+        title={t("Bot browser access")}
         description={t(
           "Allow bots to use the in-app browser for research, previews, and interactive web tasks.",
         )}
         status={agentAccess ? t("Allowed") : t("Blocked")}
         control={
           <Switch
-            aria-label={t("Allow agent browser access")}
+            aria-label={t("Allow bot browser access")}
             checked={agentAccess}
             onCheckedChange={(checked) =>
               updateSettings({ enableAgentBrowserAccess: Boolean(checked) })
@@ -120,7 +120,7 @@ export function BrowserSettingsSection() {
           </div>
           <div className="rounded-lg border border-border/70 bg-background/50 p-3">
             <div className="font-medium text-foreground">{t("Preview")}</div>
-            <p className="mt-1">{t("Inspect the app while you work together.")}</p>
+            <p className="mt-1">{t("See pages alongside your bot.")}</p>
           </div>
           <div className="rounded-lg border border-border/70 bg-background/50 p-3">
             <div className="font-medium text-foreground">{t("Hosted sessions")}</div>

@@ -6,6 +6,7 @@ import {
   VOICE_TRANSCRIPTION_PROVIDERS,
   nextVoiceKeyRejected,
   selectedSynthesisVoice,
+  usableVoiceProviders,
   voiceCapabilityLabel,
   voiceSetupProblem,
 } from "./voiceSettings.logic";
@@ -14,13 +15,38 @@ const base = DEFAULT_SERVER_SETTINGS.voice;
 
 describe("voice settings logic", () => {
   it("only offers providers for the capability they have", () => {
-    expect(VOICE_TRANSCRIPTION_PROVIDERS).toEqual(["openai", "elevenlabs", "cartesia"]);
+    expect(VOICE_TRANSCRIPTION_PROVIDERS).toEqual([
+      "openai",
+      "elevenlabs",
+      "cartesia",
+      "xai",
+      "openrouter",
+    ]);
     expect(VOICE_SYNTHESIS_PROVIDERS).toEqual(["openai", "elevenlabs", "cartesia", "fish"]);
     expect(voiceCapabilityLabel("openai")).toBe(
       "Live calls with interruption · Transcription · Speech",
     );
     expect(voiceCapabilityLabel("fish")).toBe("Speech");
+    expect(voiceCapabilityLabel("xai")).toBe("Transcription");
     expect(voiceCapabilityLabel("elevenlabs")).not.toContain("interruption");
+  });
+
+  it("counts Grok as usable through its login without a saved key", () => {
+    expect(usableVoiceProviders(undefined)).toBeNull();
+    expect(
+      usableVoiceProviders([
+        { provider: "openai", connected: true },
+        { provider: "fish", connected: false },
+        { provider: "xai", connected: false, signedIn: true },
+      ]),
+    ).toEqual(["openai", "xai"]);
+    const composed = {
+      ...base,
+      provider: "composed" as const,
+      transcriptionProvider: "xai" as const,
+    };
+    expect(voiceSetupProblem(composed, ["openai", "xai"])).toBeNull();
+    expect(voiceSetupProblem(composed, ["openai"])).toContain("Grok");
   });
 
   it("never asks the ChatGPT subscription path for an API key", () => {

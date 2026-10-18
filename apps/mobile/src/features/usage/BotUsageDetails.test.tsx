@@ -63,10 +63,8 @@ describe("mobile bot usage screen", () => {
       "1,250",
       "Output",
       "2,500",
-      "Observer",
-      "300",
-      "Reflector",
-      "100",
+      "Memory",
+      "400",
       "Cap",
       "12,345 / 20,000 tokens",
       "chat settings",
@@ -113,7 +111,7 @@ describe("mobile bot usage screen", () => {
     );
     // A counted measurement keeps the plain foreground treatment.
     expect(tree).toContain(
-      '>Observer</span><span class="font-sans text-lg tabular-nums text-foreground">300</span>',
+      '>Memory</span><span class="font-sans text-lg tabular-nums text-foreground">400</span>',
     );
   });
 

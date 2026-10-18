@@ -30,9 +30,7 @@ export type AgentActivityPhase =
 export interface AgentActivityRowProps {
   readonly environmentId: string;
   readonly threadId: string;
-  readonly projectTitle: string;
   readonly threadTitle: string;
-  readonly modelTitle: string;
   readonly phase: AgentActivityPhase;
   readonly status: string;
   readonly updatedAt: string;
@@ -185,11 +183,11 @@ export function AgentActivity(
     </HStack>
   );
 
-  // Single-line row used by every presentation: glyph, title, inline project,
-  // status. The project and status carry layoutPriority(1) so when space runs
-  // out it's the title that truncates, never the (short) project name or the
-  // status label. Single-line keeps rows inside the expanded island's hard
-  // height budget (~160pt) and lets the banner fit more agents.
+  // Single-line row used by every presentation: glyph, title, status. The
+  // status carries layoutPriority(1) so when space runs out it's the title
+  // that truncates, never the status label. Single-line keeps rows inside the
+  // expanded island's hard height budget (~160pt) and lets the banner fit
+  // more bots.
   const renderCompactRow = (row: AgentActivityRowProps) => (
     <HStack spacing={7} alignment="center">
       <Text
@@ -200,15 +198,6 @@ export function AgentActivity(
         ]}
       >
         {row.threadTitle}
-      </Text>
-      {/* No layoutPriority and no frame on the project: two bare texts take
-          their ideal width when it fits and shrink proportionally only when it
-          doesn't — so short rows never truncate, and long title + long project
-          truncate together. (A maxWidth frame is greedy and reserved its full
-          width even for short names; layoutPriority let the project starve the
-          title.) */}
-      <Text modifiers={[font({ size: 11 }), foregroundStyle(secondaryForeground), lineLimit(1)]}>
-        {row.projectTitle}
       </Text>
       <Spacer minLength={8} />
       <Text

@@ -37,6 +37,7 @@ import { Spinner } from "../ui/spinner";
 import { toastManager } from "../ui/toast";
 import { CHANNEL_PROVIDER_META } from "./channelProviderMeta";
 import type { ProviderConnectionState } from "./providerStatus";
+import { RoutineEmailSettingsSection } from "./RoutineEmailSettings";
 import { SettingsLinkRow, SettingsMessageRow } from "./settingsDetailLayout";
 import { SettingsPageContainer, SettingsSection } from "./settingsLayout";
 import { searchableSetting } from "./settingsSearch";
@@ -129,7 +130,7 @@ export function connectionState(
 ): Pick<ProviderConnectionState, "tone" | "label"> {
   if (!bot || !binding) return { tone: "neutral", label: t("No bot") };
   if (channelBindingNeedsProject(binding, liveProjects)) {
-    return { tone: "attention", label: t("Choose another project") };
+    return { tone: "attention", label: t("Choose another folder") };
   }
   switch (binding.status) {
     case "connecting":
@@ -385,7 +386,7 @@ export function useChannelSettings(environmentId: EnvironmentId | null) {
     if (result._tag === "Failure") {
       toastManager.add({
         type: "error",
-        title: t("Could not move channel to this project"),
+        title: t("Could not move channel to this folder"),
         ...failureDescription(result, connection.provider),
       });
     }
@@ -494,6 +495,7 @@ export function BotChannelsSettingsPanel() {
           <ChannelAccessRow access={access} />
         )}
       </SettingsSection>
+      <RoutineEmailSettingsSection />
     </SettingsPageContainer>
   );
 }

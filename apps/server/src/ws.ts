@@ -25,6 +25,7 @@ import {
   AuthAccessStreamError,
   type AuthAccessStreamEvent,
   type ChannelBinding,
+  type ClientOrchestrationCommand,
   type AuthEnvironmentScope,
   AuthSessionId,
   BALANCED_BOT_PERSONALITY_TONE,
@@ -61,8 +62,10 @@ import {
   ProjectWriteFileError,
   ProviderInstanceId,
   ProviderUploadFeedbackError,
+  RoutineMailboxError,
   RoutineReadError,
   RoutineThreadReadError,
+  PushDeviceError,
   type ServerSelfUpdateError,
   type ServerSelfUpdateProgressEvent,
   type ServerProvider,
@@ -76,6 +79,7 @@ import {
   EnvironmentAuthorizationError,
   McpServerAuthenticationError,
   ImageGenerationError,
+  isQuietRoutine,
   SubscriptionAuthError,
   ThreadId,
   WS_METHODS,
@@ -118,6 +122,10 @@ import {
   cleanupFailedUploadedAttachments,
   normalizeDispatchCommand,
 } from "./orchestration/Normalizer.ts";
+import {
+  clientCardAnswerMessageId,
+  withCardResponseClaim,
+} from "./orchestration/cardResponseClaims.ts";
 import { decideCommandSequence } from "./orchestration/decider.ts";
 import * as OrchestrationEngine from "./orchestration/Services/OrchestrationEngine.ts";
 import * as ProjectionSnapshotQuery from "./orchestration/Services/ProjectionSnapshotQuery.ts";
@@ -155,6 +163,10 @@ import * as ServerRuntimeStartup from "./serverRuntimeStartup.ts";
 import * as ServerSettings from "./serverSettings.ts";
 import { RoutineRepository } from "./routines/Repository.ts";
 import { RoutineRuntime } from "./routines/Runtime.ts";
+import { RoutineMailboxes } from "./routines/mail/Mailboxes.ts";
+import { submitCredential } from "./provider/AkeruCredentialRequest.ts";
+import { ProjectionThreadMessageRepository } from "./persistence/Services/ProjectionThreadMessages.ts";
+import { RoutineTriggers } from "./routines/RoutineTriggers.ts";
 import * as PreviewAutomationBroker from "./mcp/PreviewAutomationBroker.ts";
 import * as PreviewManager from "./preview/Manager.ts";
 import { issueAssetUrl } from "./assets/AssetAccess.ts";
@@ -173,10 +185,12 @@ import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as Composio from "./composio/ComposioService.ts";
 import { requiredScopeForRpcMethod } from "./auth/RpcAuthorization.ts";
+import { PushNotifications } from "./push/PushNotifications.ts";
 import * as ProcessDiagnostics from "./diagnostics/ProcessDiagnostics.ts";
 import * as ProcessResourceMonitor from "./diagnostics/ProcessResourceMonitor.ts";
 import * as ResourceTelemetry from "./resourceTelemetry/ResourceTelemetry.ts";
 import { BotUsageLedger } from "./usage/BotUsageLedger.ts";
+import { BotLibraryQuery } from "./orchestration/BotLibraryQuery.ts";
 import * as UsageService from "./usage/UsageService.ts";
 
 import * as Portability from "./portability.ts";
@@ -378,6 +392,7 @@ export function isThreadDetailEvent(event: OrchestrationEvent): event is Extract
     type:
       | "thread.message-sent"
       | "thread.message-reaction-set"
+      | "thread.message-card-responded"
       | "thread.proposed-plan-upserted"
       | "thread.activity-appended"
       | "thread.turn-diff-completed"
@@ -389,6 +404,7 @@ export function isThreadDetailEvent(event: OrchestrationEvent): event is Extract
   return (
     event.type === "thread.message-sent" ||
     event.type === "thread.message-reaction-set" ||
+    event.type === "thread.message-card-responded" ||
     event.type === "thread.channel-delivery-set" ||
     event.type === "thread.proposed-plan-upserted" ||
     event.type === "thread.activity-appended" ||
@@ -609,9 +625,16 @@ const makeWsRpcLayer = (
       const projectionSnapshotQuery = yield* ProjectionSnapshotQuery.ProjectionSnapshotQuery;
       const projectionBots = yield* ProjectionBots.ProjectionBotRepository;
       const botUsageLedger = yield* BotUsageLedger;
+      const botLibrary = yield* BotLibraryQuery;
       const projectionGroups = yield* ProjectionGroups.ProjectionGroupRepository;
       const routineRepository = yield* RoutineRepository;
       const routineRuntime = yield* RoutineRuntime;
+      const routineTriggers = yield* Effect.serviceOption(RoutineTriggers);
+      const routineMailboxes = yield* Effect.serviceOption(RoutineMailboxes);
+      const threadMessages = yield* Effect.serviceOption(ProjectionThreadMessageRepository);
+      const mailboxesUnavailable = Effect.fail(
+        new RoutineMailboxError({ message: "Email routines are unavailable." }),
+      );
       const orchestrationEngine = yield* OrchestrationEngine.OrchestrationEngineService;
       const canReplayPersistedRange = Effect.fnUntraced(function* (
         afterSequence: number,
@@ -677,6 +700,7 @@ const makeWsRpcLayer = (
       const entityMemoryRepositoryOption = yield* Effect.serviceOption(EntityMemoryRepository);
       const entityMemoryRepository = Option.getOrNull(entityMemoryRepositoryOption);
       const memoryApprovals = Option.getOrNull(yield* Effect.serviceOption(MemoryApprovals));
+      const pushNotifications = Option.getOrNull(yield* Effect.serviceOption(PushNotifications));
       const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
       const providerMaintenanceRunner = yield* ProviderMaintenanceRunner.ProviderMaintenanceRunner;
       const serverSelfUpdate = yield* ServerSelfUpdate.ServerSelfUpdate;
@@ -1198,7 +1222,10 @@ const makeWsRpcLayer = (
                 kind: "routine-removed" as const,
                 sequence: event.sequence,
                 routineId: event.payload.routine.id,
-                receiptSource: toRoutineReceiptSource(event.payload.routine),
+                // Follow-ups and check-ins never leave receipts in the chat.
+                ...(isQuietRoutine(event.payload.routine)
+                  ? {}
+                  : { receiptSource: toRoutineReceiptSource(event.payload.routine) }),
               }),
             );
           case "skill-assignment.assigned":
@@ -1764,269 +1791,299 @@ const makeWsRpcLayer = (
         };
       });
 
+      // A card answer holds its card from validation until the command lands, so
+      // it cannot interleave with a credential save on the same card.
+      const holdAnsweredCard = <A, E, R>(
+        command: ClientOrchestrationCommand,
+        effect: Effect.Effect<A, E, R>,
+      ) => {
+        const messageId = clientCardAnswerMessageId(command);
+        return messageId === undefined
+          ? effect
+          : withCardResponseClaim(
+              messageId,
+              () =>
+                new OrchestrationDispatchCommandError({
+                  message: "This card is already being answered.",
+                }),
+              effect,
+            );
+      };
+
       return WsRpcGroup.of({
         [ORCHESTRATION_WS_METHODS.dispatchCommand]: (command) =>
           observeRpcEffect(
             ORCHESTRATION_WS_METHODS.dispatchCommand,
-            Effect.gen(function* () {
-              if (ChannelCommand.isChannelCommand(command)) {
-                if (!currentSession.scopes.includes(AuthAccessWriteScope)) {
-                  return yield* new OrchestrationDispatchCommandError({
-                    message: "Only the environment host can manage external channels.",
-                  });
-                }
-                if (Option.isNone(channelRuntime)) {
-                  return yield* new OrchestrationDispatchCommandError({
-                    message: "Channel delivery storage is unavailable.",
-                  });
-                }
-                return yield* startup.enqueueCommand(
-                  ChannelCommand.executeChannelCommand(channelRuntime.value, command).pipe(
-                    Effect.catchCause((cause) =>
-                      ChannelCommand.channelCommandFailure(command, cause).pipe(
-                        Effect.flatMap((failure) =>
-                          Effect.fail(ChannelCommand.channelDispatchError(failure)),
+            holdAnsweredCard(
+              command,
+              Effect.gen(function* () {
+                if (ChannelCommand.isChannelCommand(command)) {
+                  if (!currentSession.scopes.includes(AuthAccessWriteScope)) {
+                    return yield* new OrchestrationDispatchCommandError({
+                      message: "Only the environment host can manage external channels.",
+                    });
+                  }
+                  if (Option.isNone(channelRuntime)) {
+                    return yield* new OrchestrationDispatchCommandError({
+                      message: "Channel delivery storage is unavailable.",
+                    });
+                  }
+                  return yield* startup.enqueueCommand(
+                    ChannelCommand.executeChannelCommand(channelRuntime.value, command).pipe(
+                      Effect.catchCause((cause) =>
+                        ChannelCommand.channelCommandFailure(command, cause).pipe(
+                          Effect.flatMap((failure) =>
+                            Effect.fail(ChannelCommand.channelDispatchError(failure)),
+                          ),
                         ),
                       ),
                     ),
-                  ),
-                );
-              }
-              const decodedCommand = yield* normalizeDispatchCommand(command);
-              const currentPerson =
-                decodedCommand.type === "group.create" ||
-                decodedCommand.type === "group.leave" ||
-                decodedCommand.type === "thread.turn.start"
-                  ? yield* loadEnvironmentPeople().pipe(Effect.map((people) => people.current))
-                  : undefined;
-              const actorCommand = applyAuthenticatedCommandActor(decodedCommand, {
-                personId: currentSessionId,
-                displayName: currentPerson?.displayName ?? "Paired person",
-                canManageGroups: currentSession.scopes.includes(AuthAccessWriteScope),
-              });
-              let normalizedCommand = actorCommand;
-              if (
-                actorCommand.type === "group.person.assign" ||
-                actorCommand.type === "group.person.unassign"
-              ) {
-                if (!canManageGroupPeople(actorCommand, currentSession.scopes)) {
-                  return yield* new OrchestrationDispatchCommandError({
-                    message: "Managing group people requires access:write.",
-                  });
+                  );
                 }
-                const clientSessions = yield* serverAuth.listClientSessions(currentSessionId);
-                const knownPersonCommand = applyKnownGroupPerson(actorCommand, clientSessions);
-                if (!knownPersonCommand) {
-                  return yield* new OrchestrationDispatchCommandError({
-                    message: "Only a paired person can be changed in a group.",
-                  });
-                }
-                normalizedCommand = knownPersonCommand;
-              }
-              // Bot engines bypass the thread.turn.start preflight (the
-              // decider overwrites the command's modelSelection with the
-              // bot engine), so validate the slug here while the provider
-              // snapshot is available. A missing provider or empty model
-              // list is not evidence the model is unknown. On bot.update the
-              // check only runs when the engine actually changes, so a model
-              // that dropped out of the catalog cannot block unrelated saves.
-              const existingBot =
-                normalizedCommand.type === "bot.update"
-                  ? yield* projectionBots
-                      .getById({ botId: normalizedCommand.botId })
-                      .pipe(Effect.map(Option.getOrUndefined))
-                  : undefined;
-              const engineForValidation =
-                normalizedCommand.type === "bot.create" || normalizedCommand.type === "bot.update"
-                  ? (normalizedCommand.engine ?? undefined)
-                  : undefined;
-              const engineChanged =
-                engineForValidation !== undefined &&
-                (existingBot === undefined ||
-                  existingBot.engine?.provider !== engineForValidation.provider ||
-                  existingBot.engine?.model !== engineForValidation.model);
-              if (engineForValidation !== undefined && engineChanged) {
-                const engine = engineForValidation;
-                const verdict = preflightProvider({
-                  providers: yield* providerRegistry.getProviders,
-                  providerId: engine.provider,
-                  model: engine.model,
-                  subscriptionStatuses: subscriptionAuth.statuses(),
-                  subscriptionHealth: (instanceId) =>
-                    subscriptionAuth.providerInstanceRequestHealth(instanceId),
-                  now: yield* Clock.currentTimeMillis,
-                  requireSettledCatalog: true,
+                const decodedCommand = yield* normalizeDispatchCommand(command);
+                const currentPerson =
+                  decodedCommand.type === "group.create" ||
+                  decodedCommand.type === "group.leave" ||
+                  decodedCommand.type === "thread.turn.start"
+                    ? yield* loadEnvironmentPeople().pipe(Effect.map((people) => people.current))
+                    : undefined;
+                const actorCommand = applyAuthenticatedCommandActor(decodedCommand, {
+                  personId: currentSessionId,
+                  displayName: currentPerson?.displayName ?? "Paired person",
+                  canManageGroups: currentSession.scopes.includes(AuthAccessWriteScope),
                 });
-                if (verdict?.category === "unsupported-model") {
-                  return yield* new OrchestrationDispatchCommandError({
-                    message: verdict.detail,
-                    unavailability: verdict.category,
-                  });
+                let normalizedCommand = actorCommand;
+                if (
+                  actorCommand.type === "group.person.assign" ||
+                  actorCommand.type === "group.person.unassign"
+                ) {
+                  if (!canManageGroupPeople(actorCommand, currentSession.scopes)) {
+                    return yield* new OrchestrationDispatchCommandError({
+                      message: "Managing group people requires access:write.",
+                    });
+                  }
+                  const clientSessions = yield* serverAuth.listClientSessions(currentSessionId);
+                  const knownPersonCommand = applyKnownGroupPerson(actorCommand, clientSessions);
+                  if (!knownPersonCommand) {
+                    return yield* new OrchestrationDispatchCommandError({
+                      message: "Only a paired person can be changed in a group.",
+                    });
+                  }
+                  normalizedCommand = knownPersonCommand;
                 }
-              }
-              // A retried turn the engine already accepted replays its receipt, so
-              // provider and cap gates must not turn that success into a failure.
-              const alreadyAccepted =
-                normalizedCommand.type === "thread.turn.start" && Option.isSome(commandReceipts)
-                  ? yield* commandReceipts.value
-                      .getByCommandId({ commandId: normalizedCommand.commandId })
-                      .pipe(
-                        Effect.map(
-                          (receipt) =>
-                            Option.isSome(receipt) &&
-                            receipt.value.status === "accepted" &&
-                            receipt.value.aggregateId === normalizedCommand.threadId,
-                        ),
-                        Effect.orElseSucceed(() => false),
-                      )
-                  : false;
-              if (normalizedCommand.type === "thread.turn.start" && !alreadyAccepted) {
-                const thread = yield* projectionSnapshotQuery
-                  .getThreadShellById(normalizedCommand.threadId)
-                  .pipe(Effect.map(Option.getOrUndefined));
-                const bootstrapThread = normalizedCommand.bootstrap?.createThread;
-                const groupId = thread?.groupId ?? bootstrapThread?.groupId;
-                const group = groupId
-                  ? yield* projectionGroups
-                      .getById({ groupId })
-                      .pipe(Effect.map(Option.getOrUndefined))
-                  : undefined;
-                const botId = groupId
-                  ? group
-                    ? yield* resolveGroupResponderBotId({
-                        group,
-                        respondingBotId: normalizedCommand.respondingBotId,
-                        text: normalizedCommand.message.text,
-                        isActive: (candidate) =>
-                          projectionBots
-                            .getById({ botId: candidate })
-                            .pipe(
-                              Effect.map(
-                                (found) => Option.isSome(found) && found.value.archivedAt === null,
-                              ),
-                            ),
-                      })
-                    : normalizedCommand.respondingBotId
-                  : (thread?.botId ?? bootstrapThread?.botId ?? normalizedCommand.respondingBotId);
-                const bot = botId
-                  ? yield* projectionBots.getById({ botId }).pipe(Effect.map(Option.getOrUndefined))
-                  : undefined;
-                const selection = bot?.engine
-                  ? {
-                      instanceId: ProviderInstanceId.make(bot.engine.provider),
-                      model: bot.engine.model,
-                    }
-                  : (normalizedCommand.modelSelection ??
-                    thread?.modelSelection ??
-                    bootstrapThread?.modelSelection);
-                const providerId = selection?.instanceId ?? thread?.session?.providerName;
-                const model = selection?.model ?? "";
-                if (providerId && model) {
-                  const providerInstanceConfig = deriveProviderInstanceConfigMap(
-                    yield* serverSettings.getSettings,
-                  )[ProviderInstanceId.make(providerId)];
+                // Bot engines bypass the thread.turn.start preflight (the
+                // decider overwrites the command's modelSelection with the
+                // bot engine), so validate the slug here while the provider
+                // snapshot is available. A missing provider or empty model
+                // list is not evidence the model is unknown. On bot.update the
+                // check only runs when the engine actually changes, so a model
+                // that dropped out of the catalog cannot block unrelated saves.
+                const existingBot =
+                  normalizedCommand.type === "bot.update"
+                    ? yield* projectionBots
+                        .getById({ botId: normalizedCommand.botId })
+                        .pipe(Effect.map(Option.getOrUndefined))
+                    : undefined;
+                const engineForValidation =
+                  normalizedCommand.type === "bot.create" || normalizedCommand.type === "bot.update"
+                    ? (normalizedCommand.engine ?? undefined)
+                    : undefined;
+                const engineChanged =
+                  engineForValidation !== undefined &&
+                  (existingBot === undefined ||
+                    existingBot.engine?.provider !== engineForValidation.provider ||
+                    existingBot.engine?.model !== engineForValidation.model);
+                if (engineForValidation !== undefined && engineChanged) {
+                  const engine = engineForValidation;
                   const verdict = preflightProvider({
                     providers: yield* providerRegistry.getProviders,
-                    providerId,
-                    model,
-                    ...(providerInstanceConfig ? { providerInstanceConfig } : {}),
-                    subscriptionStatusForInstance: (subscriptionProvider, instanceId) =>
-                      subscriptionAuth.accountStatus(subscriptionProvider, instanceId),
+                    providerId: engine.provider,
+                    model: engine.model,
+                    subscriptionStatuses: subscriptionAuth.statuses(),
                     subscriptionHealth: (instanceId) =>
                       subscriptionAuth.providerInstanceRequestHealth(instanceId),
                     now: yield* Clock.currentTimeMillis,
                     requireSettledCatalog: true,
                   });
-                  if (verdict) {
-                    yield* cleanupFailedUploadedAttachments(command, normalizedCommand);
+                  if (verdict?.category === "unsupported-model") {
                     return yield* new OrchestrationDispatchCommandError({
                       message: verdict.detail,
                       unavailability: verdict.category,
-                      ...(verdict.repairAction ? { repairAction: verdict.repairAction } : {}),
                     });
                   }
                 }
-                if (botId) {
-                  if (bot?.usageCap) {
-                    const usage = yield* botUsageLedger.summarize(botId);
-                    if (usage.consumedTokens + usage.reservedTokens >= bot.usageCap.limit) {
+                // A retried turn the engine already accepted replays its receipt, so
+                // provider and cap gates must not turn that success into a failure.
+                const alreadyAccepted =
+                  normalizedCommand.type === "thread.turn.start" && Option.isSome(commandReceipts)
+                    ? yield* commandReceipts.value
+                        .getByCommandId({ commandId: normalizedCommand.commandId })
+                        .pipe(
+                          Effect.map(
+                            (receipt) =>
+                              Option.isSome(receipt) &&
+                              receipt.value.status === "accepted" &&
+                              receipt.value.aggregateId === normalizedCommand.threadId,
+                          ),
+                          Effect.orElseSucceed(() => false),
+                        )
+                    : false;
+                if (normalizedCommand.type === "thread.turn.start" && !alreadyAccepted) {
+                  const thread = yield* projectionSnapshotQuery
+                    .getThreadShellById(normalizedCommand.threadId)
+                    .pipe(Effect.map(Option.getOrUndefined));
+                  const bootstrapThread = normalizedCommand.bootstrap?.createThread;
+                  const groupId = thread?.groupId ?? bootstrapThread?.groupId;
+                  const group = groupId
+                    ? yield* projectionGroups
+                        .getById({ groupId })
+                        .pipe(Effect.map(Option.getOrUndefined))
+                    : undefined;
+                  const botId = groupId
+                    ? group
+                      ? yield* resolveGroupResponderBotId({
+                          group,
+                          respondingBotId: normalizedCommand.respondingBotId,
+                          text: normalizedCommand.message.text,
+                          isActive: (candidate) =>
+                            projectionBots
+                              .getById({ botId: candidate })
+                              .pipe(
+                                Effect.map(
+                                  (found) =>
+                                    Option.isSome(found) && found.value.archivedAt === null,
+                                ),
+                              ),
+                        })
+                      : normalizedCommand.respondingBotId
+                    : (thread?.botId ??
+                      bootstrapThread?.botId ??
+                      normalizedCommand.respondingBotId);
+                  const bot = botId
+                    ? yield* projectionBots
+                        .getById({ botId })
+                        .pipe(Effect.map(Option.getOrUndefined))
+                    : undefined;
+                  const selection = bot?.engine
+                    ? {
+                        instanceId: ProviderInstanceId.make(bot.engine.provider),
+                        model: bot.engine.model,
+                      }
+                    : (normalizedCommand.modelSelection ??
+                      thread?.modelSelection ??
+                      bootstrapThread?.modelSelection);
+                  const providerId = selection?.instanceId ?? thread?.session?.providerName;
+                  const model = selection?.model ?? "";
+                  if (providerId && model) {
+                    const providerInstanceConfig = deriveProviderInstanceConfigMap(
+                      yield* serverSettings.getSettings,
+                    )[ProviderInstanceId.make(providerId)];
+                    const verdict = preflightProvider({
+                      providers: yield* providerRegistry.getProviders,
+                      providerId,
+                      model,
+                      ...(providerInstanceConfig ? { providerInstanceConfig } : {}),
+                      subscriptionStatusForInstance: (subscriptionProvider, instanceId) =>
+                        subscriptionAuth.accountStatus(subscriptionProvider, instanceId),
+                      subscriptionHealth: (instanceId) =>
+                        subscriptionAuth.providerInstanceRequestHealth(instanceId),
+                      now: yield* Clock.currentTimeMillis,
+                      requireSettledCatalog: true,
+                    });
+                    if (verdict) {
                       yield* cleanupFailedUploadedAttachments(command, normalizedCommand);
                       return yield* new OrchestrationDispatchCommandError({
-                        message: `Usage cap reached for ${bot.name}.`,
-                        unavailability: "usage-cap",
-                        repairAction: "usage",
+                        message: verdict.detail,
+                        unavailability: verdict.category,
+                        ...(verdict.repairAction ? { repairAction: verdict.repairAction } : {}),
                       });
                     }
                   }
+                  if (botId) {
+                    if (bot?.usageCap) {
+                      const usage = yield* botUsageLedger.summarize(botId);
+                      if (usage.consumedTokens + usage.reservedTokens >= bot.usageCap.limit) {
+                        yield* cleanupFailedUploadedAttachments(command, normalizedCommand);
+                        return yield* new OrchestrationDispatchCommandError({
+                          message: `Usage cap reached for ${bot.name}.`,
+                          unavailability: "usage-cap",
+                          repairAction: "usage",
+                        });
+                      }
+                    }
+                  }
                 }
-              }
-              // Archive and settle both mean "done with this thread", so a
-              // live provider session must not keep running background work
-              // (PR monitors, dev servers, subagent fleets) after either
-              // lands. The decider rejects settling a starting/running
-              // session, so for settle this only ever stops an idle one; a
-              // stopped session-set does not count as activity, so the stop
-              // cannot un-settle the thread it follows.
-              const parkingCommand =
-                normalizedCommand.type === "thread.archive" ||
-                normalizedCommand.type === "thread.settle"
-                  ? normalizedCommand
-                  : undefined;
-              // Best-effort on purpose: the user's archive/settle must not
-              // fail because this cleanup read blipped, so a failed read
-              // logs and skips the stop instead of propagating.
-              const shouldStopSessionAfterCommand = parkingCommand
-                ? yield* projectionSnapshotQuery.getThreadShellById(parkingCommand.threadId).pipe(
-                    Effect.map(
-                      Option.match({
-                        onNone: () => false,
-                        onSome: (thread) =>
-                          thread.session !== null && thread.session.status !== "stopped",
-                      }),
-                    ),
-                    Effect.catchCause((cause) =>
-                      Effect.logWarning(
-                        "failed to read thread session state before session-stop check",
-                        { threadId: parkingCommand.threadId, cause },
-                      ).pipe(Effect.as(false)),
-                    ),
-                  )
-                : false;
-              const result = yield* dispatchNormalizedCommand(normalizedCommand).pipe(
-                Effect.tapError(() => cleanupFailedUploadedAttachments(command, normalizedCommand)),
-              );
-              if (parkingCommand) {
-                const parkingKind = parkingCommand.type === "thread.archive" ? "archive" : "settle";
-                if (shouldStopSessionAfterCommand) {
-                  yield* Effect.gen(function* () {
-                    const stopCommand = yield* normalizeDispatchCommand({
-                      type: "thread.session.stop",
-                      commandId: CommandId.make(
-                        `session-stop-for-${parkingKind}:${parkingCommand.commandId}`,
+                // Archive and settle both mean "done with this thread", so a
+                // live provider session must not keep running background work
+                // (PR monitors, dev servers, subagent fleets) after either
+                // lands. The decider rejects settling a starting/running
+                // session, so for settle this only ever stops an idle one; a
+                // stopped session-set does not count as activity, so the stop
+                // cannot un-settle the thread it follows.
+                const parkingCommand =
+                  normalizedCommand.type === "thread.archive" ||
+                  normalizedCommand.type === "thread.settle"
+                    ? normalizedCommand
+                    : undefined;
+                // Best-effort on purpose: the user's archive/settle must not
+                // fail because this cleanup read blipped, so a failed read
+                // logs and skips the stop instead of propagating.
+                const shouldStopSessionAfterCommand = parkingCommand
+                  ? yield* projectionSnapshotQuery.getThreadShellById(parkingCommand.threadId).pipe(
+                      Effect.map(
+                        Option.match({
+                          onNone: () => false,
+                          onSome: (thread) =>
+                            thread.session !== null && thread.session.status !== "stopped",
+                        }),
                       ),
-                      threadId: parkingCommand.threadId,
-                      createdAt: yield* nowIso,
-                      // A settled thread can be re-engaged before this stop is
-                      // decided; the decider then drops the stop instead of
-                      // killing the new session. Archive stops stay
-                      // unconditional: turn starts on archived threads are
-                      // rejected, so there is no new session to protect.
-                      ...(parkingKind === "settle" ? { onlyIfSettled: true } : {}),
-                    });
-
-                    yield* dispatchNormalizedCommand(stopCommand);
-                  }).pipe(
-                    Effect.catchCause((cause) =>
-                      Effect.logWarning(`failed to stop provider session during ${parkingKind}`, {
+                      Effect.catchCause((cause) =>
+                        Effect.logWarning(
+                          "failed to read thread session state before session-stop check",
+                          { threadId: parkingCommand.threadId, cause },
+                        ).pipe(Effect.as(false)),
+                      ),
+                    )
+                  : false;
+                const result = yield* dispatchNormalizedCommand(normalizedCommand).pipe(
+                  Effect.tapError(() =>
+                    cleanupFailedUploadedAttachments(command, normalizedCommand),
+                  ),
+                );
+                if (parkingCommand) {
+                  const parkingKind =
+                    parkingCommand.type === "thread.archive" ? "archive" : "settle";
+                  if (shouldStopSessionAfterCommand) {
+                    yield* Effect.gen(function* () {
+                      const stopCommand = yield* normalizeDispatchCommand({
+                        type: "thread.session.stop",
+                        commandId: CommandId.make(
+                          `session-stop-for-${parkingKind}:${parkingCommand.commandId}`,
+                        ),
                         threadId: parkingCommand.threadId,
-                        cause,
-                      }),
-                    ),
-                  );
+                        createdAt: yield* nowIso,
+                        // A settled thread can be re-engaged before this stop is
+                        // decided; the decider then drops the stop instead of
+                        // killing the new session. Archive stops stay
+                        // unconditional: turn starts on archived threads are
+                        // rejected, so there is no new session to protect.
+                        ...(parkingKind === "settle" ? { onlyIfSettled: true } : {}),
+                      });
+
+                      yield* dispatchNormalizedCommand(stopCommand);
+                    }).pipe(
+                      Effect.catchCause((cause) =>
+                        Effect.logWarning(`failed to stop provider session during ${parkingKind}`, {
+                          threadId: parkingCommand.threadId,
+                          cause,
+                        }),
+                      ),
+                    );
+                  }
                 }
-              }
-              return result;
-            }).pipe(
+                return result;
+              }),
+            ).pipe(
               Effect.mapError((cause) =>
                 isOrchestrationDispatchCommandError(cause)
                   ? cause
@@ -2742,6 +2799,85 @@ const makeWsRpcLayer = (
             }).pipe(Effect.mapError((cause) => portabilityError("apply", cause))),
             { "rpc.aggregate": "portability" },
           ),
+        // Credential card values go straight to their writer. They are never logged,
+        // dispatched, or put in the chat; see AkeruCredentialRequest.ts.
+        [WS_METHODS.credentialSubmit]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.credentialSubmit,
+            Effect.gen(function* () {
+              const canManageChannels = currentSession.scopes.includes(AuthAccessWriteScope);
+              const person = yield* loadEnvironmentPeople().pipe(
+                Effect.map((people) => people.current),
+                Effect.orElseSucceed(() => ({
+                  personId: currentSessionId,
+                  displayName: "Paired person",
+                })),
+              );
+              return yield* submitCredential(
+                {
+                  readMessage: (messageId) =>
+                    Option.isSome(threadMessages)
+                      ? threadMessages.value.getByMessageId({ messageId })
+                      : Effect.succeed(Option.none()),
+                  readThread: (threadId) => projectionSnapshotQuery.getThreadShellById(threadId),
+                  dispatch: (command) => startup.enqueueCommand(dispatchFromClient(command)),
+                  nowIso: DateTime.now.pipe(Effect.map(DateTime.formatIso)),
+                  writers: {
+                    connectVoice: (provider, apiKey) => voiceCalls.connect(provider, apiKey),
+                    settings: {
+                      getSettings: serverSettings.getSettings,
+                      updateSettings: serverSettings.updateSettings,
+                      providerInstances: deriveProviderInstanceConfigMap,
+                    },
+                    configureComposio: (apiKey) => composio.configure(apiKey),
+                    connectChannel:
+                      Option.isSome(channelRuntime) && canManageChannels
+                        ? (command) =>
+                            startup.enqueueCommand(
+                              ChannelCommand.executeChannelCommand(
+                                channelRuntime.value,
+                                command,
+                              ).pipe(
+                                Effect.catchCause((cause) =>
+                                  ChannelCommand.channelCommandFailure(command, cause).pipe(
+                                    Effect.flatMap((failure) =>
+                                      Effect.fail(ChannelCommand.channelDispatchError(failure)),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            )
+                        : undefined,
+                    connectSubscription: (provider, instanceId, apiKey) =>
+                      Effect.gen(function* () {
+                        const options = {
+                          authMode: "api-key" as const,
+                          ...(instanceId
+                            ? { instanceId: ProviderInstanceId.make(instanceId) }
+                            : {}),
+                        };
+                        yield* validateAccountInstance(provider, options.instanceId);
+                        const started = yield* Effect.tryPromise(() =>
+                          subscriptionAuth.startLogin(provider, options),
+                        );
+                        return yield* Effect.tryPromise({
+                          try: () => subscriptionAuth.completeLogin(started.loginId, apiKey),
+                          catch: () =>
+                            new SubscriptionAuthError({ reason: "The key was not saved." }),
+                        }).pipe(refreshChangedSubscriptionProviders, resetChangedApiKeySessions);
+                      }),
+                    connectMailbox: Option.isSome(routineMailboxes)
+                      ? (mailbox) => routineMailboxes.value.connectMailbox(mailbox)
+                      : undefined,
+                    randomId: crypto.randomUUIDv4.pipe(Effect.orDie),
+                  },
+                },
+                input,
+                { ...person, canManageGroups: canManageChannels },
+              );
+            }),
+            { "rpc.aggregate": "thread" },
+          ),
         [WS_METHODS.routinesListRuns]: (input) =>
           observeRpcEffect(
             WS_METHODS.routinesListRuns,
@@ -2770,6 +2906,87 @@ const makeWsRpcLayer = (
               ),
             ),
             { "rpc.aggregate": "routines" },
+          ),
+        [WS_METHODS.routinesGetWebhook]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.routinesGetWebhook,
+            Option.isSome(routineTriggers)
+              ? routineTriggers.value.webhookFor(input.routineId)
+              : Effect.fail(
+                  new RoutineReadError({
+                    routineId: input.routineId,
+                    message: "Webhook routines are unavailable.",
+                  }),
+                ),
+            { "rpc.aggregate": "routines" },
+          ),
+        [WS_METHODS.routinesMailboxesList]: () =>
+          observeRpcEffect(
+            WS_METHODS.routinesMailboxesList,
+            Option.isSome(routineMailboxes)
+              ? routineMailboxes.value.list.pipe(Effect.map((mailboxes) => ({ mailboxes })))
+              : mailboxesUnavailable,
+            { "rpc.aggregate": "routines" },
+          ),
+        [WS_METHODS.routinesMailboxesConnect]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.routinesMailboxesConnect,
+            Option.isSome(routineMailboxes)
+              ? routineMailboxes.value.connectMailbox(input)
+              : mailboxesUnavailable,
+            { "rpc.aggregate": "routines" },
+          ),
+        [WS_METHODS.routinesMailboxesTest]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.routinesMailboxesTest,
+            Option.isSome(routineMailboxes)
+              ? routineMailboxes.value.test(input.mailboxId)
+              : mailboxesUnavailable,
+            { "rpc.aggregate": "routines" },
+          ),
+        [WS_METHODS.routinesMailboxesRemove]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.routinesMailboxesRemove,
+            Option.isSome(routineMailboxes)
+              ? routineMailboxes.value
+                  .remove(input.mailboxId)
+                  .pipe(Effect.as({ mailboxId: input.mailboxId }))
+              : mailboxesUnavailable,
+            { "rpc.aggregate": "routines" },
+          ),
+        [WS_METHODS.routinesMailboxesStatus]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.routinesMailboxesStatus,
+            Option.isSome(routineMailboxes)
+              ? routineMailboxes.value
+                  .get(input.mailboxId)
+                  .pipe(
+                    Effect.flatMap((mailbox) =>
+                      mailbox === null
+                        ? Effect.fail(
+                            new RoutineMailboxError({ message: "That mailbox is not connected." }),
+                          )
+                        : Effect.succeed(mailbox),
+                    ),
+                  )
+              : mailboxesUnavailable,
+            { "rpc.aggregate": "routines" },
+          ),
+        [WS_METHODS.pushRegisterDevice]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.pushRegisterDevice,
+            pushNotifications
+              ? pushNotifications.registerDevice(currentSessionId, input)
+              : Effect.fail(new PushDeviceError({ message: "Remote push is unavailable." })),
+            { "rpc.aggregate": "push" },
+          ),
+        [WS_METHODS.pushUnregisterDevice]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.pushUnregisterDevice,
+            pushNotifications
+              ? pushNotifications.unregisterDevice(currentSessionId, input)
+              : Effect.fail(new PushDeviceError({ message: "Remote push is unavailable." })),
+            { "rpc.aggregate": "push" },
           ),
         [WS_METHODS.subscriptionAuthList]: (_input) =>
           observeRpcEffect(WS_METHODS.subscriptionAuthList, getAccessHealthSnapshot(), {
@@ -3523,6 +3740,10 @@ const makeWsRpcLayer = (
                 ),
             { "rpc.aggregate": "memory" },
           ),
+        [WS_METHODS.botLibraryList]: (input) =>
+          observeRpcEffect(WS_METHODS.botLibraryList, botLibrary.list(input), {
+            "rpc.aggregate": "bot",
+          }),
         [WS_METHODS.botUsage]: (input) =>
           observeRpcEffect(
             WS_METHODS.botUsage,

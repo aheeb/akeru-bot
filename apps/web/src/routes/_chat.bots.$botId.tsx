@@ -10,6 +10,7 @@ import {
   SkillId,
 } from "@akeru/contracts";
 import {
+  botCheckInsView,
   botRoutinesView,
   toRoutineSchedule,
   type RoutineAdapterDraft,
@@ -30,6 +31,7 @@ import { randomUUID } from "../lib/utils";
 import { deriveProviderInstanceEntries } from "../providerInstances";
 import { botRoutePanelKeys } from "./-botRoutePanelKeys";
 import { usePrimaryEnvironmentId } from "../state/environments";
+import { openSettings, ROUTINE_EMAIL_SETTINGS_TARGET } from "../settingsDialogStore";
 import { routineEnvironment } from "../state/routines";
 import { primaryServerProvidersAtom } from "../state/server";
 import { environmentSnapshotAtom } from "../state/shell";
@@ -98,6 +100,7 @@ function BotThreadRouteView() {
   );
   const routinesView = useMemo(() => botRoutinesView(snapshot, botId), [botId, snapshot]);
   const routines = routinesView.kind === "ready" ? routinesView.routines : [];
+  const checkInsView = useMemo(() => botCheckInsView(snapshot, botId), [botId, snapshot]);
 
   const requireSuccess = (result: { readonly _tag: string }, message: string) => {
     if (result._tag === "Success") return;
@@ -186,6 +189,42 @@ function BotThreadRouteView() {
             })),
             delegateOptions,
             busyRoutineId,
+            environmentId,
+            onOpenEmailSettings: () =>
+              openSettings("channels", ROUTINE_EMAIL_SETTINGS_TARGET, environmentId),
+            checkIns: {
+              view: checkInsView,
+              busyFollowUpId: busyRoutineId,
+              // Canceling a follow-up deletes its routine; the bot can schedule a new one.
+              onCancelFollowUp: (routineId) => {
+                if (!environmentId) return;
+                startBusy(routineId, async () => {
+                  const result = await deleteRoutine({
+                    environmentId,
+                    input: {
+                      routineId: RoutineId.make(routineId),
+                      createdAt: new Date().toISOString(),
+                    },
+                  });
+                  requireSuccess(result, t("Could not cancel follow-up"));
+                });
+              },
+              onOpenChat: (threadId) => {
+                if (!environmentId) return;
+                const chat = snapshot?.threads.find((thread) => thread.id === threadId);
+                if (chat?.groupId) {
+                  void navigate({ to: "/groups/$groupId", params: { groupId: chat.groupId } });
+                  return;
+                }
+                useRosterStore
+                  .getState()
+                  .openBotChat(botId, threadId, `/${environmentId}/${threadId}`);
+                void navigate({ to: "/bots/$botId", params: { botId } });
+              },
+              onOpenSettings: () => {
+                void navigate({ to: "/bots/$botId/settings", params: { botId } });
+              },
+            },
             // A new routine reports back into the bot's own chat, so it can only be
             // created once that thread exists.
             createNeedsChat: routineThreadRef === null,

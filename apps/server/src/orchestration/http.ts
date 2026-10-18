@@ -85,10 +85,30 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
         "shellSnapshot",
         Effect.fn("environment.orchestration.shellSnapshot")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.name);
-          yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          const principal = yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          // Who is asking, as on the socket snapshot, so clients can mark their own reactions.
+          const clientSessions = yield* serverAuth
+            .listClientSessions(principal.sessionId)
+            .pipe(Effect.orElseSucceed(() => []));
+          const currentClient = clientSessions.find(
+            (session) => session.sessionId === principal.sessionId,
+          );
+          const hostClient = clientSessions.find((session) =>
+            session.scopes.includes(AuthAccessWriteScope),
+          );
           return yield* projectionSnapshotQuery.getShellSnapshot().pipe(
             Effect.map((snapshot) => ({
               ...snapshot,
+              currentPersonId: principal.sessionId,
+              currentPersonDisplayName:
+                currentClient?.client.label ??
+                (principal.scopes.has(AuthAccessWriteScope) ? "Host" : "Paired person"),
+              ...(hostClient === undefined
+                ? {}
+                : {
+                    environmentHostPersonId: hostClient.sessionId,
+                    environmentHostDisplayName: hostClient.client.label ?? "Host",
+                  }),
               bots: snapshot.bots.map((bot) => ({
                 ...bot,
                 channelBindings: Option.match(channelRuntime, {

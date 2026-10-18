@@ -19,9 +19,9 @@ const HIDDEN_ACTIVITY_KINDS = new Set([
 /**
  * The one short phrase describing what the bot is doing right now, or null when the
  * latest action already finished and there is nothing more specific than "working".
- * Provider tool names are mapped to plain language; anything unrecognized is trimmed
- * rather than dropped, so a new tool still says something true. Pass the view's `t` so
- * the plain-language phrases follow the interface language; provider summaries stay raw.
+ * Provider tool names are mapped to plain language; anything unrecognized returns null
+ * so the view says the bot is working instead of showing a raw tool name. Pass the
+ * view's `t` so the phrases follow the interface language.
  */
 export function botActivityUpdate(
   activities: ReadonlyArray<OrchestrationThreadActivity>,
@@ -54,14 +54,12 @@ export function botActivityUpdate(
   if (/browser click/.test(normalized)) return t("Using the page");
   if (/browser type/.test(normalized)) return t("Entering text");
   if (/search|web query/.test(normalized)) return t("Searching the web");
-  if (/test|typecheck|lint|check/.test(normalized)) return t("Running checks");
-  if (/patch|edit|write/.test(normalized)) return t("Editing files");
-  if (/command|shell|exec/.test(normalized)) return t("Running a command");
+  if (/test|typecheck|lint|check/.test(normalized)) return t("Checking its work");
+  if (/patch|edit|write/.test(normalized)) return t("Updating files");
+  if (/command|shell|exec/.test(normalized)) return t("Working on it");
   if (/read|fetch|open/.test(normalized)) return t("Reading a source");
   if (/task|agent/.test(normalized)) return t("Coordinating work");
-  if (!summary) return null;
-  const label = `${summary[0]?.toUpperCase() ?? ""}${summary.slice(1)}`;
-  return label.length > 56 ? `${label.slice(0, 55).trimEnd()}…` : label;
+  return null;
 }
 
 // Eight cells of a 5x5 diamond, clockwise from the top. The comet head steps
@@ -142,13 +140,13 @@ export function BotActivityStatus({
         </span>
         <ResponseLoadingState
           createdAt={silentRun.lastActivityAt}
-          label={t("No response from {provider}", { provider: silentRun.providerName })}
+          label={t("{name} hasn't responded in a while", { name })}
           stalled
         />
       </div>
     );
   }
-  const label = activity?.label ?? update ?? t("{name} is working", { name });
+  const label = (activity ? t(activity.label) : null) ?? update ?? t("{name} is working", { name });
   return (
     <div
       aria-live="polite"

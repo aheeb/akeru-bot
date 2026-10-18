@@ -37,7 +37,7 @@ export function workspaceConnectionStatusLabel(state: WorkspaceState, t: Transla
     });
   }
   if (connectingCount > 1) {
-    return t("Reconnecting {count} environments…", { count: connectingCount });
+    return t("Reconnecting {count} computers…", { count: connectingCount });
   }
   // A syncing shell outranks an error that may belong to another environment.
   if (state.hasPendingShellSnapshot) return shellSyncLabel(state, t);

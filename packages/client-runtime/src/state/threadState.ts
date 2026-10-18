@@ -38,3 +38,18 @@ export function threadHasOlderTurns(state: EnvironmentThreadState): boolean {
     onSome: (page) => page.hasMore,
   });
 }
+
+/**
+ * Where a chat stands on its older history, for a "load earlier messages"
+ * control: `complete` once the start of the chat is loaded (or the thread was
+ * never windowed), `available` while older turns remain, `loading` while a
+ * page is in flight.
+ */
+export type ThreadOlderTurnsStatus = "complete" | "available" | "loading";
+
+export function threadOlderTurnsStatus(state: EnvironmentThreadState): ThreadOlderTurnsStatus {
+  return Option.match(state.page, {
+    onNone: () => "complete" as const,
+    onSome: (page) => (page.loadingOlder ? "loading" : page.hasMore ? "available" : "complete"),
+  });
+}

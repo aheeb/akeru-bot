@@ -5,7 +5,7 @@ runtime, with the same chat controls as other providers. The Claude CLI is not r
 
 ## Connect Claude
 
-1. Open **Settings > Providers**.
+1. Open **Settings > Accounts**.
 2. Find **Claude** and select **Connect**.
 3. Finish the Anthropic sign-in flow in the browser.
 4. Copy the authorization code from Anthropic.
@@ -23,7 +23,7 @@ real provider request succeeds.
 - Select **Reconnect** after an expired or revoked login.
 - Disconnect the account to remove its stored credential from this environment.
 
-If the login expires or is revoked, reconnect Claude in **Settings > Providers**. A usage-limit
+If the login expires or is revoked, reconnect Claude in **Settings > Accounts**. A usage-limit
 failure means you should send the message again after the limit resets.
 
 Sign-in state belongs to one environment. Connect Claude again on each separate Akeru server that

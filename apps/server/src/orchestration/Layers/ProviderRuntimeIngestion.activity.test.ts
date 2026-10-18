@@ -169,3 +169,58 @@ describe("runtimeEventToActivities model.rerouted", () => {
     expect(payload.reason).toBe("The requested model is unavailable on this plan.");
   });
 });
+
+describe("runtimeEventToActivities web search", () => {
+  const webSearchItem = (
+    type: "item.started" | "item.completed",
+    data: unknown,
+    status: "inProgress" | "completed" | "failed" = "completed",
+  ) =>
+    ({
+      ...base,
+      provider: ProviderDriverKind.make("claudeAgent"),
+      type,
+      eventId: EventId.make(`evt-${type}`),
+      payload: { itemType: "dynamic_tool_call", status, title: "WebSearch", data },
+    }) satisfies ProviderRuntimeEvent;
+
+  it("shows a finished search as a plain web search row with the query and sites", () => {
+    const [started] = runtimeEventToActivities(
+      webSearchItem("item.started", { args: { query: "zurich weather" } }, "inProgress"),
+    );
+    const [completed] = runtimeEventToActivities(
+      webSearchItem("item.completed", {
+        result: {
+          query: "zurich weather",
+          sources: [
+            { url: "https://www.meteoswiss.admin.ch/today", title: "Today" },
+            { url: "https://www.meteoswiss.admin.ch/week" },
+            { url: "https://weather.com/zurich" },
+          ],
+        },
+      }),
+    );
+
+    expect(started?.summary).toBe("WebSearch started");
+    expect(started?.payload).toMatchObject({ itemType: "web_search" });
+    expect(completed?.summary).toBe("Searched the web for “zurich weather”");
+    expect(completed?.payload).toMatchObject({
+      itemType: "web_search",
+      detail: "meteoswiss.admin.ch, weather.com",
+    });
+  });
+
+  it("does not claim a search ran when it was unavailable or failed", () => {
+    const [unavailable] = runtimeEventToActivities(
+      webSearchItem("item.completed", { result: { status: "unavailable", query: "news" } }),
+    );
+    const [failed] = runtimeEventToActivities(
+      webSearchItem("item.completed", { result: "Web search failed." }, "failed"),
+    );
+    const [noQuery] = runtimeEventToActivities(webSearchItem("item.completed", { result: {} }));
+
+    expect(unavailable?.summary).toBe("Web search unavailable");
+    expect(failed?.summary).toBe("Web search failed");
+    expect(noQuery?.summary).toBe("Searched the web");
+  });
+});

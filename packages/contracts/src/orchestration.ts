@@ -4,6 +4,7 @@ import * as SchemaIssue from "effect/SchemaIssue";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 import * as Struct from "effect/Struct";
 import { ProviderOptionSelections } from "./model.ts";
+import { BotAvatar, BotEngine, BotProactivity, DEFAULT_BOT_PROACTIVITY } from "./botProfile.ts";
 import { RepositoryIdentity, ThreadEnvMode } from "./environment.ts";
 import {
   ApprovalRequestId,
@@ -30,6 +31,15 @@ import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
 import { McpServer, McpServerId, McpServerInstructions, McpServerUrl } from "./mcpServer.ts";
 import { AkeruDelegationRecord } from "./akeruDelegation.ts";
 import { ImageProviderId } from "./imageGeneration.ts";
+import {
+  ChatCard,
+  ReadableChatCard,
+  ChatCardReply,
+  ChatCardReplyInput,
+  ChatCardResponse,
+  ChatCardValues,
+  ResolvedChatCardReply,
+} from "./chatCards.ts";
 import {
   ClientRoutineCommand,
   InternalRoutineCommand,
@@ -341,39 +351,15 @@ export const OrchestrationProject = Schema.Struct({
 });
 export type OrchestrationProject = typeof OrchestrationProject.Type;
 
-export const BotAvatar = Schema.Union([
-  Schema.Struct({
-    kind: Schema.Literal("blob"),
-    shape: Schema.Literals([
-      "circle",
-      "squircle",
-      "square",
-      "pill",
-      "triangle",
-      "hex",
-      "cloud",
-      "drop",
-    ]),
-    color: Schema.String,
-  }),
-  Schema.Struct({
-    kind: Schema.Literal("dither"),
-    seed: Schema.String,
-  }),
-  Schema.Struct({
-    kind: Schema.Literal("image"),
-    assetPath: Schema.String,
-    dithered: Schema.Boolean,
-  }),
-]);
-export type BotAvatar = typeof BotAvatar.Type;
-
-export const BotEngine = Schema.Struct({
-  provider: TrimmedNonEmptyString,
-  model: TrimmedNonEmptyString,
-  options: Schema.optionalKey(ProviderOptionSelections),
-});
-export type BotEngine = typeof BotEngine.Type;
+// Defined in a leaf module so tool schemas can use them without importing orchestration.
+export {
+  BotAvatar,
+  BotEngine,
+  BotProactivity,
+  BotProactivityLevel,
+  botProactivity,
+  DEFAULT_BOT_PROACTIVITY,
+} from "./botProfile.ts";
 
 export const BotSandbox = Schema.Literals([
   "local",
@@ -553,6 +539,8 @@ export const OrchestrationBot = Schema.Struct({
   ),
   personalityTone: Schema.optionalKey(BotPersonalityTone),
   voiceEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /** Absent means DEFAULT_BOT_PROACTIVITY; read it through `botProactivity`. */
+  proactivity: Schema.optional(BotProactivity),
   channelBindings: Schema.Array(ChannelBinding).pipe(
     Schema.withDecodingDefault(Effect.succeed([])),
   ),
@@ -640,6 +628,12 @@ export const OrchestrationMessage = Schema.Struct({
       payloads decode without it. */
   channelDelivery: Schema.optional(Schema.NullOr(ChannelDeliveryState)),
   reactions: Schema.optional(Schema.Array(OrchestrationMessageReaction)),
+  /** Interactive card posted by a bot; `text` holds its plain fallback. */
+  card: Schema.optional(ReadableChatCard),
+  /** Set once someone selects one of the card's actions. */
+  cardResponse: Schema.optional(Schema.NullOr(ChatCardResponse)),
+  /** On a user message that answers a card. */
+  cardReply: Schema.optional(Schema.NullOr(ChatCardReply)),
   streaming: Schema.Boolean,
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
@@ -883,6 +877,12 @@ export const OrchestrationReadModel = Schema.Struct({
   routineRuns: Schema.optional(Schema.Array(RoutineRun)),
   skillAssignments: Schema.optional(Schema.Array(RoutineSkillAssignment)),
   threads: Schema.Array(OrchestrationThread),
+  /**
+   * Card messages someone already answered. Kept apart from thread messages,
+   * which the command model starts without, so a second answer is refused
+   * even after a restart.
+   */
+  answeredCardMessageIds: Schema.optional(Schema.Array(MessageId)),
   updatedAt: IsoDateTime,
 });
 export type OrchestrationReadModel = typeof OrchestrationReadModel.Type;
@@ -936,6 +936,17 @@ export const OrchestrationThreadShell = Schema.Struct({
   titleRegeneration: Schema.optional(Schema.NullOr(ThreadTitleRegeneration)),
   session: Schema.NullOr(OrchestrationSession),
   latestUserMessageAt: Schema.NullOr(IsoDateTime),
+  /** Raw text of the newest settled message, up to 300 characters, for chat lists. */
+  latestMessagePreview: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        role: Schema.Literals(["user", "assistant"]),
+        text: Schema.String,
+        /** When the message settled; absent from servers before proactive bots. */
+        createdAt: Schema.optional(IsoDateTime),
+      }),
+    ),
+  ),
   hasPendingApprovals: Schema.Boolean,
   hasPendingUserInput: Schema.Boolean,
   hasActionableProposedPlan: Schema.Boolean,
@@ -1217,6 +1228,7 @@ const BotCreateCommand = Schema.Struct({
   imageProvider: Schema.optional(Schema.NullOr(ImageProviderId)),
   personalityTone: Schema.optional(BotPersonalityTone),
   voiceEnabled: Schema.optional(Schema.Boolean),
+  proactivity: Schema.optional(BotProactivity),
   groupId: Schema.NullOr(GroupId),
   createdAt: IsoDateTime,
 });
@@ -1238,6 +1250,7 @@ const BotUpdateCommand = Schema.Struct({
   imageProvider: Schema.optional(Schema.NullOr(ImageProviderId)),
   personalityTone: Schema.optional(BotPersonalityTone),
   voiceEnabled: Schema.optional(Schema.Boolean),
+  proactivity: Schema.optional(BotProactivity),
   channelBindings: Schema.optional(Schema.Array(ChannelBinding)),
   groupId: Schema.optional(Schema.NullOr(GroupId)),
 });
@@ -1259,6 +1272,7 @@ const ClientBotUpdateCommand = Schema.Struct({
   imageProvider: Schema.optional(Schema.NullOr(ImageProviderId)),
   personalityTone: Schema.optional(BotPersonalityTone),
   voiceEnabled: Schema.optional(Schema.Boolean),
+  proactivity: Schema.optional(BotProactivity),
   groupId: Schema.optional(Schema.NullOr(GroupId)),
 });
 
@@ -1784,6 +1798,8 @@ export const ThreadTurnStartCommand = Schema.Struct({
     text: Schema.String,
     attachments: Schema.Array(ChatAttachment),
     channelOrigin: Schema.optional(ChannelMessageOrigin),
+    /** Answers a card; the decider writes the bot-facing text and records the response. */
+    cardReply: Schema.optional(ResolvedChatCardReply),
   }),
   modelSelection: Schema.optional(ModelSelection),
   runtimeMode: RuntimeMode.pipe(
@@ -1818,6 +1834,7 @@ const ClientThreadTurnStartCommand = Schema.Struct({
     role: Schema.Literal("user"),
     text: Schema.String,
     attachments: Schema.Array(Schema.Union([UploadChatAttachment, ChatAttachment])),
+    cardReply: Schema.optional(ChatCardReplyInput),
   }),
   modelSelection: Schema.optional(ModelSelection),
   runtimeMode: RuntimeMode,
@@ -1918,6 +1935,18 @@ const ThreadMessageReactionSetCommand = Schema.Struct({
   updatedAt: IsoDateTime,
 });
 
+/** Records a card action that does not wake the bot, such as Discard. */
+export const ThreadCardRespondCommand = Schema.Struct({
+  type: Schema.Literal("thread.card.respond"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  messageId: MessageId,
+  actionId: TrimmedNonEmptyString,
+  values: ChatCardValues,
+  personId: Schema.optional(AuthSessionId),
+  createdAt: IsoDateTime,
+});
+
 const DispatchableClientOrchestrationCommand = Schema.Union([
   ProjectCreateCommand,
   ProjectMetaUpdateCommand,
@@ -1965,6 +1994,7 @@ const DispatchableClientOrchestrationCommand = Schema.Union([
   ThreadUserInputRespondCommand,
   ThreadCheckpointRevertCommand,
   ThreadMessageReactionSetCommand,
+  ThreadCardRespondCommand,
   ThreadSessionStopCommand,
   DelegationCancelCommand,
   DelegationRetryCommand,
@@ -2028,6 +2058,7 @@ export const ClientOrchestrationCommand = Schema.Union([
   ThreadUserInputRespondCommand,
   ThreadCheckpointRevertCommand,
   ThreadMessageReactionSetCommand,
+  ThreadCardRespondCommand,
   ThreadSessionStopCommand,
   DelegationCancelCommand,
   DelegationRetryCommand,
@@ -2052,6 +2083,25 @@ const ThreadMessageAssistantDeltaCommand = Schema.Struct({
   turnId: Schema.optional(TurnId),
   /** Attributes a server-authored message to this bot instead of the thread's responder. */
   respondingBotId: Schema.optional(BotId),
+  createdAt: IsoDateTime,
+});
+
+/** Posts a finished assistant message that carries an interactive card. */
+export const ThreadMessageCardPostCommand = Schema.Struct({
+  type: Schema.Literal("thread.message.card.post"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  messageId: MessageId,
+  text: Schema.String,
+  card: ChatCard,
+  turnId: Schema.optional(TurnId),
+  respondingBotId: Schema.optional(BotId),
+  /**
+   * The bot's earlier unanswered card in this chat that this one revises. The
+   * revision and the earlier card's "replaced" answer land in one step, so no
+   * one can answer the earlier draft once its revision is in the chat.
+   */
+  replacesMessageId: Schema.optional(MessageId),
   createdAt: IsoDateTime,
 });
 
@@ -2101,6 +2151,28 @@ const ThreadActivityAppendCommand = Schema.Struct({
   commandId: CommandId,
   threadId: ThreadId,
   activity: OrchestrationThreadActivity,
+  createdAt: IsoDateTime,
+});
+
+/**
+ * Closes the approvals and questions a server restart orphaned, and ends the
+ * turn that waited on one of them, in one transaction: a crash can never
+ * leave the requests closed while the turn still looks resumable.
+ */
+const ThreadRestartRequestsExpireCommand = Schema.Struct({
+  type: Schema.Literal("thread.restart-requests.expire"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  activities: Schema.Array(OrchestrationThreadActivity),
+  /** The reply and session that end the turn blocked on an expired request. */
+  endTurn: Schema.optional(
+    Schema.Struct({
+      messageId: MessageId,
+      text: TrimmedNonEmptyString,
+      turnId: Schema.optional(TurnId),
+      session: OrchestrationSession,
+    }),
+  ),
   createdAt: IsoDateTime,
 });
 
@@ -2154,10 +2226,12 @@ const InternalOrchestrationCommand = Schema.Union([
   ThreadSessionSetCommand,
   ThreadMessageAssistantDeltaCommand,
   ThreadMessageAssistantCompleteCommand,
+  ThreadMessageCardPostCommand,
   ThreadChannelDeliverySetCommand,
   ThreadProposedPlanUpsertCommand,
   ThreadTurnDiffCompleteCommand,
   ThreadActivityAppendCommand,
+  ThreadRestartRequestsExpireCommand,
   ThreadHistoryRestoreCommand,
   ThreadRevertCompleteCommand,
   ThreadTitleRegenerationCompleteCommand,
@@ -2224,6 +2298,7 @@ export const OrchestrationEventType = Schema.Literals([
   "thread.message-sent",
   "thread.channel-delivery-set",
   "thread.message-reaction-set",
+  "thread.message-card-responded",
   "thread.turn-start-requested",
   "thread.turn-resume-requested",
   "thread.turn-interrupt-requested",
@@ -2309,6 +2384,9 @@ export const BotCreatedPayload = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed(BALANCED_BOT_PERSONALITY_TONE)),
   ),
   voiceEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  proactivity: BotProactivity.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_BOT_PROACTIVITY)),
+  ),
   channelBindings: Schema.Array(ChannelBinding).pipe(
     Schema.withDecodingDefault(Effect.succeed([])),
   ),
@@ -2332,6 +2410,7 @@ export const BotUpdatedPayload = Schema.Struct({
   imageProvider: Schema.optional(Schema.NullOr(ImageProviderId)),
   personalityTone: Schema.optional(BotPersonalityTone),
   voiceEnabled: Schema.optional(Schema.Boolean),
+  proactivity: Schema.optional(BotProactivity),
   channelBindings: Schema.optional(Schema.Array(ChannelBinding)),
   groupId: Schema.optional(Schema.NullOr(GroupId)),
   updatedAt: IsoDateTime,
@@ -2560,8 +2639,18 @@ export const ThreadMessageSentPayload = Schema.Struct({
   authorPersonId: Schema.optional(Schema.NullOr(AuthSessionId)),
   authorDisplayName: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
   channelOrigin: Schema.optional(Schema.NullOr(ChannelMessageOrigin)),
+  /** Read like `OrchestrationMessage.card`: a kind this build cannot read decodes to null. */
+  card: Schema.optional(ReadableChatCard),
+  cardReply: Schema.optional(Schema.NullOr(ChatCardReply)),
   streaming: Schema.Boolean,
   createdAt: IsoDateTime,
+  updatedAt: IsoDateTime,
+});
+
+export const ThreadMessageCardRespondedPayload = Schema.Struct({
+  threadId: ThreadId,
+  messageId: MessageId,
+  response: ChatCardResponse,
   updatedAt: IsoDateTime,
 });
 
@@ -2982,6 +3071,11 @@ export const OrchestrationEvent = Schema.Union([
     ...EventBaseFields,
     type: Schema.Literal("thread.message-reaction-set"),
     payload: ThreadMessageReactionSetPayload,
+  }),
+  Schema.Struct({
+    ...EventBaseFields,
+    type: Schema.Literal("thread.message-card-responded"),
+    payload: ThreadMessageCardRespondedPayload,
   }),
   Schema.Struct({
     ...EventBaseFields,

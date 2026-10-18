@@ -183,6 +183,7 @@ import * as ResourceAttribution from "./resourceTelemetry/ResourceAttribution.ts
 import * as ResourceTelemetry from "./resourceTelemetry/ResourceTelemetry.ts";
 import * as UsageService from "./usage/UsageService.ts";
 import { BotUsageLedger, type BotUsageLedgerShape } from "./usage/BotUsageLedger.ts";
+import { BotLibraryQuery, type BotLibraryQueryShape } from "./orchestration/BotLibraryQuery.ts";
 import * as AnalyticsService from "./telemetry/AnalyticsService.ts";
 import { RoutineRepository, type RoutineRepositoryShape } from "./routines/Repository.ts";
 import { RoutineRuntime, type RoutineRuntimeShape } from "./routines/Runtime.ts";
@@ -530,6 +531,7 @@ const buildAppUnderTest = (options?: {
     projectionBots?: Partial<ProjectionBots.ProjectionBotRepositoryShape>;
     projectionGroups?: Partial<ProjectionGroups.ProjectionGroupRepositoryShape>;
     botUsageLedger?: Partial<BotUsageLedgerShape>;
+    botLibrary?: Partial<BotLibraryQueryShape>;
     checkpointDiffQuery?: Partial<CheckpointDiffQuery.CheckpointDiffQuery["Service"]>;
     browserTraceCollector?: Partial<BrowserTraceCollector.BrowserTraceCollector["Service"]>;
     serverLifecycleEvents?: Partial<ServerLifecycleEvents.ServerLifecycleEvents["Service"]>;
@@ -901,6 +903,7 @@ const buildAppUnderTest = (options?: {
               listThreadRuns: () => Effect.succeed({ runs: [], nextCursor: null }),
               listAllRuns: Effect.succeed([]),
               getActiveRunByThreadRef: () => Effect.succeed(null),
+              countQuietRunsSince: () => Effect.succeed(0),
               listSkillAssignments: Effect.succeed([]),
               claim: () => Effect.succeed(false),
               markDispatched: () => Effect.void,
@@ -916,6 +919,7 @@ const buildAppUnderTest = (options?: {
               runDue: Effect.void,
               canRunNow: () => Effect.succeed(true),
               runNow: () => Effect.succeed(null),
+              runTriggered: () => Effect.succeed("skipped" as const),
               recover: Effect.void,
               start: Effect.void,
               ...options?.layers?.routineRuntime,
@@ -948,6 +952,10 @@ const buildAppUnderTest = (options?: {
                 entries: [],
               }),
             ...options?.layers?.botUsageLedger,
+          }),
+          Layer.mock(BotLibraryQuery)({
+            list: () => Effect.succeed({ items: [], nextCursor: null }),
+            ...options?.layers?.botLibrary,
           }),
           Layer.succeed(ProjectionGroups.ProjectionGroupRepository, {
             upsert: () => Effect.void,
@@ -2370,9 +2378,12 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         headers: { authorization },
       });
       const shell = (yield* shellResponse.json) as {
+        readonly currentPersonId?: string;
         readonly bots: ReadonlyArray<{ readonly channelBindings: ReadonlyArray<ChannelBinding> }>;
       };
       assert.equal(shellResponse.status, 200);
+      // The HTTP shell names the caller, like the socket snapshot, so reactions mark as theirs.
+      assert.isString(shell.currentPersonId);
       const [telegram, slack] = shell.bots[0]?.channelBindings ?? [];
       assert.deepInclude(telegram, {
         status: "needs-reconnect",
@@ -3695,6 +3706,40 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       });
       assert.equal(result.missing._tag, "AkeruBotUsageReadError");
       assert.deepEqual(summarize.mock.calls, [[botId]]);
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
+  it.effect("serves a bot's Library pages through bot.library.list", () =>
+    Effect.gen(function* () {
+      const botId = BotId.make("bot-library-rpc");
+      const page = {
+        items: [
+          {
+            id: "attachment-1",
+            kind: "image" as const,
+            name: "sketch.png",
+            mimeType: "image/png",
+            sizeBytes: 2048,
+            threadId: ThreadId.make("thread-library"),
+            messageId: MessageId.make("message-library"),
+            createdAt: "2026-01-02T00:00:00.000Z",
+            author: "bot" as const,
+          },
+        ],
+        nextCursor: "next-page",
+      };
+      const list = vi.fn<BotLibraryQueryShape["list"]>(() => Effect.succeed(page));
+      yield* buildAppUnderTest({ layers: { botLibrary: { list } } });
+
+      const wsUrl = yield* getWsServerUrl("/ws");
+      const result = yield* Effect.scoped(
+        withWsRpcClient(wsUrl, (client) =>
+          client[WS_METHODS.botLibraryList]({ botId, cursor: "previous-page" }),
+        ),
+      );
+
+      assert.deepEqual(result, page);
+      assert.deepEqual(list.mock.calls, [[{ botId, cursor: "previous-page" }]]);
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 

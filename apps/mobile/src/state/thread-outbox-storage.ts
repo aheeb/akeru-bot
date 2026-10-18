@@ -7,6 +7,7 @@ import {
   encodeQueuedThreadMessage,
   type QueuedThreadMessage,
 } from "./thread-outbox-model";
+import { asciiJson, readUtf8Text } from "../lib/utf8File";
 
 const THREAD_OUTBOX_DIRECTORY = "thread-outbox";
 
@@ -88,7 +89,9 @@ export const expoThreadOutboxStorage: ThreadOutboxStorage = {
           continue;
         }
         try {
-          messages.push(decodeQueuedThreadMessage(JSON.parse(await entry.text()) as unknown));
+          messages.push(
+            decodeQueuedThreadMessage(JSON.parse(await readUtf8Text(entry)) as unknown),
+          );
         } catch (cause) {
           // Leave the file on disk. Cleanup must see that ownership is
           // incomplete, while delivery can still hydrate readable messages.
@@ -122,7 +125,7 @@ export const expoThreadOutboxStorage: ThreadOutboxStorage = {
       await trackInFlightWrite(
         (async () => {
           const file = await getMessageFile(message.messageId);
-          await writeFileAtomically(file, JSON.stringify(encodeQueuedThreadMessage(message)));
+          await writeFileAtomically(file, asciiJson(encodeQueuedThreadMessage(message)));
         })(),
       );
     } catch (cause) {

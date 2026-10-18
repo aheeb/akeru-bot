@@ -14,8 +14,9 @@ type UsageProviderPresentation = {
  * only requires its contract support and one entry here.
  */
 export const PROVIDER_PRESENTATION = {
+  // Named for the subscription, as the plan meters and Settings → Providers do.
   codex: {
-    label: "Codex",
+    label: "ChatGPT",
     color: "var(--contrast-foreground)",
     mark: OpenAI,
   },

@@ -2165,6 +2165,24 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
       assert.equal(messageRows.length, 1);
       assert.equal(messageRows[0]?.text, "Hello world");
       assert.isFalse(Boolean(messageRows[0]?.isStreaming));
+
+      // The chat list preview follows the settled text, not the empty completion.
+      const threadRows = yield* sql<{
+        readonly preview: string | null;
+        readonly role: string | null;
+        readonly at: string | null;
+      }>`
+        SELECT latest_message_preview AS "preview", latest_message_role AS "role",
+          latest_message_at AS "at"
+        FROM projection_threads
+        WHERE thread_id = 'thread-empty'
+      `;
+      // The settle time lets a bot's own message mark the chat unread and move it up.
+      assert.deepEqual(threadRows[0], {
+        preview: "Hello world",
+        role: "assistant",
+        at: now,
+      });
     }),
   );
 
@@ -3038,6 +3056,113 @@ it.layer(makeProjectionPipelinePrefixedTestLayer("t3-pending-turn-terminal-test-
         `;
         assert.deepEqual(pendingRows, []);
       }),
+    );
+  },
+);
+
+it.layer(makeProjectionPipelinePrefixedTestLayer("t3-pending-turn-steer-test-"))(
+  "OrchestrationProjectionPipeline steered turn starts",
+  (it) => {
+    it.effect(
+      "adopts a steered message's turn start into the running turn and keeps queued ones",
+      () =>
+        Effect.gen(function* () {
+          const projectionPipeline = yield* OrchestrationProjectionPipeline;
+          const eventStore = yield* OrchestrationEventStore;
+          const sql = yield* SqlClient.SqlClient;
+          const turnId = TurnId.make("turn-running");
+          let sequence = 0;
+          const append = (
+            threadId: ThreadId,
+            event:
+              | { readonly kind: "requested"; readonly messageId: string }
+              | {
+                  readonly kind: "session";
+                  readonly status: "running" | "ready";
+                  readonly activeTurnId: TurnId | null;
+                },
+          ) => {
+            sequence += 1;
+            const occurredAt = `2026-02-26T15:00:0${sequence}.000Z`;
+            const base = {
+              eventId: EventId.make(`evt-steer-${sequence}`),
+              aggregateKind: "thread" as const,
+              aggregateId: threadId,
+              occurredAt,
+              commandId: CommandId.make(`cmd-steer-${sequence}`),
+              causationEventId: null,
+              correlationId: CorrelationId.make(`cmd-steer-${sequence}`),
+              metadata: {},
+            };
+            return event.kind === "requested"
+              ? eventStore.append({
+                  ...base,
+                  type: "thread.turn-start-requested",
+                  payload: {
+                    threadId,
+                    messageId: MessageId.make(event.messageId),
+                    runtimeMode: "full-access",
+                    createdAt: occurredAt,
+                  },
+                })
+              : eventStore.append({
+                  ...base,
+                  type: "thread.session-set",
+                  payload: {
+                    threadId,
+                    session: {
+                      threadId,
+                      status: event.status,
+                      providerName: "codex",
+                      runtimeMode: "full-access",
+                      activeTurnId: event.activeTurnId,
+                      lastError: null,
+                      updatedAt: occurredAt,
+                    },
+                  },
+                });
+          };
+
+          // Steered: the running turn is announced again after the second message.
+          const steered = ThreadId.make("thread-steered");
+          yield* append(steered, { kind: "requested", messageId: "message-first" });
+          yield* append(steered, { kind: "session", status: "running", activeTurnId: turnId });
+          yield* append(steered, { kind: "requested", messageId: "message-steer" });
+          yield* append(steered, { kind: "session", status: "running", activeTurnId: turnId });
+          yield* append(steered, { kind: "session", status: "ready", activeTurnId: null });
+
+          // Queued: the second message waits for its own turn after this one ends.
+          const queued = ThreadId.make("thread-queued");
+          yield* append(queued, { kind: "requested", messageId: "message-first" });
+          yield* append(queued, { kind: "session", status: "running", activeTurnId: turnId });
+          yield* append(queued, { kind: "requested", messageId: "message-queued" });
+          yield* append(queued, { kind: "session", status: "ready", activeTurnId: null });
+
+          yield* projectionPipeline.bootstrap;
+
+          const pendingRows = yield* sql<{
+            readonly threadId: string;
+            readonly messageId: string | null;
+          }>`
+            SELECT thread_id AS "threadId", pending_message_id AS "messageId"
+            FROM projection_turns
+            WHERE turn_id IS NULL AND state = 'pending'
+            ORDER BY thread_id
+          `;
+          assert.deepEqual(pendingRows, [
+            { threadId: "thread-queued", messageId: "message-queued" },
+          ]);
+
+          const steeredTurn = yield* sql<{
+            readonly state: string;
+            readonly messageId: string | null;
+          }>`
+            SELECT state, pending_message_id AS "messageId"
+            FROM projection_turns
+            WHERE thread_id = 'thread-steered' AND turn_id = 'turn-running'
+          `;
+          assert.deepEqual(steeredTurn, [{ state: "completed", messageId: "message-first" }]);
+        }),
     );
   },
 );

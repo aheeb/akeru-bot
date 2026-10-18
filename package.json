@@ -19,6 +19,8 @@
     "start:marketing": "vp run --filter @akeru/marketing preview",
     "start:mock-update-server": "node scripts/mock-update-server.ts",
     "screenshots:mobile": "node scripts/mobile-showcase.ts",
+    "mobile:ota:serve": "node scripts/mobile-ota/server.ts",
+    "mobile:ota:publish": "node scripts/mobile-ota/publish.ts",
     "plugins:check": "node scripts/validate-plugin-catalog.ts",
     "build": "vp run --filter './apps/*' --filter './packages/*' --filter './oxlint-plugin-akeru' --filter './scripts' build",
     "build:marketing": "vp run --filter @akeru/marketing build",

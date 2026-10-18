@@ -1361,7 +1361,15 @@ it.layer(NodeServices.layer)("group membership decider", (it) => {
           });
           if (decoded.type !== "thread.turn.start") throw new Error("Expected a turn start");
           return applyAuthenticatedCommandActor(
-            { ...decoded, message: { ...decoded.message, attachments: [] } },
+            {
+              ...decoded,
+              message: {
+                messageId: decoded.message.messageId,
+                role: "user",
+                text: decoded.message.text,
+                attachments: [],
+              },
+            },
             actor,
           );
         });

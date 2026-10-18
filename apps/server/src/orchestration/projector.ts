@@ -27,6 +27,7 @@ import {
   RoutineSkillAssignedPayload,
   RoutineSkillUnassignedPayload,
   ThreadChannelDeliverySetPayload,
+  ThreadMessageCardRespondedPayload,
   ThreadTurnResumeRequestedPayload,
 } from "@akeru/contracts";
 import * as Effect from "effect/Effect";
@@ -411,6 +412,7 @@ export function projectEvent(
             imageProvider: payload.imageProvider,
             personalityTone: payload.personalityTone,
             voiceEnabled: payload.voiceEnabled,
+            proactivity: payload.proactivity,
             channelBindings: payload.channelBindings,
             groupId: payload.groupId,
             archivedAt: null,
@@ -451,6 +453,7 @@ export function projectEvent(
               ? { personalityTone: payload.personalityTone }
               : {}),
             ...(payload.voiceEnabled !== undefined ? { voiceEnabled: payload.voiceEnabled } : {}),
+            ...(payload.proactivity !== undefined ? { proactivity: payload.proactivity } : {}),
             ...(payload.channelBindings !== undefined
               ? { channelBindings: payload.channelBindings }
               : {}),
@@ -1055,6 +1058,8 @@ export function projectEvent(
             ...(payload.channelOrigin !== undefined
               ? { channelOrigin: payload.channelOrigin }
               : {}),
+            ...(payload.card != null ? { card: payload.card } : {}),
+            ...(payload.cardReply != null ? { cardReply: payload.cardReply } : {}),
             streaming: payload.streaming,
             createdAt: payload.createdAt,
             updatedAt: payload.updatedAt,
@@ -1082,6 +1087,8 @@ export function projectEvent(
                 ? { respondingBotId: message.respondingBotId }
                 : {}),
               ...(message.attachments !== undefined ? { attachments: message.attachments } : {}),
+              ...(message.card != null ? { card: message.card } : {}),
+              ...(message.cardReply != null ? { cardReply: message.cardReply } : {}),
             })
           : [...thread.messages, message];
         const cappedMessages =
@@ -1115,6 +1122,34 @@ export function projectEvent(
                   : entry,
               ),
               updatedAt: event.occurredAt,
+            }),
+          };
+        }),
+      );
+
+    case "thread.message-card-responded":
+      return decodeForEvent(
+        ThreadMessageCardRespondedPayload,
+        event.payload,
+        event.type,
+        "payload",
+      ).pipe(
+        Effect.map((payload) => {
+          const answered = {
+            ...nextBase,
+            answeredCardMessageIds: [...(nextBase.answeredCardMessageIds ?? []), payload.messageId],
+          };
+          const thread = findProjectedThread(nextBase.threads, payload.threadId);
+          if (!thread) return answered;
+          return {
+            ...answered,
+            threads: updateThread(nextBase.threads, payload.threadId, {
+              messages: thread.messages.map((entry) =>
+                entry.id === payload.messageId
+                  ? { ...entry, cardResponse: payload.response, updatedAt: payload.updatedAt }
+                  : entry,
+              ),
+              updatedAt: payload.updatedAt,
             }),
           };
         }),

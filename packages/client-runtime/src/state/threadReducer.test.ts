@@ -461,6 +461,37 @@ describe("applyThreadDetailEvent", () => {
       expect(thread.messages[0]?.text).toBe("delta".repeat(100));
     });
 
+    it("keeps the replying bot through streaming and completion", () => {
+      const ava = BotId.make("bot-ava");
+      const started = applyThreadDetailEvent(baseThread, {
+        ...streamingEvent,
+        payload: { ...streamingEvent.payload, respondingBotId: ava },
+      });
+      assert(started.kind === "updated");
+      expect(started.thread.messages[0]?.respondingBotId).toBe(ava);
+
+      const completed = applyThreadDetailEvent(started.thread, {
+        ...streamingEvent,
+        sequence: 8,
+        payload: { ...streamingEvent.payload, text: "", streaming: false },
+      });
+      assert(completed.kind === "updated");
+      const completedMessage = completed.thread.messages[0];
+      assert(completedMessage !== undefined);
+      expect(completedMessage.respondingBotId).toBe(ava);
+
+      const late = applyThreadDetailEvent(
+        { ...baseThread, messages: [{ ...completedMessage, respondingBotId: null }] },
+        {
+          ...streamingEvent,
+          sequence: 9,
+          payload: { ...streamingEvent.payload, respondingBotId: ava, streaming: false },
+        },
+      );
+      assert(late.kind === "updated");
+      expect(late.thread.messages[0]?.respondingBotId).toBe(ava);
+    });
+
     it("appends a new message", () => {
       const result = applyThreadDetailEvent(baseThread, {
         ...baseEventFields,
@@ -797,6 +828,89 @@ describe("applyThreadDetailEvent", () => {
       expect(result.kind).toBe("updated");
       if (result.kind === "updated") {
         expect(result.thread.messages[0]?.reactions).toEqual([{ personId, emoji: "👍" }]);
+      }
+    });
+  });
+
+  describe("thread.message-sent with a card", () => {
+    it("keeps a card this build cannot read as null, so its text still shows", () => {
+      const result = applyThreadDetailEvent(baseThread, {
+        ...baseEventFields,
+        sequence: 9,
+        occurredAt: "2026-04-01T07:01:00.000Z",
+        aggregateKind: "thread",
+        aggregateId: ThreadId.make("thread-1"),
+        type: "thread.message-sent",
+        payload: {
+          threadId: ThreadId.make("thread-1"),
+          messageId: MessageId.make("msg-future-card"),
+          role: "assistant",
+          text: "**Future card**",
+          card: null,
+          turnId: null,
+          streaming: false,
+          createdAt: "2026-04-01T07:01:00.000Z",
+          updatedAt: "2026-04-01T07:01:00.000Z",
+        },
+      });
+
+      expect(result.kind).toBe("updated");
+      if (result.kind === "updated") {
+        const message = result.thread.messages.find((entry) => entry.id === "msg-future-card");
+        expect(message?.card).toBeNull();
+        expect(message?.text).toBe("**Future card**");
+      }
+    });
+  });
+
+  describe("thread.message-card-responded", () => {
+    it("freezes the card on the recorded answer", () => {
+      const messageId = MessageId.make("msg-card");
+      const threadWithCard: OrchestrationThread = {
+        ...baseThread,
+        messages: [
+          {
+            id: messageId,
+            role: "assistant",
+            text: "**New Email**",
+            turnId: null,
+            card: {
+              kind: "email",
+              title: "New Email",
+              fields: [{ id: "subject", label: "Subject", value: "Hi" }],
+              actions: [{ id: "send", label: "Send email" }],
+            },
+            streaming: false,
+            createdAt: "2026-04-01T07:00:00.000Z",
+            updatedAt: "2026-04-01T07:00:00.000Z",
+          },
+        ],
+      };
+      const response = {
+        actionId: "send",
+        values: { subject: "Hello" },
+        respondedAt: "2026-04-01T07:01:00.000Z",
+      };
+
+      const result = applyThreadDetailEvent(threadWithCard, {
+        ...baseEventFields,
+        sequence: 9,
+        occurredAt: "2026-04-01T07:01:00.000Z",
+        aggregateKind: "thread",
+        aggregateId: ThreadId.make("thread-1"),
+        type: "thread.message-card-responded",
+        payload: {
+          threadId: ThreadId.make("thread-1"),
+          messageId,
+          response,
+          updatedAt: "2026-04-01T07:01:00.000Z",
+        },
+      });
+
+      expect(result.kind).toBe("updated");
+      if (result.kind === "updated") {
+        expect(result.thread.messages[0]?.cardResponse).toEqual(response);
+        expect(result.thread.messages[0]?.card?.title).toBe("New Email");
       }
     });
   });

@@ -571,7 +571,7 @@ export function ChannelSetupDialog({
                     projects={liveProjects}
                     value={projectId}
                     onChange={setPickedProjectId}
-                    label="Project for channel turns"
+                    label={t("Folder for this channel")}
                     disabled={busy}
                   />
                   <p
@@ -579,7 +579,7 @@ export function ChannelSetupDialog({
                     className="rounded-lg bg-muted/60 px-3 py-2 text-xs text-muted-foreground"
                   >
                     {t(
-                      "Anyone who can message this bot can ask it to work in the chosen project with its enabled tools.",
+                      "Anyone who can message this bot can ask it to work in the chosen folder with its enabled tools.",
                     )}
                   </p>
                 </>

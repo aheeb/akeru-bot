@@ -1,4 +1,5 @@
 import { isTransportConnectionErrorMessage } from "@akeru/client-runtime/errors";
+import { parseReplyPrompt, type MessageReplyTarget } from "@akeru/client-runtime/message-replies";
 import type { EnvironmentShellStatus } from "@akeru/client-runtime/state/shell";
 import {
   CommandId,
@@ -19,7 +20,7 @@ import * as Schema from "effect/Schema";
 
 import { DraftComposerImageAttachmentSchema } from "../lib/composer-image-schema";
 import type { DraftComposerImageAttachment } from "../lib/composerImages";
-import { scopedThreadKey } from "../lib/scopedEntities";
+import { scopedProjectKey, scopedThreadKey } from "../lib/scopedEntities";
 
 const THREAD_OUTBOX_SCHEMA_VERSION = 3;
 const THREAD_OUTBOX_MAX_RETRY_DELAY_MS = 16_000;
@@ -233,17 +234,52 @@ export function threadOutboxHydrationRetryDelayMs(attempt: number): number | nul
 export type ThreadOutboxCommandStage = "settings-sync" | "start-turn";
 export type ThreadOutboxFailureAction = "retry" | "discard";
 
+/**
+ * A failure the server decided is final at every stage: a refused settings
+ * sync would refuse again on each retry and block every later message in the
+ * chat behind it. Transport failures and interruptions retry.
+ */
 export function resolveThreadOutboxFailureAction(input: {
   readonly stage: ThreadOutboxCommandStage;
   readonly error: unknown;
   readonly interrupted: boolean;
 }): ThreadOutboxFailureAction {
-  if (
-    input.stage === "settings-sync" ||
-    input.interrupted ||
-    shouldRetryThreadOutboxDelivery(input.error)
-  ) {
+  if (input.interrupted || shouldRetryThreadOutboxDelivery(input.error)) {
     return "retry";
   }
   return "discard";
+}
+
+export interface RestoredQueuedMessageDraft {
+  /** The chat's draft, or the project's new-chat draft for a pending task. */
+  readonly draftKey: string;
+  readonly text: string;
+  readonly attachments: ReadonlyArray<DraftComposerImageAttachment>;
+  readonly replyTarget: MessageReplyTarget | null;
+}
+
+/**
+ * Where a discarded message goes back to, and in what shape: a reply returns
+ * as its body plus the quoted message it answered, not as the raw quote text.
+ */
+export function restoredQueuedMessageDraft(
+  message: QueuedThreadMessage,
+): RestoredQueuedMessageDraft {
+  if (message.creation) {
+    return {
+      draftKey: `new-task:${scopedProjectKey(message.environmentId, message.creation.projectId)}`,
+      text: message.text,
+      attachments: message.attachments,
+      replyTarget: null,
+    };
+  }
+  const reply = parseReplyPrompt(message.text);
+  return {
+    draftKey: scopedThreadKey(message.environmentId, message.threadId),
+    text: reply ? reply.body : message.text,
+    attachments: message.attachments,
+    replyTarget: reply
+      ? { messageId: `restored:${message.messageId}`, label: reply.label, text: reply.quotedText }
+      : null,
+  };
 }

@@ -226,7 +226,7 @@ describe("UsagePage", () => {
 
     const markup = renderToStaticMarkup(<UsagePage />);
 
-    expect(markup).toContain("Codex · claude-opus-5");
+    expect(markup).toContain("ChatGPT · claude-opus-5");
     expect(markup).toContain("Claude · gpt-5.6-sol");
     expect(markup).not.toContain("Claude · claude-opus-5");
   });

@@ -12,6 +12,7 @@ import {
 } from "./computer.ts";
 
 import { AkeruBotUsageInput, AkeruBotUsageReadError, AkeruBotUsageSnapshot } from "./akeruUsage.ts";
+import { BotLibraryListInput, BotLibraryPage, BotLibraryReadError } from "./botLibrary.ts";
 import {
   AkeruMemoryOperationError,
   AkeruMemoryArchiveV2,
@@ -205,8 +206,16 @@ import {
   RoutineListRunsResult,
   RoutineListThreadRunsResult,
   RoutineListThreadRunsInput,
+  RoutineMailbox,
+  RoutineMailboxConnectInput,
+  RoutineMailboxError,
+  RoutineMailboxInput,
+  RoutineMailboxListResult,
+  RoutineMailboxRemoveResult,
   RoutineReadError,
   RoutineThreadReadError,
+  RoutineWebhookInput,
+  RoutineWebhookResult,
 } from "./routines.ts";
 import {
   ComposioAuthorizeInput,
@@ -218,6 +227,19 @@ import {
   ComposioToolkit,
   ComposioToolkitSearchInput,
 } from "./composio.ts";
+import {
+  PushDeviceError,
+  PushDeviceRegisterInput,
+  PushDeviceRegisterResult,
+  PushDeviceUnregisterInput,
+  PushDeviceUnregisterResult,
+} from "./push.ts";
+
+import {
+  CredentialSubmitError,
+  CredentialSubmitInput,
+  CredentialSubmitOutcome,
+} from "./credentialRequests.ts";
 
 export const WS_METHODS = {
   // Project registry methods
@@ -326,11 +348,21 @@ export const WS_METHODS = {
   memoryDocumentReplace: "memory.document.replace",
   memoryObservationsClear: "memory.observations.clear",
   botUsage: "bot.usage",
+  botLibraryList: "bot.library.list",
   portabilityExport: "portability.export",
   portabilityPreviewImport: "portability.previewImport",
   portabilityApplyImport: "portability.applyImport",
   routinesListRuns: "routines.listRuns",
   routinesListThreadRuns: "routines.listThreadRuns",
+  credentialSubmit: "credential.submit",
+  routinesGetWebhook: "routines.getWebhook",
+  routinesMailboxesList: "routines.mailboxes.list",
+  routinesMailboxesConnect: "routines.mailboxes.connect",
+  routinesMailboxesTest: "routines.mailboxes.test",
+  routinesMailboxesRemove: "routines.mailboxes.remove",
+  routinesMailboxesStatus: "routines.mailboxes.status",
+  pushRegisterDevice: "push.registerDevice",
+  pushUnregisterDevice: "push.unregisterDevice",
 
   // Streaming subscriptions
   subscribePreviewEvents: "subscribePreviewEvents",
@@ -730,6 +762,13 @@ export const WsBotUsageRpc = Rpc.make(WS_METHODS.botUsage, {
   error: Schema.Union([AkeruBotUsageReadError, EnvironmentAuthorizationError]),
 });
 
+/** One page of a bot's Library, newest first. Items carry metadata only. */
+export const WsBotLibraryListRpc = Rpc.make(WS_METHODS.botLibraryList, {
+  payload: BotLibraryListInput,
+  success: BotLibraryPage,
+  error: Schema.Union([BotLibraryReadError, EnvironmentAuthorizationError]),
+});
+
 export const WsPortabilityExportRpc = Rpc.make(WS_METHODS.portabilityExport, {
   payload: Schema.Struct({}),
   success: PortabilityExportResult,
@@ -758,6 +797,44 @@ export const WsRoutinesListThreadRunsRpc = Rpc.make(WS_METHODS.routinesListThrea
   payload: RoutineListThreadRunsInput,
   success: RoutineListThreadRunsResult,
   error: Schema.Union([RoutineThreadReadError, EnvironmentAuthorizationError]),
+});
+
+export const WsRoutinesGetWebhookRpc = Rpc.make(WS_METHODS.routinesGetWebhook, {
+  payload: RoutineWebhookInput,
+  success: RoutineWebhookResult,
+  error: Schema.Union([RoutineReadError, EnvironmentAuthorizationError]),
+});
+
+export const WsRoutinesMailboxesListRpc = Rpc.make(WS_METHODS.routinesMailboxesList, {
+  payload: Schema.Struct({}),
+  success: RoutineMailboxListResult,
+  error: Schema.Union([RoutineMailboxError, EnvironmentAuthorizationError]),
+});
+
+/** Logs in once to check the details, then saves the mailbox. The password is write-only. */
+export const WsRoutinesMailboxesConnectRpc = Rpc.make(WS_METHODS.routinesMailboxesConnect, {
+  payload: RoutineMailboxConnectInput,
+  success: RoutineMailbox,
+  error: Schema.Union([RoutineMailboxError, EnvironmentAuthorizationError]),
+});
+
+/** Checks a saved mailbox now and returns its updated status. */
+export const WsRoutinesMailboxesTestRpc = Rpc.make(WS_METHODS.routinesMailboxesTest, {
+  payload: RoutineMailboxInput,
+  success: RoutineMailbox,
+  error: Schema.Union([RoutineMailboxError, EnvironmentAuthorizationError]),
+});
+
+export const WsRoutinesMailboxesRemoveRpc = Rpc.make(WS_METHODS.routinesMailboxesRemove, {
+  payload: RoutineMailboxInput,
+  success: RoutineMailboxRemoveResult,
+  error: Schema.Union([RoutineMailboxError, EnvironmentAuthorizationError]),
+});
+
+export const WsRoutinesMailboxesStatusRpc = Rpc.make(WS_METHODS.routinesMailboxesStatus, {
+  payload: RoutineMailboxInput,
+  success: RoutineMailbox,
+  error: Schema.Union([RoutineMailboxError, EnvironmentAuthorizationError]),
 });
 
 export const WsProjectsSearchEntriesRpc = Rpc.make(WS_METHODS.projectsSearchEntries, {
@@ -1039,6 +1116,25 @@ export const WsSubscribeResourceTelemetryRpc = Rpc.make(WS_METHODS.subscribeReso
   stream: true,
 });
 
+export const WsPushRegisterDeviceRpc = Rpc.make(WS_METHODS.pushRegisterDevice, {
+  payload: PushDeviceRegisterInput,
+  success: PushDeviceRegisterResult,
+  error: Schema.Union([PushDeviceError, EnvironmentAuthorizationError]),
+});
+
+export const WsPushUnregisterDeviceRpc = Rpc.make(WS_METHODS.pushUnregisterDevice, {
+  payload: PushDeviceUnregisterInput,
+  success: PushDeviceUnregisterResult,
+  error: Schema.Union([PushDeviceError, EnvironmentAuthorizationError]),
+});
+
+/** Saves what a person typed into a credential card. Values never enter the chat. */
+export const WsCredentialSubmitRpc = Rpc.make(WS_METHODS.credentialSubmit, {
+  payload: CredentialSubmitInput,
+  success: CredentialSubmitOutcome,
+  error: Schema.Union([CredentialSubmitError, EnvironmentAuthorizationError]),
+});
+
 export const WsRpcGroup = RpcGroup.make(
   WsServerProbeRpc,
   WsServerGetConfigRpc,
@@ -1103,11 +1199,21 @@ export const WsRpcGroup = RpcGroup.make(
   WsMemoryDocumentReplaceRpc,
   WsMemoryObservationsClearRpc,
   WsBotUsageRpc,
+  WsBotLibraryListRpc,
   WsPortabilityExportRpc,
   WsPortabilityPreviewImportRpc,
   WsPortabilityApplyImportRpc,
   WsRoutinesListRunsRpc,
   WsRoutinesListThreadRunsRpc,
+  WsCredentialSubmitRpc,
+  WsRoutinesGetWebhookRpc,
+  WsRoutinesMailboxesListRpc,
+  WsRoutinesMailboxesConnectRpc,
+  WsRoutinesMailboxesTestRpc,
+  WsRoutinesMailboxesRemoveRpc,
+  WsRoutinesMailboxesStatusRpc,
+  WsPushRegisterDeviceRpc,
+  WsPushUnregisterDeviceRpc,
   WsProjectsListEntriesRpc,
   WsProjectsReadFileRpc,
   WsProjectsSearchEntriesRpc,

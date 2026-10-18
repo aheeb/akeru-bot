@@ -397,11 +397,11 @@ describe("DelegationCard", () => {
     expect(markup).not.toContain("file://");
   });
 
-  it("shows elapsed time and the access grant", () => {
+  it("shows elapsed time without the access grant", () => {
     const markup = renderCard("completed");
     expect(markup).toContain(">50s</span>");
-    expect(markup).toContain("approval required · local sandbox · tools: Read");
-    expect(markup).toContain("memory: project · MCP servers: 0 · no user computer · no approvals");
+    expect(markup).not.toContain("sandbox");
+    expect(markup).not.toContain("MCP servers");
   });
 
   it("shows hours for work that ran an hour or more", () => {
@@ -578,7 +578,7 @@ describe("DelegationCard", () => {
     expect(markup).toContain('aria-label="View Mori&#x27;s work"');
   });
 
-  it("keeps tool ids and MCP counts off the card face", () => {
+  it("keeps tool ids and MCP counts off the card", () => {
     const markup = renderToStaticMarkup(
       <DelegationCard
         delegation={delegation("running", {
@@ -598,12 +598,9 @@ describe("DelegationCard", () => {
         parentBot={parentBot}
       />,
     );
-    const [face, details] = markup.split("<details");
-    expect(face).not.toContain("ExternalShell");
-    expect(face).not.toContain("MCP servers");
-    expect(face).not.toContain("tools:");
-    expect(details).toContain("tools: ExternalShell, WebFetch");
-    expect(details).toContain("MCP servers: 2");
+    expect(markup).not.toContain("ExternalShell");
+    expect(markup).not.toContain("MCP servers");
+    expect(markup).not.toContain("tools:");
   });
 
   it("names the asking bot on group cards", () => {

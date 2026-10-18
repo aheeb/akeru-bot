@@ -27,7 +27,11 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("@tanstack/react-router", () => ({ useNavigate: () => vi.fn() }));
-vi.mock("../../hooks/useSettings", () => ({ usePrimarySettings: () => ({}) }));
+vi.mock("../../hooks/useSettings", () => ({
+  usePrimarySettings: () => ({}),
+  useClientSettings: (select: (settings: { timestampFormat: "locale" }) => unknown) =>
+    select({ timestampFormat: "locale" }),
+}));
 vi.mock("../../modelSelection", () => ({
   getCustomModelOptionsByInstance: () => new Map(),
   resolveAppModelSelectionState: () => null,
@@ -79,10 +83,14 @@ vi.mock("../chat/ChatActionsMenu", () => ({
   ChatActionsMenu: () => null,
   useMarkChatVisited: () => undefined,
 }));
-vi.mock("../../state/entities", () => ({ useThreadActivities: () => [] }));
+vi.mock("../../state/entities", () => ({
+  useThreadActivities: () => [],
+  useThreadOlderTurns: () => ({ status: "complete", load: () => undefined }),
+}));
 vi.mock("../../state/query", () => ({
   useEnvironmentQuery: () => ({ data: mocks.queryData, refresh: mocks.refreshHistory }),
 }));
+vi.mock("./useBotModelSettingsEntry", () => ({ useBotModelSettingsEntry: () => undefined }));
 vi.mock("../../state/server", () => ({
   primaryServerProvidersAtom: null,
   serverEnvironment: { subscriptionAuth: () => null, routineThreadRuns: () => null },

@@ -2,7 +2,7 @@ import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 
 import type { PersistenceSqlError } from "../persistence/Errors.ts";
-import type { RoutineSkillAssignment, ThreadId } from "@akeru/contracts";
+import type { RoutineRunEvent, RoutineSkillAssignment, ThreadId } from "@akeru/contracts";
 import type { Routine, RoutineId, RoutineRun, RoutineRunId, RoutineRunTrigger } from "./types.ts";
 
 interface RoutineClaimBase {
@@ -22,6 +22,12 @@ interface RoutineClaimBase {
     | "stopped"
     | null;
   readonly sessionUpdatedAt?: string | null;
+  readonly sessionLastError?: string | null;
+  /**
+   * When a chat run's message was answered inside another turn: it never got a
+   * turn of its own, yet a turn requested after it has ended.
+   */
+  readonly absorbedAt?: string | null;
 }
 
 export type RoutineClaim = RoutineClaimBase &
@@ -33,6 +39,13 @@ export type RoutineClaim = RoutineClaimBase &
     | {
         readonly trigger: Extract<RoutineRunTrigger, "scheduled" | "missed">;
         readonly scheduledFor: string;
+      }
+    | {
+        /** `scheduledFor` is when the event arrived. */
+        readonly trigger: Extract<RoutineRunTrigger, "webhook" | "email">;
+        readonly scheduledFor: string;
+        /** Set on a fresh claim; a claim read back after a restart has lost its event. */
+        readonly event?: RoutineRunEvent;
       }
   );
 
@@ -55,6 +68,14 @@ export interface RoutineRepositoryShape {
     threadRef: string,
     turnId?: string | null,
   ) => Effect.Effect<RoutineRun | null, PersistenceSqlError>;
+  /**
+   * Follow-up and check-in runs a bot started since `since` (an ISO time),
+   * counting every claim that was not blocked.
+   */
+  readonly countQuietRunsSince: (
+    botId: string,
+    since: string,
+  ) => Effect.Effect<number, PersistenceSqlError>;
   readonly listSkillAssignments: Effect.Effect<
     ReadonlyArray<RoutineSkillAssignment>,
     PersistenceSqlError

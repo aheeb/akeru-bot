@@ -5,6 +5,8 @@ import { consumeLastAgentNotificationResponse } from "./notificationResponseCons
 
 import {
   extractAgentNotificationDeepLink,
+  extractNotificationApprovalAnswer,
+  extractNotificationQuickReply,
   routeAgentNotificationResponseOnce,
 } from "./notificationPayload";
 
@@ -175,5 +177,80 @@ describe("routeAgentNotificationResponseOnce", () => {
     });
 
     expect(navigations).toEqual(["/threads/env/thread"]);
+  });
+});
+
+describe("notification quick reply", () => {
+  const reply = (actionIdentifier: string, userText?: string) => ({
+    ...responseWithData({ environmentId: "env-1", threadId: "thread-1" }, "reply-1"),
+    actionIdentifier,
+    ...(userText === undefined ? {} : { userText }),
+  });
+
+  it("reads the typed reply and the chat it answers", () => {
+    expect(extractNotificationQuickReply(reply("reply", "  On my way  "))).toEqual({
+      notificationId: "reply-1",
+      environmentId: "env-1",
+      threadId: "thread-1",
+      text: "On my way",
+    });
+    expect(extractNotificationQuickReply(reply("reply", "   "))).toBeNull();
+    expect(
+      extractNotificationQuickReply(reply("expo.modules.notifications.actions.DEFAULT")),
+    ).toBeNull();
+  });
+
+  it("sends a quick reply instead of opening the chat, once", () => {
+    const navigate = vi.fn();
+    const sendQuickReply = vi.fn();
+    const handledResponseIds = new Set<string>();
+    const response = reply("reply", "Thanks!");
+    routeAgentNotificationResponseOnce({ handledResponseIds, response, navigate, sendQuickReply });
+    routeAgentNotificationResponseOnce({ handledResponseIds, response, navigate, sendQuickReply });
+    expect(navigate).not.toHaveBeenCalled();
+    expect(sendQuickReply).toHaveBeenCalledTimes(1);
+    expect(sendQuickReply).toHaveBeenCalledWith({
+      notificationId: "reply-1",
+      environmentId: "env-1",
+      threadId: "thread-1",
+      text: "Thanks!",
+    });
+  });
+});
+
+describe("notification approval answers", () => {
+  const answer = (actionIdentifier: string, data: Record<string, unknown>) => ({
+    ...responseWithData(data, "approval-1"),
+    actionIdentifier,
+  });
+  const data = { environmentId: "env-1", threadId: "thread-1", requestId: "request-1" };
+
+  it("reads Approve and Deny with the request they answer", () => {
+    expect(extractNotificationApprovalAnswer(answer("approve", data))).toEqual({
+      notificationId: "approval-1",
+      environmentId: "env-1",
+      threadId: "thread-1",
+      requestId: "request-1",
+      decision: "accept",
+    });
+    expect(extractNotificationApprovalAnswer(answer("deny", data))?.decision).toBe("decline");
+    expect(
+      extractNotificationApprovalAnswer(
+        answer("approve", { environmentId: "env-1", threadId: "thread-1" }),
+      ),
+    ).toBeNull();
+  });
+
+  it("answers without opening the chat", () => {
+    const navigate = vi.fn();
+    const answerApproval = vi.fn();
+    routeAgentNotificationResponseOnce({
+      handledResponseIds: new Set(),
+      response: answer("deny", data),
+      navigate,
+      answerApproval,
+    });
+    expect(navigate).not.toHaveBeenCalled();
+    expect(answerApproval).toHaveBeenCalledWith(expect.objectContaining({ decision: "decline" }));
   });
 });

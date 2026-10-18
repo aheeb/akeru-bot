@@ -13,8 +13,7 @@ import { openComputerViewer } from "../../computerViewerStore";
 import { useI18n } from "../../i18n";
 import { resolveShortcutCommand, shortcutLabelForCommand } from "../../keybindings";
 import { RIGHT_PANEL_INLINE_LAYOUT_MEDIA_QUERY } from "../../rightPanelLayout";
-import { usePrimarySettings } from "../../hooks/useSettings";
-import { primaryServerKeybindingsAtom, primaryServerProvidersAtom } from "../../state/server";
+import { primaryServerKeybindingsAtom } from "../../state/server";
 import { AppIcon } from "../ui/app-icon";
 import { Button } from "../ui/button";
 import { Sheet, SheetClose, SheetPopup, SheetTitle } from "../ui/sheet";
@@ -23,13 +22,12 @@ import { cn } from "../../lib/utils";
 import { BotAvatarView } from "./BotAvatarView";
 import { BotBrowserPreview } from "./BotBrowserPreview";
 import { BotChatsSection } from "./BotChatsSection";
-import { resolveBotModelLabel } from "./botModelLabel";
+import { BotLibrarySection } from "./BotLibrarySection";
 import { botPersonalityToneLabel, canonicalizeBotPersonalityTone } from "./botPersonalityTone";
-import { botSandboxChoice, botSandboxLabel } from "./botSandbox";
 import { RoutinePanel, type RoutinePanelProps } from "./RoutinePanel";
 import type { Bot } from "./types";
 import { useDetailsPanelState } from "./useDetailsPanelState";
-import { useBotDetailsOpen } from "./detailsPanelOpen";
+import { useBotDetailsOpen, useDetailsPanelOpenRequests } from "./detailsPanelOpen";
 
 export {
   parseBotUsageCapInput,
@@ -57,9 +55,6 @@ export function BotOverview({
   readonly chats?: { readonly threadRef: ScopedThreadRef | null; readonly onOpenChat?: () => void };
 }) {
   const { t } = useI18n();
-  const providers = useAtomValue(primaryServerProvidersAtom);
-  const settings = usePrimarySettings();
-  const modelLabel = resolveBotModelLabel(bot.engine, settings, providers, t);
   return (
     <div className="min-h-0 flex-1 overflow-y-auto px-5 pb-6 pt-6">
       <div className="flex flex-col items-center text-center">
@@ -101,22 +96,21 @@ export function BotOverview({
             {botPersonalityToneLabel(canonicalizeBotPersonalityTone(bot.personalityTone), t)}
           </dd>
         </div>
-        <div className="flex items-center justify-between gap-4 py-3">
-          <dt className="text-muted-foreground">{t("Model")}</dt>
-          <dd className="max-w-44 truncate font-medium">{modelLabel}</dd>
-        </div>
-        <div className="flex items-center justify-between gap-4 py-3">
-          <dt className="text-muted-foreground">{t("Sandbox")}</dt>
-          <dd className="font-medium">{botSandboxLabel(botSandboxChoice(bot.sandbox), t)}</dd>
-        </div>
       </dl>
 
       {chats ? (
-        <BotChatsSection
-          botId={bot.id}
-          threadRef={chats.threadRef}
-          {...(chats.onOpenChat ? { onOpenChat: chats.onOpenChat } : {})}
-        />
+        <>
+          <BotChatsSection
+            botId={bot.id}
+            threadRef={chats.threadRef}
+            {...(chats.onOpenChat ? { onOpenChat: chats.onOpenChat } : {})}
+          />
+          <BotLibrarySection
+            botId={bot.id}
+            botName={bot.name}
+            {...(chats.onOpenChat ? { onOpenChat: chats.onOpenChat } : {})}
+          />
+        </>
       ) : null}
 
       <div ref={routinePanelRef}>
@@ -154,6 +148,7 @@ export function BotDetailsPanel({
   const mobileRoutineRef = useRef<HTMLDivElement>(null);
   const handledRoutineRequest = useRef(0);
   const shortcutLabel = shortcutLabelForCommand(keybindings, "rightPanel.toggle");
+  useDetailsPanelOpenRequests({ desktop: setDesktopOpen, mobile: setMobileOpen });
 
   useEffect(() => {
     if (routinePanelRequest === 0 || handledRoutineRequest.current === routinePanelRequest) return;

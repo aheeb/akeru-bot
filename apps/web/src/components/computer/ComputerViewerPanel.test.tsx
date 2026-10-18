@@ -11,7 +11,7 @@ import { ThreadId, type ComputerFrame, type ComputerState } from "@akeru/contrac
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vite-plus/test";
 
-import { ComputerViewerPanel, computerViewerKeyAction } from "./ComputerViewerPanel";
+import { ComputerViewerPanel, computerViewerKeyAction, wheelClicks } from "./ComputerViewerPanel";
 
 const threadId = ThreadId.make("thread-computer");
 const frame: ComputerFrame = { mimeType: "image/png", data: "AAAA", width: 1280, height: 800 };
@@ -176,5 +176,14 @@ describe("ComputerViewerPanel", () => {
     const html = render(controller, "provider");
     expect(actions(html)).toEqual([]);
     expect(html).toContain("Computer control needs a Codex or Kimi For Coding engine");
+  });
+});
+
+describe("wheelClicks", () => {
+  it("turns wheel pixels and lines into mouse wheel clicks", () => {
+    expect(wheelClicks(100, 0)).toBe(1);
+    expect(wheelClicks(-480, 0)).toBe(5);
+    expect(wheelClicks(4, 0)).toBe(1);
+    expect(wheelClicks(9, 1)).toBe(3);
   });
 });

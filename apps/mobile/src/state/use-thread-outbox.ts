@@ -49,6 +49,23 @@ export function releaseEditingQueuedMessage(messageId: MessageId): void {
   appAtomRegistry.set(editingQueuedMessageIdsAtom, next);
 }
 
+/**
+ * Messages the server refused and the drain put back into their message box.
+ * Their pending bubbles drop at once instead of waiting for a server copy.
+ */
+export const discardedQueuedMessageIdsAtom = Atom.make<Readonly<Record<MessageId, true>>>({}).pipe(
+  Atom.keepAlive,
+  Atom.withLabel("mobile:thread-outbox:discarded-message-ids"),
+);
+
+export function markQueuedMessageDiscarded(messageId: MessageId): void {
+  const current = appAtomRegistry.get(discardedQueuedMessageIdsAtom);
+  if (current[messageId]) {
+    return;
+  }
+  appAtomRegistry.set(discardedQueuedMessageIdsAtom, { ...current, [messageId]: true });
+}
+
 export function useThreadOutboxMessages() {
   return useAtomValue(threadOutboxManager.queuedMessagesByThreadKeyAtom);
 }

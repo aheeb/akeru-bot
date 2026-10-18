@@ -57,6 +57,11 @@ export const ProjectionThread = Schema.Struct({
   titleRegenerationRequestId: Schema.optional(Schema.NullOr(CommandId)),
   titleRegenerationStartedAt: Schema.optional(Schema.NullOr(IsoDateTime)),
   latestUserMessageAt: Schema.NullOr(IsoDateTime),
+  /** Raw text of the newest settled message, cut to 300 characters, for chat lists. */
+  latestMessagePreview: Schema.optional(Schema.NullOr(Schema.String)),
+  latestMessageRole: Schema.optional(Schema.NullOr(Schema.Literals(["user", "assistant"]))),
+  /** When the newest settled message landed. */
+  latestMessageAt: Schema.optional(Schema.NullOr(IsoDateTime)),
   pendingApprovalCount: NonNegativeInt,
   pendingUserInputCount: NonNegativeInt,
   hasActionableProposedPlan: NonNegativeInt,

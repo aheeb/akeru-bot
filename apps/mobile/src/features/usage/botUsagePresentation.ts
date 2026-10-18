@@ -88,12 +88,25 @@ export const BOT_USAGE_COST_CAPTION =
   "Estimated from model rates. Not subscription spend, and not an amount billed.";
 export const BOT_USAGE_PARTIAL_NOTICE = "Some provider usage is unavailable.";
 
+/**
+ * Observer and Reflector are the two background steps of a bot's memory; users
+ * see them as one Memory measurement.
+ */
+export function memoryMeasurement(
+  measurements: AkeruBotUsageSnapshot["measurements"],
+): UsageMeasurement {
+  return {
+    tokens: measurements.observer.tokens + measurements.reflector.tokens,
+    unavailableEntries:
+      measurements.observer.unavailableEntries + measurements.reflector.unavailableEntries,
+  };
+}
+
 export function buildBotUsageRows(snapshot: AkeruBotUsageSnapshot): ReadonlyArray<BotUsageRow> {
   const rows: Array<BotUsageRow> = [
     measurementRow("input", "Input", snapshot.measurements.input),
     measurementRow("output", "Output", snapshot.measurements.output),
-    measurementRow("observer", "Observer", snapshot.measurements.observer),
-    measurementRow("reflector", "Reflector", snapshot.measurements.reflector),
+    measurementRow("memory", "Memory", memoryMeasurement(snapshot.measurements)),
     {
       key: "cap",
       label: "Cap",

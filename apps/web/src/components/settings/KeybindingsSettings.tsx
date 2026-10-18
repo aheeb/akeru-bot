@@ -86,6 +86,7 @@ import {
   unknownWhenVariables,
   whenAstToExpression,
 } from "./KeybindingsSettings.logic";
+import { AdvancedDisclosure } from "./AdvancedDisclosure";
 import { SettingsPageContainer, SettingsSection } from "./settingsLayout";
 import { searchableSetting } from "./settingsSearch";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
@@ -893,6 +894,7 @@ function KeybindingListRow({
   row,
   allRows,
   variables,
+  showConditions,
   isSaving,
   nested = false,
   onSave,
@@ -902,6 +904,8 @@ function KeybindingListRow({
   row: KeybindingRow;
   allRows: ReadonlyArray<KeybindingRow>;
   variables: ReadonlyArray<WhenVariableOption>;
+  /** Conditions are an Advanced detail; they show only while that section is open. */
+  showConditions: boolean;
   isSaving: boolean;
   nested?: boolean;
   onSave: (input: ServerUpsertKeybindingInput) => void;
@@ -957,13 +961,15 @@ function KeybindingListRow({
           </Tooltip>
           <SourceBadge source={row.source} />
         </span>
-        <ConditionPopover
-          commandTitle={title}
-          whenDraft={whenDraft}
-          variables={variables}
-          onChange={(nextWhenDraft) => setDraft({ whenDraft: nextWhenDraft })}
-          onValidityChange={(nextIsValid) => setDraft({ isWhenDraftValid: nextIsValid })}
-        />
+        {showConditions ? (
+          <ConditionPopover
+            commandTitle={title}
+            whenDraft={whenDraft}
+            variables={variables}
+            onChange={(nextWhenDraft) => setDraft({ whenDraft: nextWhenDraft })}
+            onValidityChange={(nextIsValid) => setDraft({ isWhenDraftValid: nextIsValid })}
+          />
+        ) : null}
       </div>
       <div className="flex shrink-0 items-center gap-1.5">
         <KeybindingConflictWarning labels={conflictLabels} />
@@ -1044,11 +1050,14 @@ function KeybindingListRow({
 function KeybindingSeriesItem({
   series,
   expanded,
+  showConditions,
   onExpandedChange,
   children,
 }: {
   series: KeybindingSeries;
   expanded: boolean;
+  /** Conditions are an Advanced detail; they show only while that section is open. */
+  showConditions: boolean;
   onExpandedChange: (expanded: boolean) => void;
   children: ReactNode;
 }) {
@@ -1058,7 +1067,9 @@ function KeybindingSeriesItem({
   const conflictLabels = [...new Set(series.rows.flatMap((row) => row.conflicts))].toSorted();
   const firstRow = series.rows[0];
   const condition =
-    series.when && firstRow ? describeWhenExpression(firstRow.binding.whenAst) : null;
+    showConditions && series.when && firstRow
+      ? describeWhenExpression(firstRow.binding.whenAst)
+      : null;
 
   return (
     <div>
@@ -1115,6 +1126,7 @@ function NewKeybindingCard({
   commandOptions,
   allRows,
   variables,
+  showConditions,
   isSaving,
   onSave,
   onCancel,
@@ -1122,6 +1134,8 @@ function NewKeybindingCard({
   commandOptions: ReadonlyArray<KeybindingCommandOption>;
   allRows: ReadonlyArray<KeybindingRow>;
   variables: ReadonlyArray<WhenVariableOption>;
+  /** Conditions are an Advanced detail; they show only while that section is open. */
+  showConditions: boolean;
   isSaving: boolean;
   onSave: (input: ServerUpsertKeybindingInput) => void;
   onCancel: () => void;
@@ -1191,14 +1205,16 @@ function NewKeybindingCard({
             ))}
           </SelectContent>
         </Select>
-        <ConditionPopover
-          commandTitle={commandTitle}
-          whenDraft={whenDraft}
-          variables={variables}
-          alwaysVisible
-          onChange={(nextWhenDraft) => setDraft({ whenDraft: nextWhenDraft })}
-          onValidityChange={(nextIsValid) => setDraft({ isWhenDraftValid: nextIsValid })}
-        />
+        {showConditions ? (
+          <ConditionPopover
+            commandTitle={commandTitle}
+            whenDraft={whenDraft}
+            variables={variables}
+            alwaysVisible
+            onChange={(nextWhenDraft) => setDraft({ whenDraft: nextWhenDraft })}
+            onValidityChange={(nextIsValid) => setDraft({ isWhenDraftValid: nextIsValid })}
+          />
+        ) : null}
         <div className="ml-auto flex items-center gap-1.5">
           <KeybindingConflictWarning labels={conflictLabels} />
           <ShortcutRecorder
@@ -1273,6 +1289,7 @@ export function KeybindingsSettingsPanel() {
   const searchInputRef = useRef<HTMLInputElement>(null);
   const [savingCommand, setSavingCommand] = useState<KeybindingCommand | null>(null);
   const [isAddingBinding, setIsAddingBinding] = useState(false);
+  const [showConditions, setShowConditions] = useState(false);
   const allRows = useMemo(() => buildKeybindingRows(keybindings, ""), [keybindings]);
   const rows = useMemo(() => buildKeybindingRows(keybindings, query), [keybindings, query]);
   const summary = useMemo(() => summarizeKeybindings(allRows), [allRows]);
@@ -1405,6 +1422,7 @@ export function KeybindingsSettingsPanel() {
       row={row}
       allRows={allRows}
       variables={whenVariables}
+      showConditions={showConditions}
       isSaving={savingCommand === row.command}
       nested={nested}
       onSave={saveKeybinding}
@@ -1419,23 +1437,6 @@ export function KeybindingsSettingsPanel() {
         {...searchableSetting("keybindings", t)}
         headerAction={
           <div className="flex items-center gap-1.5">
-            <Tooltip>
-              <TooltipTrigger
-                render={
-                  <Button
-                    type="button"
-                    size="icon-micro"
-                    variant="ghost-muted"
-                    disabled={!keybindingsConfigPath}
-                    onClick={openKeybindingsFile}
-                    aria-label={t("Open keybindings.json")}
-                  >
-                    <FileJsonIcon className="size-3" />
-                  </Button>
-                }
-              />
-              <TooltipPopup side="top">{t("Open keybindings.json")}</TooltipPopup>
-            </Tooltip>
             <Button
               type="button"
               size="compact"
@@ -1542,6 +1543,26 @@ export function KeybindingsSettingsPanel() {
                 )}
               </p>
             ) : null}
+
+            <AdvancedDisclosure className="px-1" onOpenChange={setShowConditions}>
+              <div className="flex flex-col items-start gap-2 text-[12px] leading-relaxed text-muted-foreground">
+                <p>
+                  {t(
+                    "While this is open, each shortcut shows when it applies, and you can change it.",
+                  )}
+                </p>
+                <Button
+                  type="button"
+                  size="compact"
+                  variant="outline"
+                  disabled={!keybindingsConfigPath}
+                  onClick={openKeybindingsFile}
+                >
+                  <FileJsonIcon className="size-3.5" />
+                  {t("Open shortcuts file")}
+                </Button>
+              </div>
+            </AdvancedDisclosure>
           </div>
 
           {isAddingBinding ? (
@@ -1549,6 +1570,7 @@ export function KeybindingsSettingsPanel() {
               commandOptions={commandOptions}
               allRows={allRows}
               variables={whenVariables}
+              showConditions={showConditions}
               isSaving={savingCommand !== null}
               onSave={saveKeybinding}
               onCancel={() => setIsAddingBinding(false)}
@@ -1570,6 +1592,7 @@ export function KeybindingsSettingsPanel() {
                       key={series.id}
                       series={series}
                       expanded={expanded}
+                      showConditions={showConditions}
                       onExpandedChange={(next) =>
                         setSeriesExpansion((current) => ({ ...current, [series.id]: next }))
                       }

@@ -100,9 +100,41 @@
       "types": "./src/settingsDeepLink.ts",
       "default": "./src/settingsDeepLink.ts"
     },
+    "./approval-rules": {
+      "types": "./src/approvalRules.ts",
+      "default": "./src/approvalRules.ts"
+    },
+    "./approval-presentation": {
+      "types": "./src/approvalPresentation.ts",
+      "default": "./src/approvalPresentation.ts"
+    },
     "./durable-memory": {
       "types": "./src/durableMemory.ts",
       "default": "./src/durableMemory.ts"
+    },
+    "./bot-attention": {
+      "types": "./src/botAttention.ts",
+      "default": "./src/botAttention.ts"
+    },
+    "./bot-accent": {
+      "types": "./src/botAccent.ts",
+      "default": "./src/botAccent.ts"
+    },
+    "./chat-cards": {
+      "types": "./src/chatCards.ts",
+      "default": "./src/chatCards.ts"
+    },
+    "./message-replies": {
+      "types": "./src/messageReplies.ts",
+      "default": "./src/messageReplies.ts"
+    },
+    "./message-reactions": {
+      "types": "./src/messageReactions.ts",
+      "default": "./src/messageReactions.ts"
+    },
+    "./routine-receipts": {
+      "types": "./src/routineReceipts.ts",
+      "default": "./src/routineReceipts.ts"
     },
     "./routines": {
       "types": "./src/routines.ts",
@@ -127,6 +159,10 @@
     "./state/assets": {
       "types": "./src/state/assets.ts",
       "default": "./src/state/assets.ts"
+    },
+    "./state/push": {
+      "types": "./src/state/push.ts",
+      "default": "./src/state/push.ts"
     },
     "./state/computer": {
       "types": "./src/state/computer.ts",
@@ -196,6 +232,14 @@
       "types": "./src/state/botUsage.ts",
       "default": "./src/state/botUsage.ts"
     },
+    "./state/bot-library": {
+      "types": "./src/state/botLibrary.ts",
+      "default": "./src/state/botLibrary.ts"
+    },
+    "./bot-library": {
+      "types": "./src/botLibrary.ts",
+      "default": "./src/botLibrary.ts"
+    },
     "./state/bot-inbox": {
       "types": "./src/state/botInbox.ts",
       "default": "./src/state/botInbox.ts"
@@ -223,6 +267,10 @@
     "./state/thread-settled": {
       "types": "./src/state/threadSettled.ts",
       "default": "./src/state/threadSettled.ts"
+    },
+    "./state/thread-unread": {
+      "types": "./src/state/threadUnread.ts",
+      "default": "./src/state/threadUnread.ts"
     },
     "./state/thread-search": {
       "types": "./src/state/threadSearch.ts",

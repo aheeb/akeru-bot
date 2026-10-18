@@ -98,8 +98,13 @@ import * as NetService from "@akeru/shared/Net";
 import { disableTailscaleServe, ensureTailscaleServe } from "@akeru/tailscale";
 import { ServerActivation } from "./serverActivation.ts";
 import { RoutineLayerLive } from "./routines/layer.ts";
+import { RoutineMailboxesLive } from "./routines/mail/Mailboxes.ts";
+import { routineWebhookRouteLayer } from "./routines/webhookRoute.ts";
+import { PushNotificationsLive } from "./push/PushNotifications.ts";
 import * as ImageGenerationRuntime from "./image-generation/ImageGenerationRuntime.ts";
+import * as AkeruSettingsTools from "./provider/AkeruSettingsTools.ts";
 import { RoutineDraftDispatcherLive } from "./routines/RoutineDraftDispatcher.ts";
+import { QuietRunsLive } from "./routines/QuietRuns.ts";
 import { MemoryApprovalsLive } from "./memory/MemoryApprovals.ts";
 
 // Effect's default preemptive shutdown waits 20s before finalizing request scopes.
@@ -265,6 +270,7 @@ const ProviderLayerLive = AgentControllerLive.pipe(
   Layer.provide(RuntimeMemoryRepositoriesWithPersistenceLive),
   Layer.provide(MemoryApprovalsLayerLive),
   Layer.provide(RoutineDraftDispatcherLive.pipe(Layer.provide(OrchestrationLayerLive))),
+  Layer.provide(QuietRunsLive.pipe(Layer.provide(OrchestrationLayerLive))),
 );
 
 const VcsDriverRegistryLayerLive = VcsDriverRegistry.layer.pipe(
@@ -362,6 +368,7 @@ const RuntimeCoreDependenciesLive = ReactorLayerLive.pipe(
   Layer.provideMerge(OpenCodeRuntime.OpenCodeRuntimeLive),
   Layer.provideMerge(WorkspaceLayerLive),
   Layer.provideMerge(RepositoryIdentityResolver.layer),
+  Layer.provideMerge(RoutineMailboxesLive),
   Layer.provideMerge(ServerEnvironmentLayerLive),
   Layer.provideMerge(AuthLayerLive),
   Layer.provideMerge(
@@ -372,10 +379,19 @@ const RuntimeCoreDependenciesLive = ReactorLayerLive.pipe(
   ),
 );
 
+// One instance: the routine runtime runs the scheduler.
+const RoutineRuntimeLayerLive = RoutineLayerLive.pipe(Layer.provide(RuntimeCoreDependenciesLive));
+
 const RuntimeCoreWithRoutinesLive = Layer.mergeAll(
   RuntimeCoreDependenciesLive,
-  RoutineLayerLive.pipe(Layer.provide(RuntimeCoreDependenciesLive)),
+  RoutineRuntimeLayerLive,
+  PushNotificationsLive.pipe(Layer.provide(RuntimeCoreDependenciesLive)),
   ImageGenerationRuntime.layer.pipe(Layer.provide(RuntimeCoreDependenciesLive)),
+  // Bot settings tools; published for the Mastra catalog and the /mcp routes.
+  AkeruSettingsTools.layer.pipe(
+    Layer.provide(RoutineDraftDispatcherLive),
+    Layer.provide(Layer.mergeAll(RuntimeCoreDependenciesLive, RoutineRuntimeLayerLive)),
+  ),
 );
 
 const RuntimeDependenciesLive = RuntimeCoreWithRoutinesLive.pipe(
@@ -409,6 +425,7 @@ const makeRoutesLayerWithSharedMcpRegistry = Layer.mergeAll(
     ),
     otlpTracesProxyRouteLayer,
     whatsAppWebhookRouteLayer,
+    routineWebhookRouteLayer,
     assetRouteLayer,
     attachmentUploadRouteLayer,
     staticAndDevRouteLayer,

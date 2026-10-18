@@ -20,6 +20,22 @@ describe("serverSettings helpers", () => {
     );
   });
 
+  it("replaces the whole auto-review rule list on patch", () => {
+    const withRules = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      approvalRules: [
+        { action: "send", decision: "allow" },
+        { action: "delete", decision: "allow" },
+      ],
+    });
+    expect(
+      applyServerSettingsPatch(withRules, {
+        approvalRules: [{ action: "user-computer", decision: "ask" }],
+      }).approvalRules,
+    ).toEqual([{ action: "user-computer", decision: "ask" }]);
+    expect(applyServerSettingsPatch(withRules, { approvalRules: [] }).approvalRules).toEqual([]);
+    expect(applyServerSettingsPatch(withRules, {}).approvalRules).toEqual(withRules.approvalRules);
+  });
+
   it("extracts persisted observability settings", () => {
     expect(
       extractPersistedServerObservabilitySettings({

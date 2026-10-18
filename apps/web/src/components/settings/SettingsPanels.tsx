@@ -16,13 +16,11 @@ import {
   MAX_GLASS_OPACITY,
   MAX_INTERFACE_FONT_SIZE,
   MAX_PROMPT_FONT_SIZE,
-  MAX_TERMINAL_FONT_SIZE,
   MIN_CODE_FONT_SIZE,
   MIN_APPEARANCE_CONTRAST,
   MIN_GLASS_OPACITY,
   MIN_INTERFACE_FONT_SIZE,
   MIN_PROMPT_FONT_SIZE,
-  MIN_TERMINAL_FONT_SIZE,
   ProductFeedbackEndpoint,
 } from "@akeru/contracts/settings";
 import { resolveServerBackgroundActivitySettings } from "@akeru/shared/backgroundActivitySettings";
@@ -77,11 +75,11 @@ import {
   isFontFamilyAvailable,
   isMonospaceFamily,
   resolveDefaultFamilyLabel,
-  resolveTerminalFontPreference,
-  resolveTerminalFontSizePreference,
   TYPOGRAPHY_ADVANCED_STORAGE_KEY,
 } from "../../appearanceFonts";
-import { CodeFontPreview, PromptFontPreview, TerminalFontPreview } from "./SettingsFontPreviews";
+import { AdvancedDisclosure } from "./AdvancedDisclosure";
+import { toggleThemeEditorForTheme } from "./themeEditorStore";
+import { CodeFontPreview, PromptFontPreview } from "./SettingsFontPreviews";
 import { discoverInstalledFonts, FontFamilyPicker, useFontEnumeration } from "./FontFamilyPicker";
 import {
   NumberField,
@@ -245,8 +243,9 @@ export function useSettingsRestore(onRestored?: () => void) {
         : []),
       ...(isBackgroundActivityDirty ? ["Background activity"] : []),
       ...(settings.localExecutionMode !== DEFAULT_UNIFIED_SETTINGS.localExecutionMode
-        ? ["Local execution"]
+        ? ["Permissions"]
         : []),
+      ...(settings.approvalRules.length > 0 ? ["Auto-review rules"] : []),
       ...(settings.addProjectBaseDirectory !== DEFAULT_UNIFIED_SETTINGS.addProjectBaseDirectory
         ? ["Add project base directory"]
         : []),
@@ -270,6 +269,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       settings.confirmQuit,
       settings.addProjectBaseDirectory,
       settings.localExecutionMode,
+      settings.approvalRules,
       settings.diffIgnoreWhitespace,
       settings.environmentIdentificationMode,
       settings.fontFamilyCode,
@@ -378,6 +378,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       automaticGitFetchInterval: DEFAULT_UNIFIED_SETTINGS.automaticGitFetchInterval,
       providerHealthRefreshInterval: DEFAULT_UNIFIED_SETTINGS.providerHealthRefreshInterval,
       localExecutionMode: DEFAULT_UNIFIED_SETTINGS.localExecutionMode,
+      approvalRules: DEFAULT_UNIFIED_SETTINGS.approvalRules,
       addProjectBaseDirectory: DEFAULT_UNIFIED_SETTINGS.addProjectBaseDirectory,
       confirmQuit: DEFAULT_UNIFIED_SETTINGS.confirmQuit,
       textGenerationModelSelection: DEFAULT_UNIFIED_SETTINGS.textGenerationModelSelection,
@@ -842,6 +843,31 @@ export function AppearanceSettingsPanel() {
       </SettingsSection>
 
       <TypographySection />
+
+      {/* The color editor is for people who want to fine-tune a theme by hand. */}
+      <AdvancedDisclosure summaryClassName="mx-3 sm:mx-4">
+        <SettingsSection title={t("Theme editor")}>
+          <SettingsRow
+            title={t("Edit theme colors")}
+            description={t("Fine-tune each color of the current theme.")}
+            control={
+              <Button
+                size="xs"
+                variant="outline"
+                onClick={() =>
+                  toggleThemeEditorForTheme({
+                    theme,
+                    themeHalves,
+                    initialAppearance: resolvedTheme,
+                  })
+                }
+              >
+                {t("Open")}
+              </Button>
+            }
+          />
+        </SettingsSection>
+      </AdvancedDisclosure>
     </SettingsPageContainer>
   );
 }
@@ -875,7 +901,7 @@ function InterfaceFontRow({ preview }: { preview?: ReactNode }) {
   return (
     <FontFamilySettingsRow
       {...searchableSetting("interface-font", t)}
-      description={t("Everything outside code blocks and the terminal.")}
+      description={t("Everything except code in replies.")}
       defaultFamily={defaults.sans}
       defaultValue={DEFAULT_UNIFIED_SETTINGS.fontFamilySans}
       value={settings.fontFamilySans}
@@ -907,7 +933,7 @@ function PromptFontRow() {
   return (
     <FontFamilySettingsRow
       {...searchableSetting("prompt-font", t)}
-      description={t("Only the box you write prompts in. Mono works well here.")}
+      description={t("Only the box you type messages in.")}
       defaultFamily={defaults.interfaceFamily}
       defaultValue={DEFAULT_UNIFIED_SETTINGS.fontFamilyComposer}
       value={settings.fontFamilyComposer}
@@ -948,7 +974,7 @@ function CodeFontRow({
     <FontFamilySettingsRow
       {...searchableSetting("code-font", t)}
       {...(title !== undefined ? { title } : {})}
-      description={description ?? t("Code blocks, diffs, and file previews.")}
+      description={description ?? t("Code in replies.")}
       defaultFamily={defaults.code}
       defaultValue={DEFAULT_UNIFIED_SETTINGS.fontFamilyCode}
       value={settings.fontFamilyCode}
@@ -969,48 +995,6 @@ function CodeFontRow({
         onChange: (fontSizeCode) => updateSettings({ fontSizeCode }),
       }}
       preview={preview ?? <CodeFontPreview />}
-    />
-  );
-}
-
-function TerminalFontRow() {
-  const { t } = useI18n();
-  const settings = usePrimarySettings();
-  const updateSettings = useUpdatePrimarySettings();
-  const defaults = useFontDefaultFamilies();
-  return (
-    <FontFamilySettingsRow
-      {...searchableSetting("terminal-font", t)}
-      description={t("Terminal output, independent from code blocks and diffs.")}
-      defaultFamily={defaults.code}
-      defaultValue={DEFAULT_UNIFIED_SETTINGS.fontFamilyTerminal}
-      value={settings.fontFamilyTerminal}
-      onValueChange={(fontFamilyTerminal) => updateSettings({ fontFamilyTerminal })}
-      onReset={() =>
-        updateSettings({
-          fontFamilyTerminal: DEFAULT_UNIFIED_SETTINGS.fontFamilyTerminal,
-          fontSizeTerminal: DEFAULT_UNIFIED_SETTINGS.fontSizeTerminal,
-        })
-      }
-      requireMonospace
-      size={{
-        label: t("Terminal font size"),
-        min: MIN_TERMINAL_FONT_SIZE,
-        max: MAX_TERMINAL_FONT_SIZE,
-        value: settings.fontSizeTerminal,
-        defaultValue: DEFAULT_UNIFIED_SETTINGS.fontSizeTerminal,
-        onChange: (fontSizeTerminal) => updateSettings({ fontSizeTerminal }),
-      }}
-      preview={
-        <TerminalFontPreview
-          family={resolveTerminalFontPreference({
-            advanced: true,
-            code: settings.fontFamilyCode,
-            terminal: settings.fontFamilyTerminal,
-          })}
-          size={settings.fontSizeTerminal}
-        />
-      }
     />
   );
 }
@@ -1054,9 +1038,7 @@ function WordWrapRow() {
   return (
     <SettingsRow
       {...searchableSetting("word-wrap", t)}
-      description={t(
-        "Wrap long lines in code blocks, tables, diffs, and file previews by default.",
-      )}
+      description={t("Wrap long lines in code and tables by default.")}
       resetAction={
         settings.wordWrap !== DEFAULT_UNIFIED_SETTINGS.wordWrap ? (
           <SettingResetButton
@@ -1069,7 +1051,7 @@ function WordWrapRow() {
         <Switch
           checked={settings.wordWrap}
           onCheckedChange={(checked) => updateSettings({ wordWrap: Boolean(checked) })}
-          aria-label={t("Wrap code, tables, diffs, and file previews by default")}
+          aria-label={t("Wrap code and tables by default")}
         />
       }
     />
@@ -1082,44 +1064,22 @@ function FontSettingsGroup() {
       <InterfaceFontRow />
       <PromptFontRow />
       <CodeFontRow />
-      <TerminalFontRow />
       <FontSmoothingRow />
     </>
   );
 }
 
 /**
- * The two-font view: one sans, one monospace. The prompt follows the
- * interface font and the terminal follows the monospace font, so the demos
- * under each row show every surface the choice reaches.
+ * The two-font view: one for the interface, one for code. The prompt follows
+ * the interface font, so the demo under each row shows every surface the
+ * choice reaches.
  */
 function SimpleFontRows() {
   const { t } = useI18n();
-  const settings = usePrimarySettings();
   return (
     <>
       <InterfaceFontRow preview={<PromptFontPreview />} />
-      <CodeFontRow
-        title={t("Monospace font")}
-        description={t("Code blocks, diffs, file previews, and the terminal.")}
-        preview={
-          <>
-            <CodeFontPreview />
-            <TerminalFontPreview
-              family={resolveTerminalFontPreference({
-                advanced: false,
-                code: settings.fontFamilyCode,
-                terminal: settings.fontFamilyTerminal,
-              })}
-              size={resolveTerminalFontSizePreference({
-                advanced: false,
-                code: settings.fontSizeCode,
-                terminal: settings.fontSizeTerminal,
-              })}
-            />
-          </>
-        }
-      />
+      <CodeFontRow title={t("Code font")} description={t("Code in replies.")} />
     </>
   );
 }
@@ -1128,7 +1088,6 @@ function SimpleFontRows() {
 // must not flip the section - the target would never mount to be scrolled to.
 const ADVANCED_TYPOGRAPHY_TARGET_IDS: ReadonlySet<string> = new Set([
   "prompt-font",
-  "terminal-font",
   ...(typeof navigator !== "undefined" && isMacPlatform(navigator.platform)
     ? ["font-smoothing"]
     : []),
@@ -1412,16 +1371,17 @@ function LegacyFeaturesSection() {
   }, [searchTargetId]);
 
   return (
-    <section className="space-y-3">
+    <section className="space-y-2">
       <Collapsible open={open} onOpenChange={setOpen}>
-        <CollapsibleTrigger className="group flex min-h-8 w-full items-center gap-2 px-3 sm:px-4">
-          <h2 className="text-lg font-semibold tracking-[-0.025em] text-muted-foreground transition-colors group-hover:text-foreground">
+        {/* Same heading as every other settings section, plus the disclosure chevron. */}
+        <CollapsibleTrigger className="group flex min-h-7 w-full items-center gap-2 px-3 sm:px-4">
+          <h2 className="text-sm font-semibold tracking-[-0.01em] text-foreground">
             {t("Legacy features")}
           </h2>
-          <ChevronRightIcon className="size-4 text-muted-foreground transition-transform duration-200 group-data-panel-open:rotate-90" />
+          <ChevronRightIcon className="size-4 text-muted-foreground transition-transform duration-200 group-hover:text-foreground group-data-panel-open:rotate-90" />
         </CollapsibleTrigger>
         <CollapsiblePanel>
-          <div className="relative space-y-1 overflow-visible pt-3 text-foreground">
+          <div className="relative space-y-1 overflow-visible pt-2 text-foreground">
             <SettingsRow
               {...searchableSetting("legacy-token-streaming", t)}
               description={t(
@@ -1662,11 +1622,11 @@ export function BotWorkspaceSettingsSection() {
       />
       <SettingsRow
         {...searchableSetting("local-execution", t)}
-        description={t("Auto review runs safe actions and asks before sensitive ones.")}
+        description={t("When bots ask before doing things on your computer.")}
         resetAction={
           settings.localExecutionMode !== DEFAULT_UNIFIED_SETTINGS.localExecutionMode ? (
             <SettingResetButton
-              label={t("local execution")}
+              label={t("permissions")}
               onClick={() =>
                 updateSettings({
                   localExecutionMode: DEFAULT_UNIFIED_SETTINGS.localExecutionMode,
@@ -1684,24 +1644,24 @@ export function BotWorkspaceSettingsSection() {
               }
             }}
           >
-            <SelectTrigger className="w-full sm:w-40" aria-label={t("Local execution")}>
+            <SelectTrigger className="w-full sm:w-48" aria-label={t("Permissions")}>
               <SelectValue>
                 {settings.localExecutionMode === "full-access"
-                  ? t("Full access")
+                  ? t("Do it without asking")
                   : settings.localExecutionMode === "approval-required"
-                    ? t("Ask first")
-                    : t("Auto review")}
+                    ? t("Ask me first")
+                    : t("Ask for risky actions")}
               </SelectValue>
             </SelectTrigger>
             <SelectPopup align="end" alignItemWithTrigger={false}>
               <SelectItem hideIndicator value="auto">
-                {t("Auto review")}
+                {t("Ask for risky actions")}
               </SelectItem>
               <SelectItem hideIndicator value="approval-required">
-                {t("Ask first")}
+                {t("Ask me first")}
               </SelectItem>
               <SelectItem hideIndicator value="full-access">
-                {t("Full access")}
+                {t("Do it without asking")}
               </SelectItem>
             </SelectPopup>
           </Select>
@@ -1846,36 +1806,39 @@ export function AdvancedSettingsSections() {
             </Button>
           }
         />
-        <SettingsRow
-          title={t("Feedback endpoint")}
-          description={t("Where submitted product feedback is sent. Use HTTPS or loopback HTTP.")}
-          control={
-            <Input
-              aria-label={t("Feedback endpoint")}
-              className="w-full sm:w-80"
-              defaultValue={settings.productFeedbackEndpoint}
-              key={settings.productFeedbackEndpoint}
-              onBlur={(event) => {
-                const decoded = decodeProductFeedbackEndpoint(event.currentTarget.value);
-                if (Exit.isFailure(decoded)) {
-                  event.currentTarget.value = settings.productFeedbackEndpoint;
-                  toastManager.add({
-                    type: "error",
-                    title: t("Use HTTPS or loopback HTTP."),
-                  });
-                  return;
-                }
-                const productFeedbackEndpoint = decoded.value;
-                if (
-                  productFeedbackEndpoint &&
-                  productFeedbackEndpoint !== settings.productFeedbackEndpoint
-                ) {
-                  updateSettings({ productFeedbackEndpoint });
-                }
-              }}
-            />
-          }
-        />
+        {/* Only people running their own feedback service need this. */}
+        <AdvancedDisclosure summaryClassName="mx-3 my-2 sm:mx-4">
+          <SettingsRow
+            title={t("Feedback endpoint")}
+            description={t("Where submitted product feedback is sent. Use HTTPS or loopback HTTP.")}
+            control={
+              <Input
+                aria-label={t("Feedback endpoint")}
+                className="w-full sm:w-80"
+                defaultValue={settings.productFeedbackEndpoint}
+                key={settings.productFeedbackEndpoint}
+                onBlur={(event) => {
+                  const decoded = decodeProductFeedbackEndpoint(event.currentTarget.value);
+                  if (Exit.isFailure(decoded)) {
+                    event.currentTarget.value = settings.productFeedbackEndpoint;
+                    toastManager.add({
+                      type: "error",
+                      title: t("Use HTTPS or loopback HTTP."),
+                    });
+                    return;
+                  }
+                  const productFeedbackEndpoint = decoded.value;
+                  if (
+                    productFeedbackEndpoint &&
+                    productFeedbackEndpoint !== settings.productFeedbackEndpoint
+                  ) {
+                    updateSettings({ productFeedbackEndpoint });
+                  }
+                }}
+              />
+            }
+          />
+        </AdvancedDisclosure>
       </SettingsSection>
 
       <LegacyFeaturesSection />

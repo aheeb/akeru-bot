@@ -131,10 +131,10 @@ describe("discovered interface message coverage", () => {
       ...discover("apps/mobile/src"),
       ...discover("apps/web/src"),
       "apps/web/src/components/CommandPalette.logic.ts",
-      "apps/web/src/components/chat/composerProviderMenuItems.ts",
       "apps/mobile/src/features/updates/app-updates.ts",
       "apps/web/src/components/onboarding/desktopOnboarding.logic.ts",
       "apps/web/src/components/onboarding/goalPlan.logic.ts",
+      "packages/client-runtime/src/approvalPresentation.ts",
       "packages/client-runtime/src/botInbox.ts",
       "packages/client-runtime/src/channelPresentation.ts",
       "packages/client-runtime/src/durableMemory.ts",
@@ -143,7 +143,7 @@ describe("discovered interface message coverage", () => {
       "packages/client-runtime/src/providerAccessGuide.ts",
       "packages/client-runtime/src/providerAvailability.ts",
       "apps/web/src/components/roster/botEngineSelection.ts",
-      "apps/web/src/components/roster/routineReceipts.ts",
+      "packages/client-runtime/src/routineReceipts.ts",
       "apps/web/src/components/settings/SettingsPanels.logic.ts",
     ].sort();
     const missing: string[] = [];

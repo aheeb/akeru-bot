@@ -804,6 +804,16 @@ export function createServerEnvironmentAtoms<R, E>(
       tag: WS_METHODS.routinesListThreadRuns,
       staleTimeMs: 0,
     }),
+    routineWebhook: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:server:routine-webhook",
+      tag: WS_METHODS.routinesGetWebhook,
+      staleTimeMs: 60_000,
+    }),
+    routineMailboxes: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:server:routine-mailboxes",
+      tag: WS_METHODS.routinesMailboxesList,
+      staleTimeMs: 5_000,
+    }),
     imageProviders: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:server:image-providers",
       tag: WS_METHODS.imageProviderList,
@@ -885,6 +895,18 @@ export function createServerEnvironmentAtoms<R, E>(
       tag: WS_METHODS.serverUpdateSettings,
       scheduler: configScheduler,
       concurrency: configConcurrency,
+    }),
+    connectRoutineMailbox: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:routine-mailbox-connect",
+      tag: WS_METHODS.routinesMailboxesConnect,
+    }),
+    testRoutineMailbox: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:routine-mailbox-test",
+      tag: WS_METHODS.routinesMailboxesTest,
+    }),
+    removeRoutineMailbox: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:routine-mailbox-remove",
+      tag: WS_METHODS.routinesMailboxesRemove,
     }),
     configureComposio: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:composio-configure",

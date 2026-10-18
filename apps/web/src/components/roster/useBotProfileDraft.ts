@@ -1,11 +1,15 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
   ProviderInstanceId,
+  botProactivity,
   isImageProviderId,
   type BotEngine,
+  type BotProactivity,
+  type BotProactivityLevel,
   type ImageProviderId,
   type McpServerId,
 } from "@akeru/contracts";
+import { deviceBotProactivity } from "@akeru/client-runtime/routines";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { usePrimarySettings } from "../../hooks/useSettings";
@@ -54,6 +58,8 @@ export interface BotProfileUpdate {
   readonly sandbox: Bot["sandbox"];
   readonly personalityTone: number;
   readonly voiceEnabled: boolean;
+  /** Sent only when the level changed, placed in this device's timezone. */
+  readonly proactivity?: BotProactivity;
   readonly imageProvider: ImageProviderId | null;
   readonly disabledMcpServerIds: readonly McpServerId[];
 }
@@ -112,6 +118,9 @@ export function useBotProfileDraft(
     canonicalizeBotPersonalityTone(bot.personalityTone),
   );
   const [voiceEnabled, setVoiceEnabled] = useState(bot.voiceEnabled);
+  const [proactivityLevel, setProactivityLevel] = useState<BotProactivityLevel>(
+    () => botProactivity(bot).level,
+  );
   const [imageProvider, setImageProvider] = useState<ImageProviderId | null>(
     bot.imageProvider ?? null,
   );
@@ -232,6 +241,9 @@ export function useBotProfileDraft(
     setVoiceEnabled((current) =>
       rebaseUneditedValue(current, previous.voiceEnabled, bot.voiceEnabled),
     );
+    setProactivityLevel((current) =>
+      rebaseUneditedValue(current, botProactivity(previous).level, botProactivity(bot).level),
+    );
     setImageProvider((current) =>
       rebaseUneditedValue(current, previous.imageProvider ?? null, bot.imageProvider ?? null),
     );
@@ -271,6 +283,7 @@ export function useBotProfileDraft(
   const toolOverridesDirty =
     mcpServerIdsKey(disabledMcpServerIds) !== mcpServerIdsKey(bot.disabledMcpServerIds);
   const sandboxDirty = sandbox !== botSandboxChoice(bot.sandbox);
+  const proactivityDirty = proactivityLevel !== botProactivity(bot).level;
   const dirty =
     name.trim() !== bot.name ||
     normalizedLabel !== bot.label ||
@@ -280,6 +293,7 @@ export function useBotProfileDraft(
     sandboxDirty ||
     personalityTone !== savedTone ||
     voiceEnabled !== bot.voiceEnabled ||
+    proactivityDirty ||
     imageProvider !== (bot.imageProvider ?? null) ||
     toolOverridesDirty;
   const canSave = Boolean(onSave) && dirty && name.trim().length > 0 && resolvedUsageCap.valid;
@@ -310,6 +324,8 @@ export function useBotProfileDraft(
     setPersonalityTone,
     voiceEnabled,
     setVoiceEnabled,
+    proactivityLevel,
+    setProactivityLevel,
     imageProvider,
     setImageProvider,
     disabledMcpServerIds,
@@ -352,6 +368,7 @@ export function useBotProfileDraft(
         sandbox: sandbox === "default" ? null : sandbox,
         personalityTone,
         voiceEnabled,
+        ...(proactivityDirty ? { proactivity: deviceBotProactivity(proactivityLevel) } : {}),
         imageProvider,
         disabledMcpServerIds,
       }).then((success) => {

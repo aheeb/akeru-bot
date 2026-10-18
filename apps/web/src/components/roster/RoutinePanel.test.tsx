@@ -19,8 +19,11 @@ import {
   RoutinePanel,
   showsWorkspacePicker,
   routineFormClosesOnOpenChange,
+  routineFormWeekdays,
   runStatusPresentation,
+  toggleRoutineWeekday,
 } from "./RoutinePanel";
+import { routineScheduleText } from "./routineI18n";
 
 const run: RoutineAdapterRun = {
   id: "run-1",
@@ -52,6 +55,7 @@ const routine: RoutineAdapterItem = {
   enabled: true,
   paused: false,
   pausedByAkeru: false,
+  done: false,
   nextRunAt: "2026-09-01T13:00:00.000Z",
   lastRunAt: "2026-08-31T12:00:00.000Z",
   latestRun: run,
@@ -120,6 +124,36 @@ describe("RoutinePanel", () => {
     expect(runSummaryLine(run, i18n)).toBe("Connector timed out");
   });
 
+  it("writes one-time and windowed schedules with the app's clock format", () => {
+    const i18n = createTranslator("en");
+    expect(
+      routineScheduleText(
+        { frequency: "once", date: "2026-10-19", time: "09:00", timezone: "UTC", weekday: null },
+        i18n,
+      ),
+    ).toBe("Once October 19 at 9:00 AM (UTC)");
+    expect(
+      routineScheduleText(
+        {
+          frequency: "interval",
+          everyMinutes: 120,
+          time: "08:00",
+          until: "22:00",
+          timezone: "UTC",
+          weekday: null,
+        },
+        i18n,
+      ),
+    ).toBe("Every 2 hours, 8:00 AM – 10:00 PM (UTC)");
+  });
+
+  it("offers no way back on for a one-time routine that already ran", () => {
+    const markup = detail({ ...routine, enabled: false, done: true });
+    expect(markup).toContain("Done");
+    expect(markup).not.toContain(">Enable<");
+    expect(markup).not.toContain(">Pause<");
+  });
+
   it("maps the selected weekly day to the routine contract", () => {
     expect(
       toRoutineSchedule({
@@ -139,6 +173,39 @@ describe("RoutinePanel", () => {
         delegateToBotId: null,
       }),
     ).toEqual({ kind: "weekly", weekdays: ["friday"], time: "14:00" });
+  });
+
+  it("edits every day of a multi-day weekly routine without dropping one", () => {
+    // A Monday and Thursday routine shows both days, Monday first.
+    const days = routineFormWeekdays({ weekday: 4, weekdays: [4, 1] });
+    expect(days).toEqual([1, 4]);
+    // Adding Sunday keeps Monday first; removing Monday keeps Thursday.
+    expect(toggleRoutineWeekday(days, 0)).toEqual([1, 4, 0]);
+    expect(toggleRoutineWeekday(days, 1)).toEqual([4]);
+    // The last chosen day stays: a weekly routine runs on at least one day.
+    expect(toggleRoutineWeekday([4], 4)).toEqual([4]);
+    expect(routineFormWeekdays({ weekday: null })).toEqual([1]);
+
+    const next = toggleRoutineWeekday(days, 3);
+    expect(
+      toRoutineSchedule({
+        name: "Standup notes",
+        prompt: "Prepare the notes.",
+        projectId: "project-1",
+        sandbox: "local",
+        schedule: {
+          frequency: "weekly",
+          time: "08:30",
+          timezone: "Europe/Paris",
+          weekday: next[0] ?? 1,
+          weekdays: next,
+        },
+        approval: "approval-required",
+        skills: [],
+        connectors: [],
+        delegateToBotId: null,
+      }),
+    ).toEqual({ kind: "weekly", weekdays: ["monday", "wednesday", "thursday"], time: "08:30" });
   });
 
   it("limits rendered run history data", () => {
@@ -238,7 +305,8 @@ describe("RoutinePanel", () => {
     expect(markup).toContain(">Routines</h3>");
     expect(markup).toContain('aria-label="Open Morning brief"');
     expect(markup).toContain(">Morning brief</span>");
-    expect(markup).toContain("Weekdays at 09:00 (America/New_York)");
+    // The stored 09:00 shows in the Time format setting's clock, as other times do.
+    expect(markup).toMatch(/Weekdays at 9:00\sAM \(America\/New_York\)/);
     expect(markup).toContain(">Active</span>");
     // The card carries the run's outcome so the list reads without opening anything.
     expect(markup).toContain(">Failed</span>");
@@ -304,7 +372,8 @@ describe("RoutinePanel", () => {
     expect(markup).toContain(">Instructions</h5>");
     expect(markup).toContain("Summarize the inbox and prepare the daily brief.");
     expect(markup).toContain(">When to run</h5>");
-    expect(markup).toContain("Weekdays at 09:00 (America/New_York)");
+    // The stored 09:00 shows in the Time format setting's clock, as other times do.
+    expect(markup).toMatch(/Weekdays at 9:00\sAM \(America\/New_York\)/);
     expect(markup).toContain("Sep 1");
     expect(markup).toContain(">Latest run</h5>");
     expect(markup).toContain(">Failed</span>");

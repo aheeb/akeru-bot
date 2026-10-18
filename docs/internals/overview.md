@@ -81,13 +81,21 @@ reconciles.
 
 [`ProjectionSnapshotQuery.ts`][snapshot] is the persisted read model. Client thread snapshots load
 activity payloads in 25-row primary-key batches and project each batch before the next read. Shell
-summary refresh uses SQL aggregates for latest user-message time, pending approval count, and
-actionable-plan status, plus user-input lifecycle rows only. Provider command metadata paths use
+summary refresh uses SQL aggregates for latest user-message time, the latest message preview (the
+newest settled, readable message, cut to 160 characters), pending approval count, and actionable-plan
+status, plus user-input lifecycle rows only. A settled `thread.message-sent` refreshes the preview
+with one indexed query; streaming deltas leave it alone. Provider command metadata paths use
 thread shells; turn start uses a single-message query. Runtime ingestion uses a joined thread
 context and keyed message, plan, and task-activity lookups instead of hydrating a full thread.
 `upsertMany` exists for projector cursors. Runtime `projectEvent` still commits each projector
 separately because attachment cleanup runs after each projector transaction. Combining those
 commits is shared with checkpoint attachment-transaction work and is not done here.
+
+The decider's in-memory read model is lighter than the persisted one: after a restart its threads
+start without messages, and only messages sent since then are loaded. A command about an older
+message is therefore checked against the message projection before the decider sees it. The
+Normalizer does this for client card answers and reactions. The channel runtime does it for bot
+reactions.
 
 Command and event names live in [`orchestration.ts`][contracts]. Some commands are client
 dispatchable (`thread.create`, `thread.turn.start`, `thread.approval.respond`); others are internal

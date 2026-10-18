@@ -14,7 +14,7 @@ Download the current installer from
 - Linux: x86_64 AppImage
 
 Open the app and follow setup to connect an account and create a bot. You can also connect an account
-later under **Settings > Providers**. The desktop app manages the local server.
+later under **Settings > Accounts**. The desktop app manages the local server.
 
 ## Command-line server
 
@@ -37,7 +37,7 @@ close the terminal.
 
 ## Connect a subscription
 
-Open **Settings > Providers**. Mobile lists these options under **Provider connections**:
+Open **Settings > Accounts** on web, desktop, or iPhone:
 
 | Account         | Supported access                        |
 | --------------- | --------------------------------------- |
@@ -62,7 +62,7 @@ SuperGrok or X Premium+.
 
 ### Connect an API key
 
-Web and desktop use **Settings > Providers**. Mobile uses **Settings > Providers > Provider connections**.
+Use **Settings > Accounts** on web, desktop, or iPhone.
 Select an environment first if you have more than one environment.
 
 ChatGPT, Claude, Grok, Kimi For Coding, and OpenCode Go accept API keys. Select **API key** beside a

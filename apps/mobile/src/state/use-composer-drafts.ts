@@ -18,6 +18,7 @@ import { DraftComposerImageAttachmentSchema } from "../lib/composer-image-schema
 import type { DraftComposerImageAttachment } from "../lib/composerImages";
 import { SerializedAsyncQueue } from "../lib/serialized-async-queue";
 import { appAtomRegistry } from "./atom-registry";
+import { asciiJson, readUtf8Text } from "../lib/utf8File";
 
 const COMPOSER_DRAFTS_SCHEMA_VERSION = 1;
 const COMPOSER_DRAFTS_DIRECTORY = "composer-drafts";
@@ -46,6 +47,14 @@ export interface ComposerDraft {
   readonly runtimeMode?: RuntimeMode;
   readonly interactionMode?: ProviderInteractionMode;
   readonly workspaceSelection?: ComposerDraftWorkspaceSelection;
+  /** The message the next send answers; kept with the draft so it survives a restart. */
+  readonly replyTarget?: ComposerDraftReplyTarget;
+}
+
+export interface ComposerDraftReplyTarget {
+  readonly messageId: string;
+  readonly label: string;
+  readonly text: string;
 }
 
 export interface ComposerDraftContent {
@@ -81,6 +90,9 @@ const ComposerDraftSchema = Schema.Struct({
   runtimeMode: Schema.optional(RuntimeModeSchema),
   interactionMode: Schema.optional(ProviderInteractionModeSchema),
   workspaceSelection: Schema.optional(ComposerDraftWorkspaceSelectionSchema),
+  replyTarget: Schema.optional(
+    Schema.Struct({ messageId: Schema.String, label: Schema.String, text: Schema.String }),
+  ),
 });
 
 const PersistedComposerDraftsSchema = Schema.Struct({
@@ -164,7 +176,8 @@ function isEmptyDraft(draft: ComposerDraft): boolean {
     draft.modelSelection === undefined &&
     draft.runtimeMode === undefined &&
     draft.interactionMode === undefined &&
-    draft.workspaceSelection === undefined
+    draft.workspaceSelection === undefined &&
+    draft.replyTarget === undefined
   );
 }
 
@@ -190,7 +203,7 @@ async function loadPersistedComposerDrafts(): Promise<Record<string, ComposerDra
       return {};
     }
     operation = "read";
-    const raw = await file.text();
+    const raw = await readUtf8Text(file);
     operation = "decode";
     return decodePersistedComposerDrafts(JSON.parse(raw) as unknown);
   } catch (cause) {
@@ -215,7 +228,7 @@ async function writePersistedComposerDrafts(drafts: Record<string, ComposerDraft
       schemaVersion: COMPOSER_DRAFTS_SCHEMA_VERSION,
       drafts: nonEmptyDrafts,
     } as const;
-    const encoded = JSON.stringify(document);
+    const encoded = asciiJson(document);
     operation = "write";
     await writeFileAtomically(file, encoded);
   } catch (cause) {
@@ -446,6 +459,29 @@ export function updateComposerDraftSettings(
       ...normalizeDraft(current[draftKey]),
       ...settings,
     };
+    if (isEmptyDraft(draft)) {
+      const next = { ...current };
+      delete next[draftKey];
+      return next;
+    }
+    return {
+      ...current,
+      [draftKey]: draft,
+    };
+  });
+}
+
+export function setComposerDraftReplyTarget(
+  draftKey: string,
+  replyTarget: ComposerDraftReplyTarget | null,
+): void {
+  updateComposerDrafts((current) => {
+    const existing = current[draftKey];
+    if ((existing?.replyTarget ?? null) === replyTarget) {
+      return current;
+    }
+    const { replyTarget: _previous, ...rest } = normalizeDraft(existing);
+    const draft: ComposerDraft = replyTarget === null ? rest : { ...rest, replyTarget };
     if (isEmptyDraft(draft)) {
       const next = { ...current };
       delete next[draftKey];

@@ -11,9 +11,9 @@
  *
  * @module features/usage/BotUsageRouteScreen
  */
-import { useFocusEffect, useNavigation, type StaticScreenProps } from "@react-navigation/native";
+import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import { BotId, type EnvironmentId } from "@akeru/contracts";
-import { useCallback, useMemo, useRef } from "react";
+import { useMemo } from "react";
 import { Platform, RefreshControl, ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -23,27 +23,13 @@ import { botUsageEnvironment } from "../../state/botUsage";
 import { useEnvironmentQuery } from "../../state/query";
 import { BotUsageDetails } from "./BotUsageDetails";
 import { botUsageView } from "./botUsagePresentation";
+import { useRefreshOnRefocus } from "./useRefreshOnRefocus";
 
 export type BotUsageParams = {
   readonly environmentId: EnvironmentId;
   readonly botId: string;
   readonly botName: string;
 } & Record<string, unknown>;
-
-/**
- * Reads again on every focus after the first. The first focus is the mount,
- * whose own read is already in flight; refreshing on top of it would pay for the
- * same answer twice.
- */
-function useRefreshOnRefocus(identity: string, refresh: () => void) {
-  const focusedIdentity = useRef<string | null>(null);
-  useFocusEffect(
-    useCallback(() => {
-      if (focusedIdentity.current === identity) refresh();
-      focusedIdentity.current = identity;
-    }, [identity, refresh]),
-  );
-}
 
 export function BotUsageRouteScreen({ route }: StaticScreenProps<BotUsageParams>) {
   const navigation = useNavigation();

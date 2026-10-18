@@ -48,6 +48,10 @@ const composerDraftFileMocks = vi.hoisted(() => {
         return document;
       }
 
+      async bytes() {
+        return new TextEncoder().encode(await this.text());
+      }
+
       write(value: string) {
         if (writeError) {
           throw writeError;
@@ -501,5 +505,56 @@ describe("mobile composer drafts", () => {
       "environment-1:saved": DRAFT,
       "environment-1:new": { text: "New edits", attachments: [] },
     });
+  });
+});
+
+describe("persisted reply target", () => {
+  const threadKey = "environment-1:thread-1";
+  const target = { messageId: "message-1", label: "Inbox bot", text: "Lunch at noon?" };
+
+  it("lands the reply target on disk with the draft and reads it back after a restart", async () => {
+    const { getThreadReplyTarget, setThreadReplyTarget } = await import("./thread-reply-target");
+    setThreadReplyTarget(threadKey, target);
+    await flushComposerDrafts();
+    expect(JSON.parse(composerDraftFileMocks.getDocument()).drafts).toEqual({
+      [threadKey]: { text: "", attachments: [], replyTarget: target },
+    });
+
+    // A restart: memory is gone, the file is not.
+    appAtomRegistry.set(composerDraftsAtom, {});
+    resetComposerDraftsLoadState();
+    expect(getThreadReplyTarget(threadKey)).toBeNull();
+    await flushComposerDrafts();
+    expect(getThreadReplyTarget(threadKey)).toEqual(target);
+
+    setThreadReplyTarget(threadKey, null);
+    expect(appAtomRegistry.get(composerDraftsAtom)[threadKey]).toBeUndefined();
+  });
+
+  it("puts an unsent message back without overwriting what was typed since", async () => {
+    const { getThreadReplyTarget, restoreUnsentMessageToDraft } =
+      await import("./thread-reply-target");
+    setComposerDraftText(threadKey, "typed meanwhile");
+    const image = {
+      id: "image-1",
+      type: "image" as const,
+      name: "photo.jpg",
+      mimeType: "image/jpeg",
+      sizeBytes: 3,
+      dataUrl: "data:image/jpeg;base64,AAA",
+      previewUri: "file:///photo.jpg",
+    };
+    restoreUnsentMessageToDraft(threadKey, {
+      text: "the lost message",
+      attachments: [image],
+      replyTarget: target,
+    });
+    await flushComposerDrafts();
+
+    expect(getComposerDraftSnapshot(threadKey)).toMatchObject({
+      text: "typed meanwhile\n\nthe lost message",
+      attachments: [image],
+    });
+    expect(getThreadReplyTarget(threadKey)).toEqual(target);
   });
 });

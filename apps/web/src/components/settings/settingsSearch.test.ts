@@ -20,7 +20,7 @@ const ITEMS: ReadonlyArray<SettingsSearchItem> = [
   },
   {
     id: "providers",
-    title: "Providers",
+    title: "Accounts",
     to: "/settings/providers",
   },
   {
@@ -69,7 +69,7 @@ describe("searchSettings", () => {
   it("matches normalized title substrings", () => {
     expect(searchSettings("  WORD   WRAP  ", ITEMS).map((item) => item.id)).toEqual(["word-wrap"]);
     expect(searchSettings("glass").map((item) => item.id)).toEqual(["setting-glass-opacity"]);
-    expect(searchSettings("local execution")[0]).toMatchObject({
+    expect(searchSettings("permissions")[0]).toMatchObject({
       id: "local-execution",
       to: "/settings/sandbox",
     });
@@ -197,7 +197,7 @@ describe("searchSettings", () => {
   });
 
   it("routes memory controls to Privacy settings", () => {
-    expect(searchSettings("shared project memory")[0]).toMatchObject({
+    expect(searchSettings("shared memory")[0]).toMatchObject({
       id: "memory-shared-project",
       to: "/settings/privacy",
     });

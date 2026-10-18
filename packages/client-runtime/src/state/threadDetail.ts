@@ -13,7 +13,11 @@ import { AsyncResult, Atom } from "effect/unstable/reactivity";
 
 import type { EnvironmentThread, EnvironmentThreadShell } from "./models.ts";
 import { scopeThread } from "./models.ts";
-import { EMPTY_ENVIRONMENT_THREAD_STATE, type EnvironmentThreadState } from "./threadState.ts";
+import {
+  EMPTY_ENVIRONMENT_THREAD_STATE,
+  type EnvironmentThreadState,
+  threadOlderTurnsStatus,
+} from "./threadState.ts";
 import { parseThreadKey, threadKey } from "./entities.ts";
 import { THREAD_STATE_IDLE_TTL_MS } from "./threadRetention.ts";
 
@@ -111,6 +115,15 @@ export function createEnvironmentThreadDetailAtoms<E>(
     ),
   );
 
+  // A primitive, so streaming deltas that leave the page untouched do not
+  // re-render the "load earlier messages" control.
+  const threadOlderTurnsAtomFamily = Atom.family((key: string) =>
+    Atom.make((get) => threadOlderTurnsStatus(get(threadStateValueAtomFamily(key)))).pipe(
+      Atom.setIdleTTL(THREAD_STATE_IDLE_TTL_MS),
+      Atom.withLabel(`environment-thread-older-turns:${key}`),
+    ),
+  );
+
   const threadErrorAtomFamily = Atom.family((key: string) =>
     Atom.make((get) => Option.getOrNull(get(threadStateValueAtomFamily(key)).error)).pipe(
       Atom.setIdleTTL(THREAD_STATE_IDLE_TTL_MS),
@@ -181,6 +194,7 @@ export function createEnvironmentThreadDetailAtoms<E>(
     detailAtom: (ref: ScopedThreadRef) => threadDetailAtomFamily(threadKey(ref)),
     statusAtom: (ref: ScopedThreadRef) => threadStatusAtomFamily(threadKey(ref)),
     errorAtom: (ref: ScopedThreadRef) => threadErrorAtomFamily(threadKey(ref)),
+    olderTurnsAtom: (ref: ScopedThreadRef) => threadOlderTurnsAtomFamily(threadKey(ref)),
     messagesAtom: (ref: ScopedThreadRef) => threadMessagesAtomFamily(threadKey(ref)),
     activitiesAtom: (ref: ScopedThreadRef) => threadActivitiesAtomFamily(threadKey(ref)),
     proposedPlansAtom: (ref: ScopedThreadRef) => threadProposedPlansAtomFamily(threadKey(ref)),

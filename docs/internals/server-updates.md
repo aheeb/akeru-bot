@@ -86,9 +86,25 @@ recorded reason. Older servers without an ID retain version-only reconnect behav
 Turn intent is durable before provider dispatch. On startup, the provider command reactor subscribes
 to new events first and then replays unresolved `thread.turn-start-requested` and
 `thread.turn-resume-requested` events, deduplicating replay against live delivery. If the persisted
-session says a turn was running but its in-memory controller session disappeared, Akeru expires stale
-approval and user-input requests and continues from the durable conversation state. It does not replay
-the original prompt, because that could repeat an external mutation.
+session says a turn was running but its in-memory controller session disappeared, Akeru expires every
+open approval and user-input request with a `*.resolved` activity (`outcome: "interrupted"`, detail
+"This request expired when Akeru restarted. Ask again."). That clears the request from the client
+cards and from `hasPendingApprovals` / `hasPendingUserInput`.
+
+What happens to the turn depends on whether it was waiting on the user:
+
+- **Waiting on a request of the running turn.** The request cannot be answered after a restart.
+  Mastra keeps tool approvals, `suspend()` questions, and the routine review waiter in process memory,
+  and so do the legacy adapters' CLI callbacks. Startup recovery therefore ends the turn instead of
+  continuing it. It posts one assistant reply with the expiry text and sets the session to
+  `interrupted`, the same state a stopped turn leaves (web also offers Resume for it). The bot is
+  not asked to start over, so it does not redo earlier work or reopen an earlier card. This reply is not a push: the push tracker only reports
+  turns it saw running in this process, and no new request is opened.
+- **Still working, or only an earlier turn left a request open.** Akeru continues from the durable
+  conversation state. It does not replay the original prompt, because that could repeat an external
+  mutation.
+
+Expired requests are resolved, so a later restart finds nothing to expire and posts nothing again.
 
 If automatic recovery fails, the session stays in a recoverable error state. Web and mobile show a
 Resume action that persists `thread.turn-resume-requested`; the continuation is not inserted as a

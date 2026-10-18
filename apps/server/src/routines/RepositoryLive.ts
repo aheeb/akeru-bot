@@ -1,4 +1,11 @@
-import { BotId, McpServerId, ProjectId, ThreadId } from "@akeru/contracts";
+import {
+  BotId,
+  McpServerId,
+  ProjectId,
+  RoutineOrigin,
+  RoutineRunEvent,
+  ThreadId,
+} from "@akeru/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
@@ -7,6 +14,12 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { toPersistenceSqlError } from "../persistence/Errors.ts";
 import { RoutineRepository, type RoutineClaim, type RoutineRepositoryShape } from "./Repository.ts";
 import type { Routine, RoutineRun } from "./types.ts";
+
+/** Lenient like the other row fields: stored results are trusted, not revalidated. */
+const RoutineRunResultRow = Schema.Struct({
+  summary: Schema.String,
+  postedMessageIds: Schema.optional(Schema.Array(Schema.String)),
+});
 
 const RoutineRow = Schema.Struct({
   id: Schema.String,
@@ -35,6 +48,27 @@ const RoutineRow = Schema.Struct({
         ),
         time: Schema.String,
       }),
+      Schema.Struct({
+        kind: Schema.Literal("once"),
+        date: Schema.String,
+        time: Schema.String,
+      }),
+      Schema.Struct({
+        kind: Schema.Literal("interval"),
+        everyMinutes: Schema.Number,
+        time: Schema.String,
+        until: Schema.optional(Schema.String),
+      }),
+      Schema.Struct({ kind: Schema.Literal("webhook") }),
+      Schema.Struct({
+        kind: Schema.Literal("email"),
+        mailboxId: Schema.String,
+        match: Schema.Struct({
+          to: Schema.optional(Schema.String),
+          from: Schema.optional(Schema.String),
+          subjectContains: Schema.optional(Schema.String),
+        }),
+      }),
     ]),
   ),
   timezone: Schema.String,
@@ -57,20 +91,21 @@ const RoutineRow = Schema.Struct({
   ]),
   nextRunAt: Schema.NullOr(Schema.String),
   lastRunAt: Schema.NullOr(Schema.String),
-  latestResult: Schema.NullOr(Schema.fromJsonString(Schema.Struct({ summary: Schema.String }))),
+  latestResult: Schema.NullOr(Schema.fromJsonString(RoutineRunResultRow)),
   latestFailure: Schema.NullOr(
     Schema.fromJsonString(Schema.Struct({ kind: Schema.String, message: Schema.String })),
   ),
   createdAt: Schema.String,
   updatedAt: Schema.String,
   deletedAt: Schema.NullOr(Schema.String),
+  origin: RoutineOrigin,
 });
 
 const RoutineRunRow = Schema.Struct({
   id: Schema.String,
   routineId: Schema.String,
   procedureVersion: Schema.Number,
-  trigger: Schema.Literals(["dry-run", "manual", "scheduled", "missed"]),
+  trigger: Schema.Literals(["dry-run", "manual", "scheduled", "missed", "webhook", "email"]),
   scheduledFor: Schema.NullOr(Schema.String),
   status: Schema.Literals([
     "queued",
@@ -82,7 +117,7 @@ const RoutineRunRow = Schema.Struct({
     "blocked",
   ]),
   threadRef: Schema.NullOr(ThreadId),
-  result: Schema.NullOr(Schema.fromJsonString(Schema.Struct({ summary: Schema.String }))),
+  result: Schema.NullOr(Schema.fromJsonString(RoutineRunResultRow)),
   failure: Schema.NullOr(
     Schema.fromJsonString(Schema.Struct({ kind: Schema.String, message: Schema.String })),
   ),
@@ -91,6 +126,7 @@ const RoutineRunRow = Schema.Struct({
   completedAt: Schema.NullOr(Schema.String),
   createdAt: Schema.String,
   updatedAt: Schema.String,
+  event: Schema.NullOr(Schema.fromJsonString(RoutineRunEvent)),
 });
 
 const SkillAssignmentRow = Schema.Struct({
@@ -104,7 +140,16 @@ const SkillAssignmentRow = Schema.Struct({
 });
 
 const decodeRoutine = Schema.decodeUnknownSync(RoutineRow);
-const decodeRun = Schema.decodeUnknownSync(RoutineRunRow);
+const decodeRunRow = Schema.decodeUnknownSync(RoutineRunRow);
+/** Only webhook and email runs carry the event that started them. */
+const decodeRun = (row: unknown): RoutineRun => {
+  const { event, ...run } = decodeRunRow(row);
+  return (
+    run.trigger === "webhook" || run.trigger === "email"
+      ? { ...run, event: event ?? { count: 1 } }
+      : run
+  ) as RoutineRun;
+};
 const decodeSkillAssignment = Schema.decodeUnknownSync(SkillAssignmentRow);
 
 const make = Effect.gen(function* () {
@@ -123,7 +168,8 @@ const make = Effect.gen(function* () {
             enabled, lifecycle,
             next_run_at AS "nextRunAt", last_run_at AS "lastRunAt",
             latest_result_json AS "latestResult", latest_failure_json AS "latestFailure",
-            created_at AS "createdAt", updated_at AS "updatedAt", deleted_at AS "deletedAt"
+            created_at AS "createdAt", updated_at AS "updatedAt", deleted_at AS "deletedAt",
+            origin
           FROM projection_routines ORDER BY created_at, routine_id
         `
       : sql<Record<string, unknown>>`
@@ -137,7 +183,8 @@ const make = Effect.gen(function* () {
             enabled, lifecycle,
             next_run_at AS "nextRunAt", last_run_at AS "lastRunAt",
             latest_result_json AS "latestResult", latest_failure_json AS "latestFailure",
-            created_at AS "createdAt", updated_at AS "updatedAt", deleted_at AS "deletedAt"
+            created_at AS "createdAt", updated_at AS "updatedAt", deleted_at AS "deletedAt",
+            origin
           FROM projection_routines WHERE routine_id = ${parameter}
         `;
 
@@ -171,12 +218,12 @@ const make = Effect.gen(function* () {
         trigger, scheduled_for AS "scheduledFor", status, thread_ref AS "threadRef",
         result_json AS result, failure_json AS failure, usage_ref AS "usageRef",
         started_at AS "startedAt", completed_at AS "completedAt", created_at AS "createdAt",
-        updated_at AS "updatedAt"
+        updated_at AS "updatedAt", event_json AS event
       FROM projection_routine_runs
       WHERE routine_id = ${routineId}
       ORDER BY scheduled_for DESC, run_id DESC
     `.pipe(
-      Effect.map((rows) => rows.map((row) => decodeRun(row) as RoutineRun)),
+      Effect.map((rows) => rows.map((row) => decodeRun(row))),
       Effect.mapError(toPersistenceSqlError("RoutineRepository.listRuns")),
     );
 
@@ -187,10 +234,11 @@ const make = Effect.gen(function* () {
         run.scheduled_for AS "scheduledFor", run.status, run.thread_ref AS "threadRef",
         run.result_json AS result, run.failure_json AS failure, run.usage_ref AS "usageRef",
         run.started_at AS "startedAt", run.completed_at AS "completedAt",
-        run.created_at AS "createdAt", run.updated_at AS "updatedAt"
+        run.created_at AS "createdAt", run.updated_at AS "updatedAt", run.event_json AS event
       FROM projection_routine_runs AS run
       JOIN projection_routines AS routine ON routine.routine_id = run.routine_id
       WHERE routine.target_thread_id = ${threadId}
+        AND routine.origin = 'user'
         AND (${beforeRunId ?? null} IS NULL OR
           (run.created_at, run.run_id) < (
             SELECT previous.created_at, previous.run_id
@@ -201,7 +249,7 @@ const make = Effect.gen(function* () {
       LIMIT 101
     `.pipe(
       Effect.map((rows) => {
-        const runs = rows.slice(0, 100).map((row) => decodeRun(row) as RoutineRun);
+        const runs = rows.slice(0, 100).map((row) => decodeRun(row));
         return { runs, nextCursor: rows.length > 100 ? (runs[99]?.id ?? null) : null };
       }),
       Effect.mapError(toPersistenceSqlError("RoutineRepository.listThreadRuns")),
@@ -212,7 +260,7 @@ const make = Effect.gen(function* () {
       trigger, scheduled_for AS "scheduledFor", status, thread_ref AS "threadRef",
       result_json AS result, failure_json AS failure, usage_ref AS "usageRef",
       started_at AS "startedAt", completed_at AS "completedAt", created_at AS "createdAt",
-      updated_at AS "updatedAt"
+      updated_at AS "updatedAt", event_json AS event
     FROM projection_routine_runs
     WHERE run_id IN (
       SELECT run_id FROM (
@@ -225,7 +273,7 @@ const make = Effect.gen(function* () {
     )
     ORDER BY created_at, run_id
   `.pipe(
-    Effect.map((rows) => rows.map((row) => decodeRun(row) as RoutineRun)),
+    Effect.map((rows) => rows.map((row) => decodeRun(row))),
     Effect.mapError(toPersistenceSqlError("RoutineRepository.listAllRuns")),
   );
 
@@ -238,7 +286,7 @@ const make = Effect.gen(function* () {
           trigger, scheduled_for AS "scheduledFor", status, thread_ref AS "threadRef",
           result_json AS result, failure_json AS failure, usage_ref AS "usageRef",
           started_at AS "startedAt", completed_at AS "completedAt", created_at AS "createdAt",
-          updated_at AS "updatedAt"
+          updated_at AS "updatedAt", event_json AS event
         FROM projection_routine_runs
         WHERE thread_ref = ${threadRef}
           AND status IN ('queued', 'running', 'waiting-for-approval')
@@ -251,8 +299,22 @@ const make = Effect.gen(function* () {
           )
         ORDER BY updated_at DESC LIMIT 1
       `.pipe(
-      Effect.map((rows) => (rows[0] === undefined ? null : (decodeRun(rows[0]) as RoutineRun))),
+      Effect.map((rows) => (rows[0] === undefined ? null : decodeRun(rows[0]))),
       Effect.mapError(toPersistenceSqlError("RoutineRepository.getActiveRunByThreadRef")),
+    );
+
+  const countQuietRunsSince: RoutineRepositoryShape["countQuietRunsSince"] = (botId, since) =>
+    sql<{ readonly count: number }>`
+      SELECT COUNT(*) AS count
+      FROM routine_run_claims AS claims
+      JOIN projection_routines AS routine ON routine.routine_id = claims.routine_id
+      WHERE routine.bot_id = ${botId}
+        AND routine.origin <> 'user'
+        AND claims.claimed_at >= ${since}
+        AND claims.status <> 'blocked'
+    `.pipe(
+      Effect.map((rows) => rows[0]?.count ?? 0),
+      Effect.mapError(toPersistenceSqlError("RoutineRepository.countQuietRunsSince")),
     );
 
   const listSkillAssignments: RoutineRepositoryShape["listSkillAssignments"] = sql<
@@ -310,7 +372,7 @@ const make = Effect.gen(function* () {
   const listRecoverable: RoutineRepositoryShape["listRecoverable"] = sql<{
     readonly runId: string;
     readonly routineId: string;
-    readonly trigger: "dry-run" | "manual" | "scheduled" | "missed";
+    readonly trigger: RoutineClaim["trigger"];
     readonly scheduledFor: string | null;
     readonly claimedAt: string;
     readonly status: "claimed" | "dispatched";
@@ -326,12 +388,28 @@ const make = Effect.gen(function* () {
       | "stopped"
       | null;
     readonly sessionUpdatedAt: string | null;
+    readonly sessionLastError: string | null;
+    readonly absorbedAt: string | null;
   }>`
     SELECT run_id AS "runId", routine_id AS "routineId", trigger,
       scheduled_for AS "scheduledFor", claimed_at AS "claimedAt", claims.status,
       claims.thread_id AS "threadRef", turns.state AS "terminalState",
       turns.completed_at AS "terminalAt", sessions.status AS "sessionState",
-      sessions.updated_at AS "sessionUpdatedAt"
+      sessions.updated_at AS "sessionUpdatedAt", sessions.last_error AS "sessionLastError",
+      (
+        SELECT MIN(later.completed_at) FROM projection_turns AS later
+        JOIN projection_thread_messages AS message
+          ON message.thread_id = claims.thread_id
+          AND message.message_id = 'routine:' || claims.run_id || ':message'
+        WHERE later.thread_id = claims.thread_id
+          AND later.requested_at >= message.created_at
+          AND later.state IN ('completed', 'error', 'interrupted')
+          AND NOT EXISTS (
+            SELECT 1 FROM projection_turns AS own
+            WHERE own.thread_id = claims.thread_id
+              AND own.pending_message_id = 'routine:' || claims.run_id || ':message'
+          )
+      ) AS "absorbedAt"
     FROM routine_run_claims AS claims
     LEFT JOIN projection_turns AS turns ON turns.row_id = (
       SELECT MAX(candidate.row_id) FROM projection_turns AS candidate
@@ -355,6 +433,7 @@ const make = Effect.gen(function* () {
     listThreadRuns,
     listAllRuns,
     getActiveRunByThreadRef,
+    countQuietRunsSince,
     listSkillAssignments,
     claim,
     markDispatched,

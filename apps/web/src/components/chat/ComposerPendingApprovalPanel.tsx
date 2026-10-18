@@ -1,4 +1,6 @@
-import { ClockIcon } from "lucide-react";
+import { routineApprovalSummary, routineIntervalLabel } from "@akeru/client-runtime/routines";
+import { approvalDetails, approvalHeadline } from "@akeru/client-runtime/approval-presentation";
+import { ChevronDownIcon, ClockIcon } from "lucide-react";
 import { memo } from "react";
 import { createTranslator } from "@akeru/client-runtime/i18n";
 import { AKERU_CREATE_ROUTINE_TOOL_NAME, AKERU_PRODUCT_FEEDBACK_TOOL_NAME } from "@akeru/contracts";
@@ -13,6 +15,8 @@ const englishTranslator = createTranslator("en");
 
 interface ComposerPendingApprovalPanelProps {
   approval: PendingApproval;
+  /** The bot asking, so the heading reads "Ada wants to send a message". */
+  botName?: string | null;
   pendingCount: number;
   className?: string;
   hideLabel?: boolean;
@@ -54,6 +58,15 @@ function stringList(value: unknown): ReadonlyArray<string> {
 
 function capitalize(value: string) {
   return `${value.slice(0, 1).toUpperCase()}${value.slice(1)}`;
+}
+
+/** An update review carries the routine it changes; a new routine has no id yet. */
+export function isRoutineChange(args: unknown): boolean {
+  return (
+    typeof args === "object" &&
+    args !== null &&
+    typeof (args as Record<string, unknown>).routineId === "string"
+  );
 }
 
 function routineInstructions(instructions: string | null, schedule: unknown): string | null {
@@ -119,10 +132,28 @@ function commandSignalLabel(signal: string, t: Translate): string {
 function routineScheduleText(schedule: unknown, t: Translate, locale: string): string | null {
   if (!schedule || typeof schedule !== "object") return null;
   const record = schedule as Record<string, unknown>;
+  // Trigger routines have no time: they run on a webhook call or a matching email.
+  if (isTriggerSchedule(record)) return routineApprovalSummary({ schedule }, t).schedule;
   const time = stringField(record, "time");
   if (!time) return null;
+  if (record.kind === "once") {
+    const date = stringField(record, "date");
+    const match = date ? /^(\d{4})-(\d{2})-(\d{2})$/.exec(date) : null;
+    if (!match) return null;
+    const day = new Intl.DateTimeFormat(locale, { month: "long", day: "numeric" }).format(
+      new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3])),
+    );
+    return t("Once {date} at {time}", { date: day, time });
+  }
   if (record.kind === "daily") return t("Every day at {time}", { time });
   if (record.kind === "weekdays") return t("Weekdays at {time}", { time });
+  if (record.kind === "interval" && typeof record.everyMinutes === "number") {
+    const interval = routineIntervalLabel(record.everyMinutes, t);
+    const until = stringField(record, "until");
+    return until
+      ? t("{interval}, {time} – {until}", { interval, time, until })
+      : t("{interval} from {time}", { interval, time });
+  }
   if (record.kind === "weekly") {
     const days = stringList(record.weekdays).map((day) => weekdayLabel(day, t));
     if (days.length === 0) return null;
@@ -130,6 +161,12 @@ function routineScheduleText(schedule: unknown, t: Translate, locale: string): s
     return t("Every {days} at {time}", { days: dayList, time });
   }
   return null;
+}
+
+function isTriggerSchedule(schedule: unknown): boolean {
+  if (!schedule || typeof schedule !== "object") return false;
+  const kind = (schedule as Record<string, unknown>).kind;
+  return kind === "webhook" || kind === "email";
 }
 
 export function routineProposalDetails(
@@ -143,7 +180,8 @@ export function routineProposalDetails(
     name: stringField(record, "name"),
     instructions: routineInstructions(stringField(record, "instructions"), record.schedule),
     schedule: routineScheduleText(record.schedule, t, locale),
-    timezone: stringField(record, "timezone"),
+    // A timezone says nothing about a routine that runs on an outside event.
+    timezone: isTriggerSchedule(record.schedule) ? null : stringField(record, "timezone"),
     uses: [...stringList(record.skillNames), ...stringList(record.connectorNames)],
   };
   return details.name || details.instructions || details.schedule ? details : null;
@@ -172,7 +210,9 @@ function RoutineProposal({
     >
       {!hideLabel ? (
         <div className="flex min-w-0 items-center gap-2">
-          <span className="text-xs font-medium text-foreground">{t("Review routine")}</span>
+          <span className="text-xs font-medium text-foreground">
+            {isRoutineChange(args) ? t("Review routine changes") : t("Review routine")}
+          </span>
           {pendingCount > 1 ? (
             <span className="ml-auto text-[10px] text-muted-foreground tabular-nums">
               1/{pendingCount}
@@ -229,54 +269,24 @@ function RoutineProposal({
 
 export const ComposerPendingApprovalPanel = memo(function ComposerPendingApprovalPanel({
   approval,
+  botName,
   pendingCount,
   className,
   hideLabel = false,
 }: ComposerPendingApprovalPanelProps) {
-  const { t, plural } = useI18n();
+  const { t } = useI18n();
   const isProductFeedback = approval.toolName === AKERU_PRODUCT_FEEDBACK_TOOL_NAME;
   const isRoutine = approval.toolName === AKERU_CREATE_ROUTINE_TOOL_NAME;
-  const fallbackLabel = isRoutine
+  // The heading says what the bot wants in plain words; the raw command, path,
+  // or arguments stay folded behind "Details".
+  const label = isRoutine
     ? t("Routine approval")
     : isProductFeedback
-      ? t("Product feedback approval")
-      : approval.requestKind === "mcp-elicitation"
-        ? t("App access approval")
-        : approval.requestKind === "command"
-          ? t("Command approval")
-          : approval.requestKind === "file-read"
-            ? t("File read approval")
-            : t("File change approval");
-  const detailAriaLabel = isRoutine
-    ? t("Routine details")
-    : isProductFeedback
-      ? t("Product feedback draft")
-      : approval.requestKind === "mcp-elicitation"
-        ? t("App access request")
-        : approval.requestKind === "command"
-          ? t("Command")
-          : approval.requestKind === "file-read"
-            ? t("File to read")
-            : t("File change");
-  const argsCommand =
-    approval.requestKind === "command" &&
-    approval.args &&
-    typeof approval.args === "object" &&
-    "command" in approval.args &&
-    typeof approval.args.command === "string"
-      ? approval.args.command
-      : null;
-  const command =
-    approval.requestKind === "command"
-      ? (argsCommand ?? (approval.detail?.trim() ? approval.detail : fallbackLabel))
-      : null;
-  const detail = command ?? approval.detail ?? fallbackLabel;
+      ? t("Review product feedback")
+      : approvalHeadline(approval, botName, t);
+  const detail = approvalDetails(approval);
+  const command = approval.requestKind === "command" ? detail : null;
   const details = command ? describeCommandApproval(command, approval.args) : null;
-  const firstLine = detail.split("\n", 1)[0] ?? detail;
-  const detailLineCount = detail.split("\n").length;
-  // Only hide detail behind a disclosure when there is more than one screenful
-  // of it. A one-line path behind "Expand" wastes a click.
-  const detailFitsInline = detailLineCount <= 4 && detail.length <= 400;
 
   if (isRoutine) {
     return (
@@ -284,7 +294,7 @@ export const ComposerPendingApprovalPanel = memo(function ComposerPendingApprova
         args={approval.args}
         className={className}
         hideLabel={hideLabel}
-        label={fallbackLabel}
+        label={label}
         pendingCount={pendingCount}
       />
     );
@@ -292,18 +302,13 @@ export const ComposerPendingApprovalPanel = memo(function ComposerPendingApprova
 
   return (
     <div
-      aria-label={fallbackLabel}
+      aria-label={label}
       className={cn("flex min-w-0 flex-1 flex-col gap-1.5", className)}
       role="group"
     >
       {!hideLabel ? (
         <div className="flex w-full min-w-0 items-center gap-2">
-          <span className="text-xs font-medium text-foreground">{fallbackLabel}</span>
-          {approval.appName ? (
-            <span className="max-w-32 shrink truncate text-[11px] text-muted-foreground">
-              {approval.appName}
-            </span>
-          ) : null}
+          <span className="text-xs font-medium text-foreground">{label}</span>
           {pendingCount > 1 ? (
             <span className="ml-auto shrink-0 text-[10px] font-medium text-muted-foreground tabular-nums">
               1/{pendingCount}
@@ -311,85 +316,56 @@ export const ComposerPendingApprovalPanel = memo(function ComposerPendingApprova
           ) : null}
         </div>
       ) : null}
-      {command ? (
-        <>
-          <div
-            aria-label={detailAriaLabel}
-            className={cn("flex min-w-0 items-start gap-2", DETAIL_SURFACE_CLASS_NAME)}
-            role="region"
-          >
-            <CommandGlyph />
-            <code
-              className="block max-h-28 min-w-0 flex-1 overflow-auto whitespace-pre-wrap break-words font-mono text-xs leading-5 text-foreground/90 [scrollbar-width:thin] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70 [&::-webkit-scrollbar]:h-1.5"
-              data-approval-detail="complete"
-              tabIndex={0}
+      {details && details.signals.length > 0 ? (
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5 px-0.5">
+          {details.signals.map((signal) => (
+            <span
+              className="rounded-full border border-border/60 bg-muted/50 px-2 py-0.5 text-[10px] font-medium text-muted-foreground"
+              key={signal}
             >
-              {command}
-            </code>
-          </div>
-          {details && (details.signals.length > 0 || details.workingDirectory || details.reason) ? (
-            <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 px-0.5">
-              {details.signals.map((signal) => (
-                <span
-                  className="rounded-full border border-border/60 bg-muted/50 px-2 py-0.5 text-[10px] font-medium text-muted-foreground"
-                  key={signal}
-                >
-                  {commandSignalLabel(signal, t)}
-                </span>
-              ))}
-              {details.workingDirectory ? (
-                <span className="min-w-0 truncate font-mono text-[11px] text-muted-foreground">
-                  {details.workingDirectory}
-                </span>
-              ) : null}
-              {details.reason ? (
-                <span className="min-w-0 truncate text-[11px] text-muted-foreground">
-                  {details.reason}
-                </span>
-              ) : null}
-            </div>
-          ) : null}
-        </>
-      ) : detailFitsInline ? (
-        <div className={cn("flex min-w-0 flex-col", DETAIL_SURFACE_CLASS_NAME)}>
-          <code
-            aria-label={detailAriaLabel}
-            className="block min-w-0 whitespace-pre-wrap break-words font-mono text-xs leading-5 text-foreground/90"
-            data-approval-detail="complete"
-          >
-            {detail}
-          </code>
+              {commandSignalLabel(signal, t)}
+            </span>
+          ))}
         </div>
-      ) : (
+      ) : null}
+      {detail ? (
         <details className="group w-full min-w-0">
-          <summary
-            className={cn(
-              "flex cursor-pointer list-none items-center gap-2 marker:content-none",
-              DETAIL_SURFACE_CLASS_NAME,
-            )}
-          >
-            <code className="min-w-0 flex-1 truncate font-mono text-xs text-foreground/90">
-              {firstLine}
-            </code>
-            <span className="shrink-0 text-[11px] text-muted-foreground group-open:hidden">
-              {plural(detailLineCount, { one: "{count} line", other: "{count} lines" })}
-            </span>
-            <span className="hidden shrink-0 text-[11px] text-muted-foreground group-open:inline">
-              {t("Collapse")}
-            </span>
+          <summary className="flex w-fit cursor-pointer list-none items-center gap-1 text-[11px] font-medium text-muted-foreground marker:content-none hover:text-foreground">
+            {t("Details")}
+            <ChevronDownIcon
+              aria-hidden="true"
+              className="size-3 transition-transform group-open:rotate-180"
+            />
           </summary>
-          <div className="mt-1.5 flex min-w-0 flex-col gap-2 rounded-lg border border-border/50 bg-muted/30 px-3 py-2.5">
-            <code
-              aria-label={detailAriaLabel}
-              className="block max-h-40 overflow-auto whitespace-pre-wrap font-mono text-xs leading-5 text-foreground/90 [scrollbar-width:thin] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70 [&::-webkit-scrollbar]:h-1.5"
-              data-approval-detail="complete"
-              tabIndex={0}
-            >
-              {detail}
-            </code>
+          <div className={cn("mt-1.5 flex min-w-0 flex-col gap-2", DETAIL_SURFACE_CLASS_NAME)}>
+            <div className="flex min-w-0 items-start gap-2">
+              {command ? <CommandGlyph /> : null}
+              <code
+                aria-label={t("Details")}
+                className="block max-h-40 min-w-0 flex-1 overflow-auto whitespace-pre-wrap break-words font-mono text-xs leading-5 text-foreground/90 [scrollbar-width:thin] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70 [&::-webkit-scrollbar]:h-1.5"
+                data-approval-detail="complete"
+                tabIndex={0}
+              >
+                {detail}
+              </code>
+            </div>
+            {details?.workingDirectory || details?.reason ? (
+              <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+                {details.workingDirectory ? (
+                  <span className="min-w-0 truncate font-mono text-[11px] text-muted-foreground">
+                    {details.workingDirectory}
+                  </span>
+                ) : null}
+                {details.reason ? (
+                  <span className="min-w-0 truncate text-[11px] text-muted-foreground">
+                    {details.reason}
+                  </span>
+                ) : null}
+              </div>
+            ) : null}
           </div>
         </details>
-      )}
+      ) : null}
     </div>
   );
 });

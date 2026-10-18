@@ -22,11 +22,13 @@ const NO_ENVIRONMENT = EnvironmentId.make("none");
 
 /**
  * Binds a mobile composer to its environment's `voice.transcribe`, voice capability, and connection.
- * Mobile has no voice call, so dictation never has to yield the microphone to one.
+ * Dictation yields the microphone to the chat's voice chat while one runs.
  */
 export function useEnvironmentComposerDictation(input: {
   readonly environmentId: EnvironmentId | null;
   readonly connected: boolean;
+  /** A voice chat holds the microphone, so dictation waits for it to end. */
+  readonly callActive?: boolean;
   readonly threadId: string;
   readonly draftId: string;
   readonly generation: number;
@@ -67,7 +69,7 @@ export function useEnvironmentComposerDictation(input: {
   const { errorMessage, ...dictation } = useComposerDictation({
     identity,
     connected: environmentId !== null && input.connected,
-    callActive: false,
+    callActive: input.callActive ?? false,
     transcribe,
     transcription: dictationTranscriptionCapability({
       voice: settings.voice,

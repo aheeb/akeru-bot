@@ -50,6 +50,13 @@ import {
   issueHeadlessServeAccessInfo,
 } from "./startupAccess.ts";
 import { RoutineRuntime } from "./routines/Runtime.ts";
+import { RoutineTriggers } from "./routines/RoutineTriggers.ts";
+import { ProactiveCheckIns } from "./routines/ProactiveCheckIns.ts";
+import { PushNotifications } from "./push/PushNotifications.ts";
+import {
+  DELEGATION_RESTART_FAILURE_MESSAGE,
+  ORPHANED_PROVIDER_SESSION_ERROR,
+} from "./serverRestartMessages.ts";
 
 export class ServerRuntimeStartupError extends Schema.TaggedErrorClass<ServerRuntimeStartupError>()(
   "ServerRuntimeStartupError",
@@ -276,9 +283,6 @@ const runStartupPhase = <A, E, R>(phase: string, effect: Effect.Effect<A, E, R>)
     Effect.withSpan(`server.startup.${phase}`),
   );
 
-const ORPHANED_PROVIDER_SESSION_ERROR =
-  "Provider session did not survive a server restart. Send a new message to continue.";
-
 export const reconcileProviderSessions = Effect.gen(function* () {
   const crypto = yield* Crypto.Crypto;
   const directory = yield* ProviderSessionDirectory.ProviderSessionDirectory;
@@ -359,7 +363,7 @@ export const reconcileProviderSessions = Effect.gen(function* () {
   ),
 );
 
-export const DELEGATION_RESTART_FAILURE_MESSAGE = "The server restarted before this work finished.";
+export { DELEGATION_RESTART_FAILURE_MESSAGE };
 
 /**
  * Fails bot work that was queued or running when the server last stopped. Its completion watch
@@ -524,6 +528,18 @@ export const make = (options?: StartupOptions) =>
           const routineRuntime = yield* Effect.serviceOption(RoutineRuntime);
           if (Option.isSome(routineRuntime)) {
             yield* routineRuntime.value.start.pipe(Scope.provide(reactorScope));
+          }
+          const routineTriggers = yield* Effect.serviceOption(RoutineTriggers);
+          if (Option.isSome(routineTriggers)) {
+            yield* routineTriggers.value.start.pipe(Scope.provide(reactorScope));
+          }
+          const proactiveCheckIns = yield* Effect.serviceOption(ProactiveCheckIns);
+          if (Option.isSome(proactiveCheckIns)) {
+            yield* proactiveCheckIns.value.start.pipe(Scope.provide(reactorScope));
+          }
+          const pushNotifications = yield* Effect.serviceOption(PushNotifications);
+          if (Option.isSome(pushNotifications)) {
+            yield* pushNotifications.value.start.pipe(Scope.provide(reactorScope));
           }
         }),
       );

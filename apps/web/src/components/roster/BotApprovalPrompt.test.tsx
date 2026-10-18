@@ -16,12 +16,13 @@ describe("BotApprovalPrompt", () => {
           requestId: ApprovalRequestId.make("send-call"),
           requestKind: "command",
           createdAt: "2026-08-27T00:00:00.000Z",
-          detail: "Allow gmail_send_message?",
+          args: { command: "git push" },
           options: [
             { decision: "decline", label: "Decline" },
             { decision: "accept", label: "Allow" },
           ],
         }}
+        botName="Ada"
         pendingCount={1}
         responding
         error="Could not answer approval."
@@ -30,7 +31,10 @@ describe("BotApprovalPrompt", () => {
     );
 
     expect(markup).toContain('data-testid="bot-approval-prompt"');
-    expect(markup).toContain("Run this command?");
+    // The heading says what the bot wants; the command waits behind Details.
+    expect(markup).toContain("Ada wants to run something on your computer");
+    expect(markup).not.toContain("Run this command?");
+    expect(markup).toContain("Details");
     expect(markup).toContain("Runs once");
     expect(markup).toContain("Allow once");
     expect(markup).toContain("Never");
@@ -107,6 +111,35 @@ describe("BotApprovalPrompt", () => {
     expect(markup).toContain("Send one random positive quote.");
     expect(markup).not.toContain("New routine");
     expect(markup).not.toContain("bg-primary");
+  });
+
+  it("titles a connector send by its action, not as a command", () => {
+    const markup = renderToStaticMarkup(
+      <BotApprovalPrompt
+        approval={{
+          requestId: ApprovalRequestId.make("gmail-send"),
+          requestKind: "tool",
+          action: "send",
+          toolName: "gmail_send_message",
+          appName: "Gmail",
+          createdAt: "2026-10-17T00:00:00.000Z",
+          args: { to: "ada@example.com" },
+          options: [
+            { decision: "decline", label: "Decline" },
+            { decision: "accept", label: "Approve" },
+          ],
+        }}
+        botName="Ada"
+        pendingCount={1}
+        responding={false}
+        error={null}
+        onRespond={vi.fn()}
+      />,
+    );
+
+    expect(markup).toContain("Ada wants to send a message");
+    expect(markup).toContain("Gmail");
+    expect(markup).not.toContain("Run this command?");
   });
 
   it.each([

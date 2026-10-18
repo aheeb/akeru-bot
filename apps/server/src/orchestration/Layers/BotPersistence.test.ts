@@ -208,6 +208,7 @@ it.layer(TestLayer)("bot persistence", (it) => {
         imageProvider: "chatgpt",
         personalityTone: 50,
         voiceEnabled: true,
+        proactivity: { level: "light", timezone: null },
         channelBindings: [],
         groupId: null,
         archivedAt: null,

@@ -1,8 +1,4 @@
-import type {
-  AkeruDelegationAccessGrant,
-  AkeruDelegationRecord,
-  AkeruDelegationState,
-} from "@akeru/contracts";
+import type { AkeruDelegationRecord, AkeruDelegationState } from "@akeru/contracts";
 import { presentDelegation } from "@akeru/client-runtime/delegation-presentation";
 import { scopeThreadRef } from "@akeru/client-runtime/environment";
 import type { MessageKey, TranslationParams } from "@akeru/client-runtime/i18n";
@@ -28,19 +24,6 @@ import type { Bot } from "./types";
 
 type Translate = (key: MessageKey, params?: TranslationParams) => string;
 
-function runtimeModeLabel(mode: AkeruDelegationAccessGrant["runtimeMode"], t: Translate): string {
-  switch (mode) {
-    case "approval-required":
-      return t("approval required");
-    case "auto-accept-edits":
-      return t("auto-accept edits");
-    case "auto":
-      return t("automatic approvals");
-    case "full-access":
-      return t("full access");
-  }
-}
-
 export function delegationStateLabel(state: AkeruDelegationState, t: Translate): string {
   switch (state) {
     case "queued":
@@ -58,24 +41,9 @@ export function delegationStateLabel(state: AkeruDelegationState, t: Translate):
   }
 }
 
-// Sandbox, tool, memory scope, and approval ceiling values are identifiers and stay raw.
-export function formatDelegationAccess(access: AkeruDelegationAccessGrant, t: Translate): string {
-  return [
-    runtimeModeLabel(access.runtimeMode, t),
-    access.sandbox === null ? t("no sandbox") : t("{sandbox} sandbox", { sandbox: access.sandbox }),
-    t("tools: {tools}", { tools: access.allowedToolIds.join(", ") || t("none") }),
-    t("memory: {scopes}", { scopes: access.memoryScopes.join(", ") || t("none") }),
-    t("MCP servers: {count}", { count: access.enabledMcpServerIds.length }),
-    access.hasUserComputer ? t("user computer") : t("no user computer"),
-    access.approvalCeiling === "none"
-      ? t("no approvals")
-      : t("approval ceiling: {ceiling}", { ceiling: access.approvalCeiling }),
-  ].join(" · ");
-}
-
 /**
- * Read-only view of one piece of delegated work: the brief, the access it was
- * given, and the child's chat so far. Mount it only while open, because it
+ * Read-only view of one piece of delegated work: the brief and the child's
+ * chat so far. Mount it only while open, because it
  * subscribes to the child thread's messages.
  */
 export function DelegationDetail({
@@ -131,12 +99,6 @@ export function DelegationDetail({
           <section>
             <h3 className="text-xs font-medium text-muted-foreground">{t("Expected result")}</h3>
             <p className="mt-1 whitespace-pre-wrap leading-6">{delegation.expectedResult}</p>
-          </section>
-          <section>
-            <h3 className="text-xs font-medium text-muted-foreground">{t("Access")}</h3>
-            <p className="mt-1 break-words text-xs text-muted-foreground">
-              {formatDelegationAccess(delegation.access, t)}
-            </p>
           </section>
           <section aria-label={t("{name} chat", { name: childName })}>
             {messages.length === 0 ? (

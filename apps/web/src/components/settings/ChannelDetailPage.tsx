@@ -267,7 +267,7 @@ export function ChannelConnectionRow({
           projects={liveProjects}
           value={projectId}
           onChange={setPickedProjectId}
-          label={t("Project for {name}", { name: connection.name })}
+          label={t("Folder for {name}", { name: connection.name })}
           disabled={connectionBusy}
           size="xs"
         />
@@ -305,7 +305,7 @@ export function ChannelConnectionRow({
             disabled={locked}
             onClick={() => void settings.moveToProject(connection, bot.id, projectId)}
           >
-            {t("Move to this project")}
+            {t("Move to this folder")}
           </Button>
         ) : null}
       </div>

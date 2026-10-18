@@ -1,6 +1,7 @@
 import {
   BotId,
   CommandId,
+  MessageId,
   DelegationId,
   EventId,
   GroupId,
@@ -58,7 +59,10 @@ function makeBot(input: {
   };
 }
 
-function makeBotThread(botId: OrchestrationBot["id"]): OrchestrationThread {
+function makeBotThread(
+  botId: OrchestrationBot["id"],
+  input: { readonly empty?: boolean } = {},
+): OrchestrationThread {
   return {
     id: ThreadId.make(`thread-${botId}`),
     projectId: ProjectId.make("project-1"),
@@ -78,7 +82,20 @@ function makeBotThread(botId: OrchestrationBot["id"]): OrchestrationThread {
     settledOverride: null,
     settledAt: null,
     deletedAt: null,
-    messages: [],
+    // A chat with history is detached on delete; an empty one is removed.
+    messages: input.empty
+      ? []
+      : [
+          {
+            id: MessageId.make(`message-${botId}`),
+            role: "user",
+            text: "Hi",
+            turnId: null,
+            streaming: false,
+            createdAt: NOW,
+            updatedAt: NOW,
+          },
+        ],
     proposedPlans: [],
     activities: [],
     checkpoints: [],

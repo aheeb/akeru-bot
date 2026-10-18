@@ -85,6 +85,8 @@ it.layer(Layer.mergeAll(NodeSqliteClient.layerMemory()))("062_Routines", (it) =>
             '2026-08-31T13:03:00.000Z', '2026-08-31T13:03:00.000Z')
       `;
 
+      // The repository reads the current schema; later migrations keep these rows.
+      yield* runMigrations();
       const repository = yield* RoutineRepository;
       const runs = yield* repository.listAllRuns;
       yield* repository.listRecoverable;

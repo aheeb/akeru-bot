@@ -61,8 +61,10 @@ See [Run Akeru in the background](./background-service.md) for service commands.
 
 ## Mobile updates
 
-The mobile app downloads its own update in the background and installs it after you leave the app.
-It saves unsent drafts and queued messages before restart.
+The mobile app checks for an update each time it starts, including when a notification opens it,
+downloads it in the background, and installs it after you leave the app. It saves unsent drafts,
+queued messages, and the message you are replying to before restart. If a chat was open, the app
+opens that chat again when it comes back.
 
 If the app stays open for too long to install the update, it asks whether to install now. **Later**
 keeps the pending automatic install.

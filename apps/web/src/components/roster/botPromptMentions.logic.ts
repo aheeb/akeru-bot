@@ -7,7 +7,7 @@ import {
   serializeComposerThreadMention,
 } from "@akeru/shared/composerInlineTokens";
 import { composerBotMentionDetail } from "@akeru/shared/composerBotMentions";
-import { detectComposerTrigger, serializeComposerFileLink } from "@akeru/shared/composerTrigger";
+import { detectComposerTrigger } from "@akeru/shared/composerTrigger";
 
 const THREAD_QUERY_PREFIX = "chat:";
 
@@ -36,13 +36,6 @@ export type BotPromptMentionItem =
       readonly key: string;
       readonly label: string;
       readonly threadId: string;
-    }
-  | {
-      readonly kind: "path";
-      readonly key: string;
-      readonly label: string;
-      readonly path: string;
-      readonly directory: string;
     };
 
 /** The `@` token being typed at the caret, or null when the picker should stay closed. */
@@ -62,14 +55,9 @@ export function botPromptThreadQuery(query: string): string {
     : query;
 }
 
-/** Whether an `@` query names a chat explicitly, so file search can be skipped. */
+/** Whether an `@` query names a chat explicitly, so only chats are offered. */
 export function isBotPromptThreadQuery(query: string): boolean {
   return query.toLowerCase().startsWith(THREAD_QUERY_PREFIX);
-}
-
-/** A query with a path separator or extension is a file reference, like `@src/comp` or `@a.ts`. */
-export function isBotPromptPathQuery(query: string): boolean {
-  return !isBotPromptThreadQuery(query) && /[/\\.]/.test(query);
 }
 
 export interface BotPromptMentionBot {
@@ -99,9 +87,8 @@ export function botPromptMention(
 
 /**
  * Picker rows for a query: the browser (only when this environment lets bots use it),
- * matching bots (namesakes told apart by a detail), the chats the caller already ranked for the query, then workspace files.
- * For a path-like query a chat must match by title, so a chat that only mentions the
- * path in its messages cannot take Enter from the file the user is typing.
+ * matching bots (namesakes told apart by a detail), then the chats the caller already
+ * ranked for the query. Files and folders are never offered.
  */
 export function buildBotPromptMentionItems(input: {
   readonly query: string;
@@ -110,11 +97,9 @@ export function buildBotPromptMentionItems(input: {
   readonly browserLabel?: string;
   readonly bots: ReadonlyArray<BotPromptMentionBot>;
   readonly threads: ReadonlyArray<{ readonly id: string; readonly title: string }>;
-  readonly paths?: ReadonlyArray<{ readonly path: string }>;
 }): BotPromptMentionItem[] {
   const query = input.query.toLowerCase();
   const threadOnly = isBotPromptThreadQuery(query);
-  const pathLike = isBotPromptPathQuery(query);
   const items: BotPromptMentionItem[] = [];
   if (
     input.browserAvailable &&
@@ -137,25 +122,12 @@ export function buildBotPromptMentionItems(input: {
     }
   }
   for (const thread of input.threads) {
-    if (pathLike && !thread.title.toLowerCase().includes(query)) continue;
     items.push({
       kind: "thread",
       key: `thread:${thread.id}`,
       label: thread.title,
       threadId: thread.id,
     });
-  }
-  if (!threadOnly) {
-    for (const entry of input.paths ?? []) {
-      const slash = entry.path.lastIndexOf("/");
-      items.push({
-        kind: "path",
-        key: `path:${entry.path}`,
-        label: entry.path.slice(slash + 1),
-        path: entry.path,
-        directory: entry.path.slice(0, Math.max(0, slash)),
-      });
-    }
   }
   return items;
 }
@@ -168,8 +140,6 @@ function mentionSource(item: BotPromptMentionItem): string | null {
       return item.source;
     case "thread":
       return serializeComposerThreadMention(item.threadId);
-    case "path":
-      return serializeComposerFileLink(item.path);
   }
 }
 

@@ -1,4 +1,11 @@
-import { BotAvatar, BotEngine, BotUsageCap, ChannelBinding, McpServerId } from "@akeru/contracts";
+import {
+  BotAvatar,
+  BotEngine,
+  BotProactivity,
+  BotUsageCap,
+  ChannelBinding,
+  McpServerId,
+} from "@akeru/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -24,11 +31,17 @@ const ProjectionBotDbRow = ProjectionBot.mapFields(
     disabledMcpServerIds: Schema.fromJsonString(Schema.Array(McpServerId)),
     channelBindings: Schema.fromJsonString(Schema.Array(ChannelBinding)),
     voiceEnabled: Schema.Number,
+    proactivity: Schema.NullOr(Schema.fromJsonString(BotProactivity)),
   }),
 );
 
 function toProjectionBot(row: Schema.Schema.Type<typeof ProjectionBotDbRow>): ProjectionBot {
-  return { ...row, voiceEnabled: row.voiceEnabled === 1 };
+  const { proactivity, ...rest } = row;
+  return {
+    ...rest,
+    voiceEnabled: row.voiceEnabled === 1,
+    ...(proactivity !== null ? { proactivity } : {}),
+  };
 }
 
 const makeProjectionBotRepository = Effect.gen(function* () {
@@ -40,7 +53,7 @@ const makeProjectionBotRepository = Effect.gen(function* () {
       INSERT INTO projection_bots (
         bot_id, name, title, label, description, disabled_mcp_server_ids_json,
         avatar_json, engine_json, sandbox, runtime_mode, usage_cap_json, image_provider,
-        voice_enabled, personality_tone, channel_bindings_json,
+        voice_enabled, personality_tone, channel_bindings_json, proactivity_json,
         group_id, archived_at, created_at, updated_at
       ) VALUES (
         ${row.botId}, ${row.name}, ${row.title}, ${row.label}, ${row.description},
@@ -49,7 +62,8 @@ const makeProjectionBotRepository = Effect.gen(function* () {
         ${row.runtimeMode}, ${row.usageCap === null ? null : JSON.stringify(row.usageCap)},
         ${row.imageProvider},
         ${row.voiceEnabled ? 1 : 0}, ${row.personalityTone ?? 50},
-        ${JSON.stringify(row.channelBindings ?? [])}, ${row.groupId},
+        ${JSON.stringify(row.channelBindings ?? [])},
+        ${row.proactivity === undefined ? null : JSON.stringify(row.proactivity)}, ${row.groupId},
         ${row.archivedAt}, ${row.createdAt},
         ${row.updatedAt}
       )
@@ -68,6 +82,7 @@ const makeProjectionBotRepository = Effect.gen(function* () {
         voice_enabled = excluded.voice_enabled,
         personality_tone = excluded.personality_tone,
         channel_bindings_json = excluded.channel_bindings_json,
+        proactivity_json = excluded.proactivity_json,
         group_id = excluded.group_id,
         archived_at = excluded.archived_at,
         created_at = excluded.created_at,
@@ -85,7 +100,8 @@ const makeProjectionBotRepository = Effect.gen(function* () {
         engine_json AS "engine", sandbox, runtime_mode AS "runtimeMode",
         usage_cap_json AS "usageCap", image_provider AS "imageProvider", voice_enabled AS "voiceEnabled",
         personality_tone AS "personalityTone",
-        channel_bindings_json AS "channelBindings", group_id AS "groupId",
+        channel_bindings_json AS "channelBindings", proactivity_json AS "proactivity",
+        group_id AS "groupId",
         archived_at AS "archivedAt", created_at AS "createdAt", updated_at AS "updatedAt"
       FROM projection_bots
       WHERE bot_id = ${botId}
@@ -102,7 +118,8 @@ const makeProjectionBotRepository = Effect.gen(function* () {
         engine_json AS "engine", sandbox, runtime_mode AS "runtimeMode",
         usage_cap_json AS "usageCap", image_provider AS "imageProvider", voice_enabled AS "voiceEnabled",
         personality_tone AS "personalityTone",
-        channel_bindings_json AS "channelBindings", group_id AS "groupId",
+        channel_bindings_json AS "channelBindings", proactivity_json AS "proactivity",
+        group_id AS "groupId",
         archived_at AS "archivedAt", created_at AS "createdAt", updated_at AS "updatedAt"
       FROM projection_bots
       ORDER BY created_at ASC, bot_id ASC

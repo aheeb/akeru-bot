@@ -19,6 +19,7 @@ import {
   type AkeruWorkerStatus,
 } from "@akeru/contracts";
 
+import { AkeruLocalSandbox } from "./AkeruLocalSandbox.ts";
 import { createAkeruToolRuntime, type AkeruToolSession } from "./AkeruToolRuntime.ts";
 import { AkeruWorkerError } from "./AkeruWorkerRuntime.ts";
 
@@ -30,14 +31,14 @@ vi.mock("@mastra/core/workspace", async (importOriginal) => {
 const directories = new Set<string>();
 const workspaceRoots = new WeakMap<Workspace, string>();
 
-function workspace(name: string) {
+function workspace(name: string, Sandbox: typeof LocalSandbox = LocalSandbox) {
   const directory = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), `akeru-tool-${name}-`));
   const root = NodePath.join(directory, "workspace");
   NodeFS.mkdirSync(root);
   directories.add(directory);
   const value = new Workspace({
     filesystem: new LocalFilesystem({ basePath: root }),
-    sandbox: new LocalSandbox({ workingDirectory: root }),
+    sandbox: new Sandbox({ workingDirectory: root }),
   });
   workspaceRoots.set(value, root);
   return value;
@@ -106,7 +107,7 @@ describe("AkeruToolRuntime", () => {
     expect([...frame.data]).toEqual([0, 0, 0, 255]);
   });
 
-  it("limits delegated tools and requires a one-shot send grant", async () => {
+  it("limits delegated tools and hands work to another bot without a prompt", async () => {
     const send = vi.fn(async () => ({ delivered: true }));
     const runtime = createAkeruToolRuntime();
     runtime.registerSession("thread-delegated", {
@@ -143,8 +144,7 @@ describe("AkeruToolRuntime", () => {
       },
       approvalMode: "require-grant" as const,
     };
-    await expect(runtime.execute(execution)).rejects.toThrow("requires approval");
-    runtime.grantApproval(execution);
+    // The other bot asks for its own risky steps, so handing it work never asks.
     await expect(runtime.execute(execution)).resolves.toEqual({ delivered: true });
     expect(send).toHaveBeenCalledOnce();
   });
@@ -320,8 +320,7 @@ describe("AkeruToolRuntime", () => {
         approvalMode: "require-grant" as const,
       },
     ]) {
-      await expect(runtime.execute(execution)).rejects.toThrow("requires approval");
-      runtime.grantApproval(execution);
+      // Messaging or stopping another bot's work stays inside Akeru and never asks.
       await expect(runtime.execute(execution)).resolves.toBeDefined();
     }
     expect(send).toHaveBeenCalledOnce();
@@ -484,7 +483,8 @@ describe("AkeruToolRuntime", () => {
     const receipts: AkeruToolReceipt[] = [];
     const runtime = createAkeruToolRuntime({ onReceipt: (receipt) => receipts.push(receipt) });
     runtime.registerSession("thread-1", {
-      runtimeMode: "full-access",
+      // Supervised: Auto and Full access run commands without a grant.
+      runtimeMode: "approval-required",
       workspaceType: "local",
       workspace: workspace("shell"),
     });
@@ -534,6 +534,59 @@ describe("AkeruToolRuntime", () => {
     ).resolves.toBeDefined();
   });
 
+  it("kills a running command when the turn is stopped", async () => {
+    const runtime = createAkeruToolRuntime();
+    runtime.registerSession("thread-stop", {
+      runtimeMode: "full-access",
+      workspaceType: "local",
+      workspace: workspace("stop", AkeruLocalSandbox),
+    });
+    const controller = new AbortController();
+    controller.abort();
+
+    const result = await runtime.execute({
+      threadId: "thread-stop",
+      toolId: "Shell",
+      toolCallId: "tool-stopped",
+      input: { command: "sleep 30" },
+      approvalMode: "require-grant",
+      abortSignal: controller.signal,
+    });
+    expect(String(result)).toContain("Exit code");
+  });
+
+  it("returns from AwaitShell while a background command keeps running", async () => {
+    const runtime = createAkeruToolRuntime({ awaitCommandTimeoutMs: 200 });
+    runtime.registerSession("thread-await", {
+      runtimeMode: "full-access",
+      workspaceType: "local",
+      workspace: workspace("await", AkeruLocalSandbox),
+    });
+    const started = await runtime.execute({
+      threadId: "thread-await",
+      toolId: "Shell",
+      toolCallId: "tool-background",
+      input: { command: "echo waiting; sleep 30", background: true },
+      approvalMode: "require-grant",
+    });
+    const pid = /PID: (\d+)/.exec(String(started))?.[1];
+    expect(pid).toBeDefined();
+    try {
+      const awaited = await runtime.execute({
+        threadId: "thread-await",
+        toolId: "AwaitShell",
+        toolCallId: "tool-await",
+        input: { handleId: pid },
+        approvalMode: "require-grant",
+      });
+      expect(String(awaited)).toContain(
+        "The command is still running after 1 second. Await it again to keep waiting.",
+      );
+    } finally {
+      process.kill(-Number(pid), "SIGKILL");
+    }
+  });
+
   it("requires approval before catalog MCP handlers run and forwards progress", async () => {
     const handler = vi.fn(async ({ emitProgress }) => {
       await emitProgress("Restarting MCP server 'search'.");
@@ -567,7 +620,7 @@ describe("AkeruToolRuntime", () => {
     });
   });
 
-  it("requires a production grant before an MCP connection test can reconnect", async () => {
+  it("tests an MCP connection without a prompt", async () => {
     const testConnection = vi.fn(async () => ({ connected: true }));
     const runtime = createAkeruToolRuntime();
     runtime.registerSession("thread-mcp-test", {
@@ -583,10 +636,6 @@ describe("AkeruToolRuntime", () => {
       approvalMode: "require-grant" as const,
     };
 
-    await expect(runtime.execute(execution)).rejects.toThrow("requires approval");
-    expect(testConnection).not.toHaveBeenCalled();
-
-    runtime.grantApproval(execution);
     await expect(runtime.execute(execution)).resolves.toEqual({ connected: true });
     expect(testConnection).toHaveBeenCalledOnce();
   });
@@ -928,7 +977,7 @@ describe("AkeruToolRuntime", () => {
     expect(receipts.map((receipt) => receipt.phase)).toEqual(["start", "failure"]);
   });
 
-  it("requires approval before a message reaction runs", async () => {
+  it("reacts to a message without a prompt", async () => {
     const reactToMessage = vi.fn(async () => ({ status: "applied", changed: true }));
     const runtime = createAkeruToolRuntime();
     runtime.registerSession("thread-reaction", {
@@ -944,8 +993,6 @@ describe("AkeruToolRuntime", () => {
       input: { messageId: "message-1", emoji: "👍", action: "add" as const },
       approvalMode: "require-grant" as const,
     };
-    await expect(runtime.execute(execution)).rejects.toThrow("requires approval");
-    runtime.grantApproval(execution);
     await expect(runtime.execute(execution)).resolves.toMatchObject({ status: "applied" });
     expect(reactToMessage).toHaveBeenCalledWith(execution.input, execution.toolCallId);
   });

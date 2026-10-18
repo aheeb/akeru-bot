@@ -1,6 +1,6 @@
 # Provider access
 
-Each provider in **Settings > Providers** says what unlocks it, what the current environment has saved, and the one thing to do next. This page explains those lines and what each subscription does and does not include.
+Each provider in **Settings > Accounts** says what unlocks it, what the current environment has saved, and the one thing to do next. This page explains those lines and what each subscription does and does not include.
 
 ## What each provider needs
 
@@ -46,6 +46,6 @@ A saved login or key does not make a provider ready. Access is **Ready** only af
 
 On desktop and web, each provider row shows its state and next step. Choose **Access details** to see what unlocks the provider, which models the environment offers, whether the subscription includes API access, the published limits, and what this environment has saved.
 
-On mobile, open **Settings > Provider connections**. Each provider shows the same state and next step, and **Access details** shows the rest.
+On iPhone, open **Settings > Accounts**. Each provider shows the same state and next step, and **Access details** shows the rest.
 
 Connections belong to one environment. A provider that is ready on one Akeru server can still be missing on another.

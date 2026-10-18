@@ -45,7 +45,7 @@ export function ChannelStatusBadge({
       {label}
     </Badge>
   );
-  if (needsProject) return warning(t("Choose another project"));
+  if (needsProject) return warning(t("Choose another folder"));
   switch (binding.status) {
     case "connecting":
       return (
@@ -60,7 +60,7 @@ export function ChannelStatusBadge({
     case "needs-reconnect":
       return warning(t("Needs reconnect"));
     case "blocked":
-      return warning(t("Choose another project"));
+      return warning(t("Choose another folder"));
     case "disconnected":
       return (
         <Badge variant="secondary" size="sm">
@@ -97,7 +97,7 @@ export function ChannelStatusNotice({
   if (!binding) return null;
   if (needsProject) {
     return notice(
-      t("The project for this channel is unavailable. Choose another project to reconnect it."),
+      t("The folder for this channel is unavailable. Choose another folder to reconnect it."),
     );
   }
   const showWebhookUrl =
@@ -215,7 +215,7 @@ export function ChannelRepairButton({
     case "choose-project":
       return (
         <Button size={size} disabled={disabled} onClick={() => onRepair(action)}>
-          {t("Reconnect in this project")}
+          {t("Reconnect in this folder")}
         </Button>
       );
   }

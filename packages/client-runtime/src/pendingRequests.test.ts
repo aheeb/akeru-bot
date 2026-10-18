@@ -80,7 +80,7 @@ describe("pending approvals", () => {
     expect(approvals[0]?.args).toEqual(args);
   });
 
-  it("maps dynamic_tool_call approvals to the command kind", () => {
+  it("keeps dynamic tool calls apart from commands and carries their action", () => {
     expect(
       derivePendingApprovals([
         makeActivity({
@@ -89,15 +89,19 @@ describe("pending approvals", () => {
             requestId: "req-dynamic-tool",
             requestType: "dynamic_tool_call",
             detail: "Search the web",
+            toolName: "gmail_send_message",
+            action: "send",
           },
         }),
       ]),
     ).toEqual([
       {
         requestId: "req-dynamic-tool",
-        requestKind: "command",
+        requestKind: "tool",
         createdAt: "2026-02-23T00:00:00.000Z",
         detail: "Search the web",
+        toolName: "gmail_send_message",
+        action: "send",
       },
     ]);
   });

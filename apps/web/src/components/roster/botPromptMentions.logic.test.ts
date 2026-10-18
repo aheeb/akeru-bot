@@ -162,48 +162,23 @@ describe("buildBotPromptMentionItems", () => {
     ]);
   });
 
-  it("lists workspace files after the mentions", () => {
-    const items = buildBotPromptMentionItems({
-      query: "re",
-      browserAvailable: true,
-      bots,
-      threads,
-      paths: [{ path: "docs/release.md" }],
-    });
-    expect(items.map((item) => item.kind)).toEqual(["thread", "path"]);
-    expect(items[1]).toMatchObject({ label: "release.md", directory: "docs" });
-  });
-
-  it("puts the file first when a path query matches no mention by name", () => {
-    // Chat search also matches message text, so a chat can rank for "src/comp".
-    const contentMatch = [{ id: "thread-3", title: "Refactor review" }];
+  it("never offers files or folders", () => {
     const items = buildBotPromptMentionItems({
       query: "src/comp",
       browserAvailable: true,
       bots,
-      threads: contentMatch,
-      paths: [{ path: "src/components/App.tsx" }, { path: "src/compat.ts" }],
+      threads: [],
     });
-    expect(items.map((item) => item.kind)).toEqual(["path", "path"]);
-
-    const titled = buildBotPromptMentionItems({
-      query: "v1.2",
-      browserAvailable: true,
-      bots,
-      threads: [{ id: "thread-4", title: "Ship v1.2" }],
-      paths: [],
-    });
-    expect(titled.map((item) => item.label)).toEqual(["Ship v1.2"]);
+    expect(items).toEqual([]);
   });
 
-  it("skips files for an explicit @chat: query", () => {
+  it("offers only chats for an explicit @chat: query", () => {
     expect(
       buildBotPromptMentionItems({
         query: "chat:src",
         browserAvailable: true,
         bots,
         threads,
-        paths: [{ path: "src/a.ts" }],
       }).map((item) => item.kind),
     ).toEqual(["thread"]);
   });
@@ -231,18 +206,6 @@ describe("applyBotPromptMention", () => {
         label: "Browser",
       }).text,
     ).toBe("@browser ");
-
-    const pathTrigger = botPromptMentionTrigger("open @src/comp", 14)!;
-    const [file] = buildBotPromptMentionItems({
-      query: pathTrigger.query,
-      browserAvailable: true,
-      bots,
-      threads: [],
-      paths: [{ path: "src/components/App.tsx" }],
-    });
-    expect(applyBotPromptMention("open @src/comp", pathTrigger, file!).text).toBe(
-      "open [App.tsx](src/components/App.tsx) ",
-    );
   });
 });
 

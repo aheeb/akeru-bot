@@ -10,6 +10,7 @@ import { isValidElement, type ReactElement } from "react";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 const hooks = vi.hoisted(() => ({ slots: [] as unknown[], cursor: 0 }));
+const sheet = vi.hoisted(() => ({ open: vi.fn() }));
 
 vi.mock("react", async (importOriginal) => {
   const slot = <T,>(create: () => T): { value: T } => {
@@ -42,6 +43,11 @@ vi.mock("react-native", () => ({
   Pressable: "Pressable",
   StyleSheet: { absoluteFill: {}, create: <T,>(styles: T) => styles },
   View: "View",
+}));
+vi.mock("expo-haptics", () => ({ selectionAsync: async () => undefined }));
+vi.mock("../../components/PressableScale", () => ({
+  PressableScale: "Pressable",
+  pressHaptic: () => {},
 }));
 vi.mock("react-native-reanimated", () => {
   const transition = { duration: () => transition };
@@ -106,6 +112,8 @@ vi.mock("../../state/server", () => ({
 }));
 vi.mock("../../state/query", () => ({ useEnvironmentQuery: () => ({ data: null }) }));
 vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => vi.fn() }));
+vi.mock("../voiceChat/VoiceChatContext", () => ({ useVoiceChatControls: () => null }));
+vi.mock("../voiceChat/VoiceChatButton", () => ({ VoiceChatButton: "VoiceChatButton" }));
 vi.mock("./ComposerCommandPopover", () => ({ ComposerCommandPopover: "ComposerCommandPopover" }));
 vi.mock("./ComposerMentionPopover", () => ({ ComposerMentionPopover: "ComposerMentionPopover" }));
 vi.mock("./ThreadSettingsSheet", () => ({
@@ -115,7 +123,7 @@ vi.mock("./use-thread-settings-sheet-presentation", () => ({
   useThreadSettingsSheetPresentation: () => ({
     isActive: false,
     isVisible: false,
-    open: vi.fn(),
+    open: sheet.open,
     onDismissed: vi.fn(),
     onStackTransitionsFinished: vi.fn(),
   }),
@@ -174,7 +182,11 @@ const serverConfig = {
   settings: {},
 } as unknown as ServerConfig;
 
-function renderMenu(draftMessage: string, config: ServerConfig | null = serverConfig) {
+function renderComposer(
+  draftMessage: string,
+  config: ServerConfig | null = serverConfig,
+  chat: { readonly botId?: string; readonly groupId?: string } = {},
+) {
   hooks.slots = [];
   hooks.cursor = 0;
   const props = {
@@ -188,7 +200,8 @@ function renderMenu(draftMessage: string, config: ServerConfig | null = serverCo
     environmentLabel: null,
     selectedThread: {
       id: ThreadId.make("thread"),
-      botId: null,
+      botId: chat.botId ?? null,
+      groupId: chat.groupId ?? null,
       session: null,
       runtimeMode: "full-access",
       modelSelection: { instanceId: ProviderInstanceId.make("claudeAgent"), model: "claude" },
@@ -206,7 +219,19 @@ function renderMenu(draftMessage: string, config: ServerConfig | null = serverCo
     onReconnectEnvironment: vi.fn(),
   } satisfies ThreadComposerProps;
   const tree = (ThreadComposer as unknown as (props: ThreadComposerProps) => unknown)(props);
-  const popover = findElement(tree, (element) => element.type === "ComposerCommandPopover");
+  return {
+    props,
+    find: (accept: (element: Element) => boolean) => findElement(tree, accept),
+  };
+}
+
+function renderMenu(
+  draftMessage: string,
+  config: ServerConfig | null = serverConfig,
+  chat: { readonly botId?: string; readonly groupId?: string } = {},
+) {
+  const { find } = renderComposer(draftMessage, config, chat);
+  const popover = find((element) => element.type === "ComposerCommandPopover");
   return {
     triggerKind: popover?.props.triggerKind,
     emptyText: popover?.props.emptyText,
@@ -219,6 +244,7 @@ function renderMenu(draftMessage: string, config: ServerConfig | null = serverCo
 beforeEach(() => {
   hooks.slots = [];
   hooks.cursor = 0;
+  sheet.open.mockClear();
 });
 
 describe("ThreadComposer command menus", () => {
@@ -251,7 +277,66 @@ describe("ThreadComposer command menus", () => {
     expect(renderMenu("/", noProvider).labels).toEqual(["/model"]);
   });
 
+  it("labels /model as changing the model", () => {
+    const { find } = renderComposer("/mo");
+    const items = find((element) => element.type === "ComposerCommandPopover")?.props
+      .items as ReadonlyArray<ComposerCommandItem>;
+    expect(items.map((item) => item.description)).toEqual(["Change model"]);
+  });
+
+  it("offers only /model after / in bot and group chats", () => {
+    expect(renderMenu("/", serverConfig, { botId: "bot-1" }).labels).toEqual(["/model"]);
+    expect(renderMenu("/comp", serverConfig, { groupId: "group-1" }).triggerKind).toBeUndefined();
+  });
+
+  it("does not open the $ skills menu in bot and group chats", () => {
+    expect(renderMenu("$", serverConfig, { botId: "bot-1" }).triggerKind).toBeUndefined();
+    const noProvider = { ...serverConfig, providers: [] } as unknown as ServerConfig;
+    expect(renderMenu("$", noProvider, { groupId: "group-1" }).triggerKind).toBeUndefined();
+  });
+
+  it("offers bots and chats but no files or browser after @ in bot chats", () => {
+    const withBrowser = {
+      ...serverConfig,
+      settings: { enableAgentBrowserAccess: true },
+    } as unknown as ServerConfig;
+    const mention = (chat: { readonly botId?: string }) =>
+      renderComposer("@", withBrowser, chat).find(
+        (element) => element.type === "ComposerMentionPopover",
+      )?.props;
+    expect(mention({ botId: "bot-1" })).toMatchObject({ browserAvailable: false, fileItems: [] });
+    expect(mention({})).toMatchObject({ browserAvailable: true });
+  });
+
   it("shows no menu without a trigger", () => {
     expect(renderMenu("hello").triggerKind).toBeUndefined();
+  });
+});
+
+describe("ThreadComposer chat chrome", () => {
+  const modelChip = (element: Element) =>
+    element.props.accessibilityLabel === "Model and reasoning settings";
+  const editor = (element: Element) => element.type === "ComposerEditor";
+
+  it("keeps the model chip in project chats", () => {
+    expect(renderComposer("").find(modelChip)).not.toBeNull();
+  });
+
+  it("drops the model chip and asks the bot by name in bot and group chats", () => {
+    const botChat = renderComposer("", serverConfig, { botId: "bot-1" });
+    expect(botChat.find(modelChip)).toBeNull();
+    expect(botChat.find(editor)?.props.placeholder).toBe("Ask Codex");
+    expect(renderComposer("", serverConfig, { groupId: "group-1" }).find(modelChip)).toBeNull();
+  });
+
+  it("opens the model settings from /model instead of inserting the command", () => {
+    const { props, find } = renderComposer("/mo");
+    const popover = find((element) => element.type === "ComposerCommandPopover")!;
+    const items = popover.props.items as ReadonlyArray<ComposerCommandItem>;
+    (popover.props.onSelect as (item: ComposerCommandItem) => void)(
+      items.find((item) => item.label === "/model")!,
+    );
+    expect(props.onChangeDraftMessage).toHaveBeenCalledWith("");
+    expect(sheet.open).toHaveBeenCalledTimes(1);
   });
 });

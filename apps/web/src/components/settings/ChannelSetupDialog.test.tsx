@@ -388,7 +388,7 @@ describe("ChannelSetupDialog access and conflicts", () => {
     await fill("Telegram Bot token", "test-token");
     await click("Continue");
     expect(container.textContent).toContain(
-      "Anyone who can message this bot can ask it to work in the chosen project with its enabled tools.",
+      "Anyone who can message this bot can ask it to work in the chosen folder with its enabled tools.",
     );
     expect(mocks.buttons.has("Connect")).toBe(true);
   });

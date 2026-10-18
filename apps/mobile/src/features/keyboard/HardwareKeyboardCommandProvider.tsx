@@ -1,3 +1,4 @@
+import { Platform } from "react-native";
 import { StackActions, useNavigation } from "@react-navigation/native";
 import { useCallback, useMemo, useSyncExternalStore, type PropsWithChildren } from "react";
 
@@ -32,7 +33,9 @@ export function HardwareKeyboardCommandProvider({
       if (dispatchHardwareKeyboardCommand(command)) return;
 
       if (command === "newTask") {
-        navigation.navigate("NewTaskSheet", { screen: "NewTask" });
+        // iOS starts chats from a bot, like the Home "+"; Android keeps the project flow.
+        if (Platform.OS === "ios") navigation.navigate("MessageBotSheet", {});
+        else navigation.navigate("NewTaskSheet", { screen: "NewTask" });
         return;
       }
       if (command === "back") {

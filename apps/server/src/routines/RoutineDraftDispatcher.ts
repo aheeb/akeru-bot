@@ -1,8 +1,10 @@
 import {
   BotId,
   CommandId,
+  isQuietRoutine,
   type Routine,
   RoutineId,
+  type RoutineSchedule,
   RoutineTimeZone,
   ThreadId,
   type AkeruCreateRoutineInput,
@@ -30,8 +32,9 @@ export interface RoutinesDeletedResult {
   readonly status: "deleted";
 }
 
-export type AkeruRoutineStatus = Pick<Routine, "id" | "enabled"> & {
+export type AkeruRoutineStatus = Pick<Routine, "id" | "enabled" | "schedule" | "timezone"> & {
   readonly name: string;
+  readonly instructions: string;
   readonly lifecycle: Exclude<Routine["lifecycle"], "deleted">;
 };
 
@@ -39,12 +42,19 @@ export function routineStatusesForBot(
   routines: ReadonlyArray<Routine>,
   botId: BotId,
 ): ReadonlyArray<AkeruRoutineStatus> {
+  // Follow-ups and check-ins have their own tool, akeru_follow_up.
   return routines.flatMap((routine) =>
-    routine.botId === botId && routine.lifecycle !== "deleted" && routine.deletedAt === null
+    routine.botId === botId &&
+    routine.lifecycle !== "deleted" &&
+    routine.deletedAt === null &&
+    !isQuietRoutine(routine)
       ? [
           {
             id: routine.id,
             name: routine.job,
+            instructions: routine.procedure,
+            schedule: routine.schedule,
+            timezone: routine.timezone,
             enabled: routine.enabled,
             lifecycle: routine.lifecycle,
           },
@@ -61,6 +71,13 @@ export class RoutineDraftError extends Schema.TaggedErrorClass<RoutineDraftError
 export interface RoutineDraftDispatcherShape {
   readonly createApprovedForThread: (
     threadId: ThreadId,
+    timezone: string,
+    input: AkeruCreateRoutineInput,
+  ) => Effect.Effect<RoutineApprovedResult, RoutineDraftError>;
+  /** Replaces a routine's name, instructions, and schedule after the user approved the change. */
+  readonly updateApprovedForThread: (
+    threadId: ThreadId,
+    routineId: RoutineId,
     timezone: string,
     input: AkeruCreateRoutineInput,
   ) => Effect.Effect<RoutineApprovedResult, RoutineDraftError>;
@@ -85,10 +102,11 @@ const make = Effect.gen(function* () {
   const decodeTimezone = Schema.decodeUnknownEffect(RoutineTimeZone);
   const fail = (message: string) => new RoutineDraftError({ message });
 
-  const createApprovedForThread: RoutineDraftDispatcherShape["createApprovedForThread"] = (
-    threadId,
-    timezone,
-    input,
+  /** The chat, bot, timezone, skills, and connectors a routine for this chat uses. */
+  const resolveRoutineContext = (
+    threadId: ThreadId,
+    timezone: string,
+    input: AkeruCreateRoutineInput,
   ) =>
     Effect.gen(function* () {
       const thread = Option.getOrUndefined(yield* snapshots.getThreadDetailById(threadId));
@@ -129,10 +147,41 @@ const make = Effect.gen(function* () {
         return yield* fail("Connect the requested plugin first.");
       }
 
+      // The review fills in the mailbox; a proposal that still lacks one cannot run.
+      const schedule = input.schedule;
+      if (schedule.kind === "email" && schedule.mailboxId === undefined) {
+        return yield* fail("Connect a mailbox before creating an email routine.");
+      }
+
+      return {
+        thread,
+        botId,
+        decodedTimezone,
+        skillAssignmentIds,
+        connectorDependencies,
+        snapshot,
+        schedule: schedule as RoutineSchedule,
+      };
+    });
+
+  const createApprovedForThread: RoutineDraftDispatcherShape["createApprovedForThread"] = (
+    threadId,
+    timezone,
+    input,
+  ) =>
+    Effect.gen(function* () {
+      const {
+        thread,
+        botId,
+        decodedTimezone,
+        skillAssignmentIds,
+        connectorDependencies,
+        schedule,
+      } = yield* resolveRoutineContext(threadId, timezone, input);
       const uuid = yield* crypto.randomUUIDv4;
       const now = DateTime.formatIso(yield* DateTime.now);
       const routineId = RoutineId.make(uuid);
-      const result = yield* engine.dispatch({
+      const created = yield* engine.dispatch({
         type: "routine.create-approved",
         commandId: CommandId.make(`agent:routine.create-approved:${uuid}`),
         routineId,
@@ -140,7 +189,7 @@ const make = Effect.gen(function* () {
         targetThreadId: threadId,
         job: input.name,
         procedure: input.instructions,
-        schedule: input.schedule,
+        schedule,
         timezone: decodedTimezone,
         skillAssignmentIds,
         connectorDependencies,
@@ -150,7 +199,102 @@ const make = Effect.gen(function* () {
         delegateToBotId: null,
         createdAt: now,
       });
-      return { routineId, sequence: result.sequence, status: "approved" as const };
+      // The user just reviewed the name, schedule, and instruction and chose
+      // Create routine, so the schedule starts at once, as the bot will say.
+      // The routine exists once created; a failed enable leaves it off for the
+      // user to switch on rather than failing the review, which would invite a
+      // duplicate routine.
+      const sequence = yield* engine
+        .dispatch({
+          type: "routine.enable",
+          commandId: CommandId.make(`agent:routine.enable:${uuid}`),
+          routineId,
+          createdAt: now,
+        })
+        .pipe(
+          Effect.map((result) => result.sequence),
+          Effect.catch((cause) =>
+            Effect.logWarning("chat routine created but not enabled", { routineId, cause }).pipe(
+              Effect.as(created.sequence),
+            ),
+          ),
+        );
+      return { routineId, sequence, status: "approved" as const };
+    }).pipe(
+      Effect.mapError((cause) =>
+        Schema.is(RoutineDraftError)(cause)
+          ? cause
+          : fail(cause instanceof Error ? cause.message : String(cause)),
+      ),
+    );
+
+  const updateApprovedForThread: RoutineDraftDispatcherShape["updateApprovedForThread"] = (
+    threadId,
+    routineId,
+    timezone,
+    input,
+  ) =>
+    Effect.gen(function* () {
+      const context = yield* resolveRoutineContext(threadId, timezone, input);
+      const existing = (context.snapshot.routines ?? []).find(
+        (routine) =>
+          routine.id === routineId &&
+          routine.botId === context.botId &&
+          routine.lifecycle !== "deleted" &&
+          routine.deletedAt === null,
+      );
+      if (!existing) return yield* fail("That routine is no longer available.");
+      const uuid = yield* crypto.randomUUIDv4;
+      const now = DateTime.formatIso(yield* DateTime.now);
+      // A change the user approved replaces the procedure, so it is approved at
+      // once. The schedule stays on when it was on, and a paused routine stays paused.
+      yield* engine.dispatch({
+        type: "routine.draft",
+        commandId: CommandId.make(`agent:routine.update:${uuid}`),
+        routineId,
+        botId: existing.botId,
+        targetThreadId: existing.targetThreadId,
+        job: input.name,
+        procedure: input.instructions,
+        schedule: context.schedule,
+        timezone: context.decodedTimezone,
+        skillAssignmentIds:
+          input.skillNames === undefined ? existing.skillAssignmentIds : context.skillAssignmentIds,
+        connectorDependencies:
+          input.connectorNames === undefined
+            ? existing.connectorDependencies
+            : context.connectorDependencies,
+        projectId: existing.projectId,
+        sandbox: existing.sandbox,
+        approvalPolicy: existing.approvalPolicy,
+        delegateToBotId: existing.delegateToBotId,
+        expectedProcedureVersion: existing.procedureVersion,
+        createdAt: now,
+      });
+      const approved = yield* engine.dispatch({
+        type: "routine.approve",
+        commandId: CommandId.make(`agent:routine.update-approve:${uuid}`),
+        routineId,
+        procedureVersion: existing.procedureVersion + 1,
+        createdAt: now,
+      });
+      const settled = existing.enabled
+        ? yield* engine.dispatch({
+            type: "routine.enable",
+            commandId: CommandId.make(`agent:routine.update-enable:${uuid}`),
+            routineId,
+            createdAt: now,
+          })
+        : existing.lifecycle === "paused"
+          ? yield* engine.dispatch({
+              type: "routine.pause",
+              commandId: CommandId.make(`agent:routine.update-pause:${uuid}`),
+              routineId,
+              reason: "Kept paused after a change.",
+              createdAt: now,
+            })
+          : approved;
+      return { routineId, sequence: settled.sequence, status: "approved" as const };
     }).pipe(
       Effect.mapError((cause) =>
         Schema.is(RoutineDraftError)(cause)
@@ -237,6 +381,7 @@ const make = Effect.gen(function* () {
 
   return {
     createApprovedForThread,
+    updateApprovedForThread,
     listForThread,
     deleteForThread,
   } satisfies RoutineDraftDispatcherShape;

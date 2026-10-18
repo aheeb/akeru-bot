@@ -1,3 +1,4 @@
+import { createTranslator } from "@akeru/client-runtime/i18n";
 import type { EnvironmentShellState } from "@akeru/client-runtime/state/shell";
 import type { EnvironmentId } from "@akeru/contracts";
 import * as Option from "effect/Option";
@@ -12,16 +13,23 @@ export interface HomeEmptyState {
   readonly retry: boolean;
 }
 
-/** The full-page state the home list shows when there are no chats to list. */
+type Translate = (message: string, params?: Readonly<Record<string, string | number>>) => string;
+
+const englishTranslate: Translate = createTranslator("en").translate;
+
+/** The full-page state the home list shows when there are no chats to list.
+ * Pass the screen's `t` so the copy follows the app language. */
 export function deriveHomeEmptyState(props: {
   readonly catalogState: WorkspaceState;
   readonly projectCount: number;
+  readonly t?: Translate;
 }): HomeEmptyState {
   const { catalogState } = props;
+  const t = props.t ?? englishTranslate;
   if (catalogState.isLoadingConnections) {
     return {
-      title: "Loading environments",
-      detail: "Checking saved environments on this device.",
+      title: t("Loading your computers"),
+      detail: t("Checking saved computers on this device."),
       loading: true,
       retry: false,
     };
@@ -29,8 +37,8 @@ export function deriveHomeEmptyState(props: {
 
   if (!catalogState.hasConnections) {
     return {
-      title: "No environments connected",
-      detail: "Add an environment to load projects and start coding sessions.",
+      title: t("Connect to your computer"),
+      detail: t("Connect to Akeru Bot on your computer to chat with your bots."),
       loading: false,
       retry: false,
     };
@@ -43,10 +51,10 @@ export function deriveHomeEmptyState(props: {
     !catalogState.hasLoadedShellSnapshot
   ) {
     return {
-      title: "Environment unavailable",
+      title: t("Your computer is offline"),
       detail:
         catalogState.connectionError ??
-        "The saved environment is offline. Check the URL or start the environment, then retry.",
+        t("Make sure Akeru Bot is running on your computer, then try again."),
       loading: false,
       retry: true,
     };
@@ -65,8 +73,10 @@ export function deriveHomeEmptyState(props: {
     !stillLoading
   ) {
     return {
-      title: "Could not load chats",
-      detail: `${catalogState.shellSnapshotError} Akeru keeps trying. Try again to reconnect now.`,
+      title: t("Could not load chats"),
+      detail: t("{error} Akeru keeps trying. Try again to reconnect now.", {
+        error: catalogState.shellSnapshotError,
+      }),
       loading: false,
       retry: true,
     };
@@ -79,8 +89,8 @@ export function deriveHomeEmptyState(props: {
     (catalogState.connectionError === null || stillLoading)
   ) {
     return {
-      title: "Connecting to environment",
-      detail: "Loading projects and bots from the saved environment.",
+      title: t("Connecting to your computer"),
+      detail: t("Loading your bots and chats."),
       loading: true,
       retry: false,
     };
@@ -88,16 +98,18 @@ export function deriveHomeEmptyState(props: {
 
   if (props.projectCount === 0 && catalogState.hasLoadedShellSnapshot) {
     return {
-      title: "No projects found",
-      detail: "The connected environment did not report any projects.",
+      title: t("Almost ready"),
+      detail: t(
+        "Finish setting up Akeru Bot on your computer, then start chatting with your bots.",
+      ),
       loading: false,
       retry: false,
     };
   }
 
   return {
-    title: "No chats yet",
-    detail: "Pick a bot to start a chat.",
+    title: t("No chats yet"),
+    detail: t("Pick a bot to start a chat."),
     loading: false,
     retry: false,
   };

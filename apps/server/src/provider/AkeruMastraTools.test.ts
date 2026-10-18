@@ -44,6 +44,26 @@ describe("createAkeruMastraTools", () => {
     );
   });
 
+  it("hands the turn's abort signal to the runtime so Stop ends a command", async () => {
+    const execute = vi.fn(async () => ({ ok: true }));
+    const runtime = {
+      toolsForThread: () => [AKERU_TOOL_CATALOG[0]!],
+      requiresApproval: vi.fn(async () => false),
+      execute,
+    } as unknown as AkeruToolRuntime;
+    const shell = createAkeruMastraTools("thread-1", runtime).Shell as {
+      readonly execute?: (input: unknown, context: unknown) => Promise<unknown>;
+    };
+    if (!shell?.execute) throw new Error("Shell tool is unavailable.");
+    const abortSignal = new AbortController().signal;
+
+    await shell.execute({ command: "pwd" }, {
+      agent: { toolCallId: "tool-stop" },
+      abortSignal,
+    } as never);
+    expect(execute).toHaveBeenCalledWith(expect.objectContaining({ abortSignal }));
+  });
+
   it("builds registered memory handlers as Mastra tools", async () => {
     const memoryHandler = vi.fn(async () => ({ saved: true }));
     const runtime = createAkeruToolRuntime();

@@ -1,6 +1,8 @@
 import { Pressable, View } from "react-native";
 
+import { type SFSymbol, SymbolView } from "./AppSymbol";
 import { AppText as Text } from "./AppText";
+import { useThemeColor } from "../lib/useThemeColor";
 
 export function EmptyState(props: {
   readonly title: string;
@@ -8,10 +10,22 @@ export function EmptyState(props: {
   readonly actionLabel?: string;
   readonly onAction?: () => void;
   readonly variant?: "card" | "plain";
+  /** Plain variant only: a large symbol above the title, like iOS's ContentUnavailableView. */
+  readonly symbol?: SFSymbol;
 }) {
+  const symbolColor = String(useThemeColor("--color-foreground-tertiary"));
   if (props.variant === "plain") {
     return (
       <View className="items-center px-8 py-8">
+        {props.symbol ? (
+          <SymbolView
+            name={props.symbol}
+            size={44}
+            weight="regular"
+            tintColor={symbolColor}
+            style={{ marginBottom: 14 }}
+          />
+        ) : null}
         <Text className="text-center text-xl font-t3-bold text-foreground">{props.title}</Text>
         <Text className="mt-2 text-center font-sans text-base leading-normal text-foreground-muted">
           {props.detail}

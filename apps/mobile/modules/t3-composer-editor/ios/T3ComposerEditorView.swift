@@ -844,7 +844,13 @@ public final class T3ComposerEditorView: ExpoView, UITextViewDelegate, UITextDro
   }
 
   private func emitContentSizeIfNeeded() {
-    let nextSize = textView.contentSize
+    // contentSize only catches up on the text view's next layout pass, so a
+    // freshly wrapped line would go unreported; measure the text directly.
+    guard bounds.width > 0 else { return }
+    let fitted = textView.sizeThatFits(
+      CGSize(width: bounds.width, height: CGFloat.greatestFiniteMagnitude)
+    )
+    let nextSize = CGSize(width: bounds.width, height: ceil(fitted.height))
     guard abs(nextSize.width - lastContentSize.width) > 0.5 ||
       abs(nextSize.height - lastContentSize.height) > 0.5 else {
       return

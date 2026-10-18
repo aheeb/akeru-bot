@@ -49,6 +49,19 @@ A single user-to-assistant work cycle inside a thread. It starts with user input
 
 A running turn whose provider has sent no output for `SILENCE_WATCHDOG_SILENT_MS` (90 seconds). Ingestion records it as a `turn.silent` activity and clears it with `turn.silent.cleared` or the end of the turn. It is a status, not a failure: nothing interrupts the turn. See [silence-watchdog.md](./silence-watchdog.md).
 
+#### Chat card
+
+An interactive message a bot posts with the `akeru_send_card` tool, such as an email draft with
+**Send email** and **Discard**. The card rides on an assistant message (`card`), and the message
+text is a plain fallback. An answer is stored on the same message (`cardResponse`). An action that
+notifies the bot arrives as a user message carrying `cardReply`. See [chat-cards.md](./chat-cards.md).
+
+#### Credential card
+
+A chat card of kind `credential` that a bot posts with `akeru_request_credential` to ask for a key,
+token, or password. The person's values go to their writer over `credential.submit`, and the card
+records only `status` and a value-free `message`. See [credential-requests.md](./credential-requests.md).
+
 #### Temporary worker
 
 A short-lived helper a bot starts with the Task tool during its own turn. It runs in a hidden child thread under a narrower grant, cannot start workers of its own, and is canceled when the parent turn ends. It is not a bot and is separate from bot-to-bot delegation. See [providers.md](./providers.md#temporary-workers).
@@ -60,6 +73,14 @@ The live sidebar is `BotRosterSidebar`. Pins and the main Bots list are a client
 #### Activity
 
 A user-visible log item attached to a thread. In [the contracts][1], activities cover important non-message events like approvals, tool actions, and failures. They are projected into thread state in [projector.ts][4].
+
+#### Bot library
+
+The images and files attached to messages in one bot's active chats, read on demand from
+`projection_thread_messages.attachments_json` by `BotLibraryQuery` and served by
+`bot.library.list` in pages of 50, newest first. It has no storage or events of its own: items are
+the message attachments, and their bytes load through the `attachment` asset resource. Client
+grouping into Today, This week, and Older lives in `@akeru/client-runtime/bot-library`.
 
 #### Bot memory
 
@@ -133,6 +154,26 @@ Work one bot sends to another with `SendToAgent`. It runs in a child thread and 
 
 A thread with queued, running, or blocked delegations. Derived by `isThreadWaitingOnChildren`, never persisted.
 
+#### Trigger routine
+
+A routine whose schedule kind is `webhook` or `email`: it has no clock slots (`nextRunAt` stays null) and runs when its event arrives. Its runs carry `trigger: "webhook" | "email"` and an `event` summary. A **watched mailbox** is an IMAP inbox an email routine reads. See [routine-triggers.md](./routine-triggers.md).
+
+#### Quiet run
+
+A routine run that happens in a hidden child thread (`quiet-thread-…`) of a chat and leaves no trace there unless the bot calls `SendToUser` or posts a card, which the server reroutes into the chat as a turnless bot message. Follow-ups and check-ins run this way. See [proactive-bots.md](./proactive-bots.md).
+
+#### Follow-up
+
+A one-time routine a bot schedules for itself with `akeru_follow_up` (`origin: "bot"`), such as checking CI in 20 minutes. It needs no review and runs as a quiet run.
+
+#### Check-in
+
+A bot's periodic quiet run (`origin: "proactive"`), every 4 hours from 09:00 to 21:00 in its direct chat, while its proactivity is `on`.
+
+#### Proactivity
+
+A bot's setting for reaching out on its own: `off`, `light` (follow-ups only, the default), or `on` (follow-ups and check-ins). Stored as `{ level, timezone }` on the bot.
+
 ### Channels
 
 External channels connect a messaging conversation (Telegram, Slack, Discord, iMessage, or WhatsApp) to normal Akeru orchestration. See [channels.md](./channels.md) and the [user guide](../user/channels.md).
@@ -170,6 +211,17 @@ person. The state machine and the controller that serializes RPC calls live in
 client renders it; mobile only points to desktop or web. See
 [computer-control.md](./computer-control.md#client-lifecycle).
 
+### Voice chat
+
+The iPhone name for a composed voice call: record one utterance, transcribe it, send it as a chat
+turn, speak the correlated reply, and listen again. The loop and its RPC adapters are
+`runComposedVoiceCall` and `composedVoiceAdapters` in `packages/client-runtime/src/voice.ts`, shared
+with the web composed call. Mobile adds the call phases, mute, and availability in
+`apps/mobile/src/features/voiceChat`. In the environment's composed mode, a direct bot chat starts a
+server call and binds requests to its `callId`; group chats and OpenAI realtime mode use the
+standalone `voice.transcribe` and `voice.synthesize` path. ChatGPT realtime voice needs WebRTC, so
+iPhone hides voice chat in that mode.
+
 ### Stored-reply playback
 
 Reading an existing assistant message on the current client speaker. Identity, spoken-text conversion, playback ownership, and the client-local automatic-readout preference live in `packages/client-runtime/src/replyPlayback`. Synthesis credentials and the speech operation belong to the live-call voice work, not this module. See [reply-playback.md](./reply-playback.md).
@@ -181,6 +233,10 @@ A consumer AI account that a user connects through OAuth, such as ChatGPT, Claud
 ### Image provider
 
 The subscription that creates images for a bot, ChatGPT or Grok, chosen per bot or by the global default and independent of the bot's chat provider. Bots reach it through the `generate_image` tool, and each finished image is saved as an ordinary chat attachment. See [image-generation.md](./image-generation.md).
+
+### Computer (iPhone copy)
+
+The iPhone app's user-facing word for an [environment](../../AGENTS.md#a-small-glossary): "Connect to your computer", **Settings > Computers**. Only copy changes; code, contracts, routes, and logs keep `environment`.
 
 ### Interface language
 
@@ -205,6 +261,21 @@ The single bridge where Promise-based code (Mastra callbacks, tool handlers, lib
 #### Runtime mode
 
 The safety/access mode for a thread or session. [The contracts][1] define four values: `approval-required`, `auto-accept-edits`, `auto`, and `full-access`. See [permission modes][18].
+
+#### Auto-review rule
+
+An environment-wide decision for one approval action, such as allowing sends or asking before
+commands on the user's computer. Rules live in server settings as `approvalRules` and override the
+default approval behavior of the [runtime mode](#runtime-mode). See [permission modes][18] and the
+approval section of [providers.md][16].
+
+#### Approval intent
+
+What a bot wants to do when it asks for approval, in plain words: send, delete, publish, pay, use a
+password, sign, run a command, read or change a file, use an app, or a generic "needs your OK".
+`approvalIntent` in `packages/contracts/src/approvalIntent.ts` derives it from a request's kind,
+action, tool, and app. Client headings ("Ada wants to send a message") and push bodies use it; the
+raw command or arguments go in a collapsed details row.
 
 #### Interaction mode
 

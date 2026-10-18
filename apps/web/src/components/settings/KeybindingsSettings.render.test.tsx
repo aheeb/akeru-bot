@@ -53,7 +53,10 @@ describe("KeybindingsSettingsPanel", () => {
     expect(html).not.toContain("Jump to chat 4");
     expect(html).toContain('aria-expanded="false"');
     expect(html).toContain("Change shortcut for Open command palette, currently ⌘ K");
-    expect(html).toContain("Add condition for Open command palette");
+    // Conditions and the shortcuts file wait behind the collapsed Advanced section.
+    expect(html).not.toContain("Add condition for Open command palette");
+    expect(html).toContain("data-advanced-disclosure");
+    expect(html).not.toContain("keybindings.json");
     expect(html).not.toContain("Conflicts");
   });
 

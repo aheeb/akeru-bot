@@ -15,6 +15,7 @@ describe("buildHomeListFilterMenu", () => {
       selectedProjectKey: "environment-1:project-1",
       onEnvironmentChange: vi.fn(),
       onProjectChange,
+      t: (message) => message,
     });
 
     const projectMenu = menu.items.find(

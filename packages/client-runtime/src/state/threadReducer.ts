@@ -328,9 +328,17 @@ export function applyThreadDetailEvent(
           ? { attachments: event.payload.attachments }
           : {}),
         turnId: event.payload.turnId,
+        // Group chats label each reply by the bot that wrote it.
+        ...(event.payload.respondingBotId != null
+          ? { respondingBotId: event.payload.respondingBotId }
+          : {}),
         authorPersonId: event.payload.authorPersonId ?? null,
         authorDisplayName: event.payload.authorDisplayName ?? null,
         channelOrigin: event.payload.channelOrigin ?? null,
+        // Null is a card this build cannot read; it keeps the message a card post,
+        // so clients show its text fallback where the card would be.
+        ...(event.payload.card !== undefined ? { card: event.payload.card } : {}),
+        ...(event.payload.cardReply != null ? { cardReply: event.payload.cardReply } : {}),
         streaming: event.payload.streaming,
         createdAt: event.payload.createdAt,
         updatedAt: event.payload.updatedAt,
@@ -350,10 +358,15 @@ export function applyThreadDetailEvent(
                       : entry.text,
                   streaming: message.streaming,
                   ...(message.turnId !== undefined ? { turnId: message.turnId } : {}),
+                  ...(message.respondingBotId != null
+                    ? { respondingBotId: message.respondingBotId }
+                    : {}),
                   ...(message.streaming ? {} : { updatedAt: message.updatedAt }),
                   ...(message.attachments !== undefined
                     ? { attachments: message.attachments }
                     : {}),
+                  ...(message.card !== undefined ? { card: message.card } : {}),
+                  ...(message.cardReply != null ? { cardReply: message.cardReply } : {}),
                 },
           )
         : Arr.append(thread.messages, message);
@@ -419,6 +432,28 @@ export function applyThreadDetailEvent(
           checkpoints,
           latestTurn,
           updatedAt: event.occurredAt,
+        },
+      };
+    }
+
+    case "thread.message-card-responded": {
+      if (!thread.messages.some((entry) => entry.id === event.payload.messageId)) {
+        return { kind: "unchanged" };
+      }
+      return {
+        kind: "updated",
+        thread: {
+          ...thread,
+          messages: thread.messages.map((entry) =>
+            entry.id === event.payload.messageId
+              ? {
+                  ...entry,
+                  cardResponse: event.payload.response,
+                  updatedAt: event.payload.updatedAt,
+                }
+              : entry,
+          ),
+          updatedAt: event.payload.updatedAt,
         },
       };
     }

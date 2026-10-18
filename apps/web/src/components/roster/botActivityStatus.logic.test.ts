@@ -89,7 +89,7 @@ describe("deriveBotActivity", () => {
         [started("bash -lc ls", "call-1", { itemType: "command_execution" })],
         runningTurn,
       ).label,
-    ).toBe("Running a command");
+    ).toBe("Working on it");
   });
 
   it("shows the newest open tool when calls overlap", () => {

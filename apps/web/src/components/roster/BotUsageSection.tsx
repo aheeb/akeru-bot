@@ -3,6 +3,7 @@ import { createTranslator } from "@akeru/client-runtime/i18n";
 import { useMemo } from "react";
 
 import { useI18n } from "../../i18n";
+import { AdvancedDisclosure } from "../settings/AdvancedDisclosure";
 import { botUsageEnvironment } from "../../state/botUsage";
 import { useEnvironmentQuery } from "../../state/query";
 
@@ -64,14 +65,6 @@ export function BotUsageSection({
             <span className="text-right">
               {formatUsageMeasurement(snapshot.measurements.output, t, formatNumber)}
             </span>
-            <span className="text-muted-foreground">{t("Observer")}</span>
-            <span className="text-right">
-              {formatUsageMeasurement(snapshot.measurements.observer, t, formatNumber)}
-            </span>
-            <span className="text-muted-foreground">{t("Reflector")}</span>
-            <span className="text-right">
-              {formatUsageMeasurement(snapshot.measurements.reflector, t, formatNumber)}
-            </span>
             <span className="text-muted-foreground">{t("Cap")}</span>
             <span className="text-right">
               {snapshot.usageCap
@@ -119,6 +112,19 @@ export function BotUsageSection({
                 {t("Some provider usage is unavailable.")}
               </span>
             ) : null}
+            {/* Tokens spent on memory upkeep, which most people never need to see. */}
+            <AdvancedDisclosure className="col-span-2">
+              <div className="grid grid-cols-2 gap-x-5 gap-y-2">
+                <span className="text-muted-foreground">{t("Observer")}</span>
+                <span className="text-right">
+                  {formatUsageMeasurement(snapshot.measurements.observer, t, formatNumber)}
+                </span>
+                <span className="text-muted-foreground">{t("Reflector")}</span>
+                <span className="text-right">
+                  {formatUsageMeasurement(snapshot.measurements.reflector, t, formatNumber)}
+                </span>
+              </div>
+            </AdvancedDisclosure>
           </div>
         )}
       </div>

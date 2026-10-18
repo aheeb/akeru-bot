@@ -17,6 +17,7 @@ import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
+import { BotInboxService } from "../bot-inbox/service.ts";
 import { ServerConfig } from "../config.ts";
 import { OrchestrationEngineLive } from "../orchestration/Layers/OrchestrationEngine.ts";
 import { OrchestrationProjectionPipelineLive } from "../orchestration/Layers/ProjectionPipeline.ts";
@@ -309,14 +310,24 @@ it.effect("settles scheduled runs whose bot work a restart failed, once", () =>
       assert.equal(run?.status, "failed");
       assert.deepStrictEqual(run?.failure, {
         kind: "execution",
-        message: ServerRuntimeStartup.DELEGATION_RESTART_FAILURE_MESSAGE,
+        message: "Interrupted by a restart.",
       });
     }
     assert.deepStrictEqual(first.recoverable, []);
     const routine = (first.readModel.routines ?? []).find(
       (candidate) => candidate.id === ROUTINE_ID,
     );
-    assert.notEqual(routine?.lifecycle, "running");
+    // The restart is not the routine's fault: it stays on for its next slot.
+    assert.equal(routine?.enabled, true);
+    assert.equal(routine?.lifecycle, "enabled");
+    assert.equal(routine?.latestFailure, null);
+    assert.equal(routine?.nextRunAt, "2026-09-28T13:00:00.000Z");
+    const inbox = BotInboxService.forSecretsDir((yield* ServerConfig).secretsDir);
+    inbox.reload();
+    assert.deepStrictEqual(
+      inbox.list().filter((item) => item.kind === "routine-failure"),
+      [],
+    );
 
     // A second startup finds nothing left to settle.
     yield* Effect.gen(function* () {

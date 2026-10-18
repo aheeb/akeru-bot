@@ -43,7 +43,7 @@ export type ComposerMentionItemBot = ComposerMentionBot & {
   readonly canTakeWork?: boolean;
 };
 
-const CANNOT_TAKE_WORK = "Cannot take handed-off work";
+type MentionCopy = "Bot" | "Chat" | "Cannot take handed-off work" | "Preview browser";
 
 // Marks only a saved engine on a known provider that cannot take handed-off work.
 function botTakesDelegatedWork(
@@ -89,7 +89,10 @@ export function buildComposerMentionItems(input: {
   readonly currentThreadId: string;
   readonly currentProjectId: string | null;
   readonly matchedIds: ReadonlySet<string>;
+  /** Translates the row details; English when omitted. */
+  readonly translate?: (message: MentionCopy) => string;
 }): ComposerCommandItem[] {
+  const t = input.translate ?? ((message: MentionCopy) => message);
   const query = input.query.toLowerCase();
   const items: ComposerCommandItem[] = [];
   if (input.browserAvailable && !isThreadMentionQuery(query) && "browser".startsWith(query)) {
@@ -97,7 +100,7 @@ export function buildComposerMentionItems(input: {
       id: "mention:browser",
       type: "browser-mention",
       label: BROWSER_MENTION_LABEL,
-      description: "Preview browser",
+      description: t("Preview browser"),
     });
   }
   if (!isThreadMentionQuery(query)) {
@@ -111,8 +114,10 @@ export function buildComposerMentionItems(input: {
         label: bot.name,
         description:
           bot.canTakeWork === false
-            ? [composerBotMentionDetail(bot, bots), CANNOT_TAKE_WORK].filter(Boolean).join(", ")
-            : (composerBotMentionDetail(bot, bots) ?? "Bot"),
+            ? [composerBotMentionDetail(bot, bots), t("Cannot take handed-off work")]
+                .filter(Boolean)
+                .join(", ")
+            : (composerBotMentionDetail(bot, bots) ?? t("Bot")),
       });
     }
   }
@@ -131,7 +136,7 @@ export function buildComposerMentionItems(input: {
       type: "thread-mention",
       threadId: thread.id,
       label: thread.title,
-      description: "Chat",
+      description: t("Chat"),
     });
   }
   return items;

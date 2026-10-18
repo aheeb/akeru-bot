@@ -2,6 +2,7 @@ import * as Cause from "effect/Cause";
 
 import {
   VOICE_AUDIO_MAX_BYTES,
+  XAI_TRANSCRIPTION_FAILURES,
   type EnvironmentId,
   type VoiceTranscribeInput,
 } from "@akeru/contracts";
@@ -16,28 +17,42 @@ export const VOICE_DICTATION_LIMITS: Partial<DictationLimits> = {
 
 export const DICTATION_TRANSCRIPTION_UNAVAILABLE = {
   disabled: "Voice is turned off. Turn it on in Settings, Voice.",
-  noProvider: "Connect a transcription provider in Settings, Voice.",
+  noProvider: "Connect a transcription provider in Settings, Voice on desktop or web.",
+  noGrok:
+    "Sign in to Grok in Settings, Providers, or add an xAI API key in Settings, Voice on desktop or web.",
 } as const;
 
 export type DictationTranscriptionCapability =
   | { readonly available: true; readonly provider: string }
   | { readonly available: false; readonly reason: string };
 
-/** Mirrors the server's standalone transcription path: voice enabled and a connected provider key. */
+/**
+ * Mirrors the server's standalone transcription path: voice enabled and a connected provider key.
+ * Grok also counts as connected through the environment's Grok login (`signedIn`).
+ */
 export function dictationTranscriptionCapability(input: {
   readonly voice?: { readonly enabled?: boolean; readonly transcriptionProvider?: string };
-  readonly providers?: ReadonlyArray<{ readonly provider: string; readonly connected: boolean }>;
+  readonly providers?: ReadonlyArray<{
+    readonly provider: string;
+    readonly connected: boolean;
+    readonly signedIn?: boolean;
+  }>;
 }): DictationTranscriptionCapability {
   if (input.voice?.enabled === false) {
     return { available: false, reason: DICTATION_TRANSCRIPTION_UNAVAILABLE.disabled };
   }
   const provider = input.voice?.transcriptionProvider ?? "openai";
   const connected = input.providers?.some(
-    (status) => status.provider === provider && status.connected,
+    (status) => status.provider === provider && (status.connected || status.signedIn === true),
   );
-  return connected
-    ? { available: true, provider }
-    : { available: false, reason: DICTATION_TRANSCRIPTION_UNAVAILABLE.noProvider };
+  if (connected) return { available: true, provider };
+  return {
+    available: false,
+    reason:
+      provider === "xai"
+        ? DICTATION_TRANSCRIPTION_UNAVAILABLE.noGrok
+        : DICTATION_TRANSCRIPTION_UNAVAILABLE.noProvider,
+  };
 }
 
 const MEDIA_TYPES: Readonly<Record<string, VoiceTranscribeInput["mimeType"]>> = {
@@ -92,13 +107,23 @@ type TranscribeResult =
   | { readonly _tag: "Success"; readonly value: { readonly text: string } }
   | { readonly _tag: "Failure"; readonly cause: unknown };
 
-function failureReason(cause: unknown): string | null {
+/** Grok failures carry fixed server wording that is more specific than the generic message. */
+const PROVIDER_SPECIFIC_MESSAGES: ReadonlySet<string> = new Set(
+  Object.values(XAI_TRANSCRIPTION_FAILURES),
+);
+
+function failureMessage(cause: unknown): string | null {
   const error = Cause.isCause(cause) ? Cause.squash(cause) : cause;
   if (typeof error !== "object" || error === null) return null;
-  const record = error as { readonly _tag?: unknown; readonly reason?: unknown };
-  return record._tag === "VoiceCallError" && typeof record.reason === "string"
-    ? record.reason
-    : null;
+  const record = error as {
+    readonly _tag?: unknown;
+    readonly reason?: unknown;
+    readonly message?: unknown;
+  };
+  if (record._tag !== "VoiceCallError" || typeof record.reason !== "string") return null;
+  if (typeof record.message === "string" && PROVIDER_SPECIFIC_MESSAGES.has(record.message))
+    return record.message;
+  return FAILURE_MESSAGES[record.reason] ?? null;
 }
 
 /** Binds dictation to the environment's `voice.transcribe` RPC, cancelling it server-side on abort. */
@@ -139,8 +164,7 @@ export function createVoiceDictationTranscriber(options: {
       });
       signal.throwIfAborted();
       if (result._tag === "Success") return result.value.text;
-      const reason = failureReason(result.cause);
-      throw new Error((reason && FAILURE_MESSAGES[reason]) ?? "Transcription failed. Try again.");
+      throw new Error(failureMessage(result.cause) ?? "Transcription failed. Try again.");
     } finally {
       signal.removeEventListener("abort", abort);
     }

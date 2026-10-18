@@ -9,6 +9,9 @@ The page warns when two commands share the same keys and only one of them can ru
 for a narrower context, such as while the model picker is open, overrides the broader one there and
 is not a conflict.
 
+Open **Advanced** below the search box to see when each shortcut applies and change it, and to
+open the shortcuts file. Closing **Advanced** hides those conditions again; it does not remove them.
+
 The same configuration lives in `~/.akeru/userdata/keybindings.json` on the machine running the
 server. Akeru merges your rules with the built-in defaults. It keeps a default when no custom rule
 claims that command. An absent or empty file therefore still resolves to the built-in shortcuts.
@@ -45,7 +48,7 @@ older versions, such as `terminal.toggle`, `diff.toggle`, `filePicker.toggle`, o
 still load but no longer do anything. **Settings > Keyboard** hides them.
 
 `themeEditor.toggle` opens or closes the floating theme editor and defaults to
-`mod+alt+shift+t`. Select a color label to spotlight the elements that use it; select the label
+`mod+alt+shift+t`. You can also open it from **Settings > Appearance > Advanced > Edit theme colors**. Select a color label to spotlight the elements that use it; select the label
 again to clear the spotlight. The swatch and hex field keep that color selected while you edit it.
 Advanced mode groups related app tokens into a smaller set of color families. Changing a family
 updates its paired text and interaction states while leaving every unrelated imported color intact.
@@ -54,22 +57,22 @@ successful pick; its hover glow and badge preview the element and color family t
 **Cancel** or `Escape` exits Inspect and clears its selection and spotlight.
 
 `thread.jump.1` through `thread.jump.9` switch to the matching bot and default to `mod+1` through
-`mod+9`. Pinned bots come first. Other bots follow their section and roster order. Groups do not
+`mod+9`. Favorite bots come first. Other bots follow their section and roster order. Groups do not
 take a shortcut number.
 
 These chat commands have no default shortcut. Add one from **Settings > Keyboard** to use them:
 
 - `chat.new` (**New chat**) starts a fresh chat with the open bot, once its current chat has a
   message.
-- `thread.settle` (**Settle chat**) settles the open chat.
 - `thread.previous` and `thread.next` (**Previous bot** and **Next bot**) move through bots in the
   same order as the numbered shortcuts, wrapping at either end.
 
-`chat.newLocal` is retired. Rules for it still load but do nothing, and **Settings > Keyboard** hides
-it.
+`chat.newLocal` and `thread.settle` are retired. Rules for them still load but do nothing, and
+**Settings > Keyboard** hides them.
 
-The command palette runs app actions: switch between light and dark mode, toggle the theme editor,
-and open plugins, usage, feedback, archived chats, or settings. While a chat is open, it also lists
+The command palette lists your bots first; select one to open its chat. It also offers **New bot**
+and **New group**, and runs app actions: switch between light and dark mode, and open plugins,
+usage, feedback, archived chats, or settings. While a chat is open, it also lists
 that chat's actions under **This chat**. Type to filter the list. Typing also searches your chats
 by title and message under **Chats**; see [Organize chats](./chats.md#find-a-chat).
 

@@ -60,6 +60,54 @@ describe("AkeruMemoryTurnHarness", () => {
     },
   );
 
+  it("counts a message steered into a running turn toward the next review", async () => {
+    const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "akeru-steer-harness-"));
+    const store = new BotMemoryStore(root);
+    const botId = BotId.make("bot-steer-harness");
+    try {
+      for (let prompt = 0; prompt < 9; prompt += 1) {
+        const seed = await store.reserveReviewCadence(botId);
+        await store.settleReviewCadence(seed, true);
+      }
+      await new AkeruMemoryTurnHarness(store).recordReadInput(
+        { botId, groupId: null, groupMemberBotIds: [] },
+        { threadId: "current", groupId: null, text: "Actually, I prefer tea." },
+      );
+      expect(await store.readReviewCadence(botId)).toMatchObject({
+        acceptedPromptCount: 10,
+        dueOnNextAcceptedPrompt: true,
+      });
+      const next = await store.reserveReviewCadence(botId);
+      expect(next.reviewInputs.map((input) => input.text)).toEqual(["Actually, I prefer tea."]);
+    } finally {
+      NodeFS.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("leaves the review cadence alone for a quiet run's hidden prompt", async () => {
+    const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "akeru-quiet-harness-"));
+    const store = new BotMemoryStore(root);
+    const botId = BotId.make("bot-quiet-harness");
+    try {
+      for (let prompt = 0; prompt < 10; prompt += 1) {
+        const seed = await store.reserveReviewCadence(botId);
+        await store.settleReviewCadence(seed, true);
+      }
+      const before = await store.readReviewCadence(botId);
+      const turn = await new AkeruMemoryTurnHarness(store).admit({
+        access: { botId, groupId: null, groupMemberBotIds: [] },
+        input: { threadId: "quiet-thread-1", groupId: null, text: "This is a quiet check-in." },
+        reviewCadence: false,
+      });
+      expect(turn.reviewIncluded).toBe(false);
+      expect(turn.context).not.toContain("<automatic-memory-review>");
+      await turn.finishForeground(true, "foreground");
+      expect(await store.readReviewCadence(botId)).toEqual(before);
+    } finally {
+      NodeFS.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("uses the same lifecycle for a deferred review", async () => {
     const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "akeru-deferred-harness-"));
     const store = new BotMemoryStore(root);

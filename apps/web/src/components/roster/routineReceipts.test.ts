@@ -13,6 +13,8 @@ import {
   deriveRoutineReceipts,
   mergeBotConversationTimeline,
   mergeRoutineRunHistory,
+  needsOlderRoutineRuns,
+  receiptsWithinLoadedHistory,
   routineReceiptLabelText,
 } from "./routineReceipts";
 
@@ -106,7 +108,7 @@ describe("deriveRoutineReceipts", () => {
     expect(archived.every((receipt) => receipt.archived)).toBe(true);
   });
 
-  it("derives durable creation, enablement, start, and completion rows", () => {
+  it("leaves only the creation row once a run finished: the bot's reply is the result", () => {
     expect(deriveRoutineReceipts(routine.targetThreadId, [routine], [run])).toEqual([
       {
         id: "routine-created:routine-1",
@@ -114,19 +116,22 @@ describe("deriveRoutineReceipts", () => {
         text: "Routine “Daily digest” was created",
         tone: "info",
       },
-      {
-        id: "routine-run-started:run-1",
-        createdAt: "2026-09-19T09:00:00.000Z",
-        text: "“Daily digest” started a run",
-        tone: "info",
-      },
-      {
-        id: "routine-run-finished:run-1",
-        createdAt: "2026-09-19T09:01:00.000Z",
-        text: "“Daily digest” finished: 2 files changed",
-        tone: "success",
-      },
     ]);
+  });
+
+  it("leaves no notes for follow-ups and check-ins, which run quietly", () => {
+    const followUp = { ...routine, id: RoutineId.make("follow-up-1"), origin: "bot" } as Routine;
+    const checkIn = {
+      ...routine,
+      id: RoutineId.make("check-in-1"),
+      origin: "proactive",
+    } as Routine;
+    expect(
+      deriveRoutineReceipts(routine.targetThreadId, [followUp, checkIn], [
+        { ...run, routineId: followUp.id },
+        { ...run, id: "run-2", routineId: checkIn.id },
+      ] as RoutineRun[]),
+    ).toEqual([]);
   });
 
   it("shows a started row while a run is in flight", () => {
@@ -185,6 +190,34 @@ describe("deriveRoutineReceipts", () => {
       text: "“Daily digest” failed: The workspace is missing",
       tone: "error",
     });
+  });
+
+  it("reports a run a restart cut off as a note, not a failure", () => {
+    const interrupted = (trigger: string) =>
+      ({
+        ...run,
+        id: `run-${trigger}`,
+        trigger,
+        status: "failed",
+        result: null,
+        failure: { kind: "execution", message: "Interrupted by a restart.", interrupted: true },
+        completedAt: "2026-09-19T09:02:00.000Z",
+      }) as unknown as RoutineRun;
+    const scheduled = deriveRoutineReceipts(
+      routine.targetThreadId,
+      [routine],
+      [interrupted("scheduled")],
+    );
+    expect(scheduled[2]).toMatchObject({
+      text: "“Daily digest” was interrupted by a restart and runs again at its next time",
+      tone: "info",
+    });
+    const manual = deriveRoutineReceipts(
+      routine.targetThreadId,
+      [routine],
+      [interrupted("manual")],
+    );
+    expect(manual[2]?.text).toBe("“Daily digest” was interrupted by a restart");
   });
 
   it("drops a server stack stored with a failed run", () => {
@@ -252,5 +285,41 @@ describe("routineReceiptLabelText", () => {
     expect(routineReceiptLabelText("Did it run?  ")).toBe("Did it run");
     expect(routineReceiptLabelText("例行任务已暂停。")).toBe("例行任务已暂停");
     expect(routineReceiptLabelText("Daily digest ran")).toBe("Daily digest ran");
+  });
+
+  it("holds back receipts older than the loaded messages while earlier turns are unloaded", () => {
+    const receipts = [
+      { id: "old", createdAt: "2026-09-19T08:00:00.000Z" },
+      { id: "new", createdAt: "2026-09-19T10:00:00.000Z" },
+    ];
+    const oldest = "2026-09-19T09:00:00.000Z";
+
+    expect(receiptsWithinLoadedHistory(receipts, oldest, true).map((r) => r.id)).toEqual(["new"]);
+    expect(receiptsWithinLoadedHistory(receipts, oldest, false)).toBe(receipts);
+    expect(receiptsWithinLoadedHistory(receipts, undefined, true)).toBe(receipts);
+  });
+});
+
+describe("needsOlderRoutineRuns", () => {
+  const runs = [
+    { createdAt: "2026-09-19T09:00:00.000Z" },
+    { createdAt: "2026-09-18T09:00:00.000Z" },
+  ];
+
+  it("asks for older runs while every loaded run is newer than the loaded messages", () => {
+    expect(needsOlderRoutineRuns(runs, "run-2", "2026-09-17T12:00:00.000Z")).toBe(true);
+  });
+
+  it("stops once the loaded runs reach back past the oldest message", () => {
+    expect(needsOlderRoutineRuns(runs, "run-2", "2026-09-18T12:00:00.000Z")).toBe(false);
+  });
+
+  it("stops when no older runs remain", () => {
+    expect(needsOlderRoutineRuns(runs, null, "2026-09-17T12:00:00.000Z")).toBe(false);
+  });
+
+  it("waits for the first page and for a loaded message", () => {
+    expect(needsOlderRoutineRuns([], "run-2", "2026-09-17T12:00:00.000Z")).toBe(false);
+    expect(needsOlderRoutineRuns(runs, "run-2", undefined)).toBe(false);
   });
 });

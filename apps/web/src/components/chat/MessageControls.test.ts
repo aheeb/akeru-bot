@@ -147,4 +147,21 @@ describe("message controls", () => {
     expect(flush).toContain("-ms-1.5");
     expect(inset).not.toContain("-ms-1.5");
   });
+
+  it("shows the sent time at the bar's outer end, away from the bubble", () => {
+    const sentAt = "2026-10-16T18:04:00.000Z";
+    const reply = renderToStaticMarkup(
+      createElement(MessageControls, { copyText: "Hello", sentAt }),
+    );
+    const own = renderToStaticMarkup(
+      createElement(MessageControls, { copyText: "Hello", sentAt, align: "end" }),
+    );
+
+    expect(reply).toMatch(new RegExp(`<time[^>]*datetime="${sentAt}"`, "i"));
+    expect(reply.indexOf("<time")).toBeGreaterThan(reply.indexOf("Copy message"));
+    expect(own.indexOf("<time")).toBeLessThan(own.indexOf("Copy message"));
+    expect(
+      renderToStaticMarkup(createElement(MessageControls, { copyText: "Hello" })),
+    ).not.toContain("<time");
+  });
 });

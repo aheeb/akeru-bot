@@ -45,10 +45,8 @@ import type { MessageReplyTarget } from "../chat/MessageControls";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
 import { toastManager } from "../ui/toast";
 import { useI18n } from "../../i18n";
-import { BotComposerModelControl } from "./BotComposerModelControl";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { clearBotDraft, readBotDraft, writeBotDraft } from "./botDraftStore";
-import { useRosterStore } from "./rosterStore";
 import {
   BotPromptAttachments,
   buildBotPromptAttachmentPreview,
@@ -64,9 +62,6 @@ import {
   type BotPromptMentionItem,
   removeBotPromptMention,
 } from "./botPromptMentions.logic";
-import { applyBotPromptCommand, botPromptCommandTrigger } from "./botPromptCommands.logic";
-import { BotPromptCommandMenu, type BotPromptCommandMenuHandle } from "./BotPromptCommandMenu";
-import type { ComposerProviderCatalog } from "../chat/composerProviderMenuItems";
 import {
   BotPromptMentionChips,
   BotPromptMentionMenu,
@@ -80,7 +75,7 @@ export type BotComposerState = "stopped" | "sending" | "ready" | "empty";
 /**
  * The composer's visible state. `stopped` means sending is unavailable, `sending` means a
  * turn is still running, `ready` means this draft can go now. A running turn never blocks a
- * ready draft: a follow-up still sends and queues behind the turn.
+ * ready draft: a follow-up still sends, and the bot reads it in the running turn.
  */
 export function botComposerState(input: {
   readonly disabled: boolean;
@@ -166,20 +161,6 @@ export function restoreBotStashPrompt(currentPrompt: string, stashedPrompt: stri
     : stashedPrompt;
 }
 
-/**
- * The `$` or `/` token the command picker opens for. A null catalog still opens it so
- * the picker can say a provider is missing; only an omitted catalog turns it off.
- */
-export function botPromptCommandMenuTrigger(input: {
-  readonly draft: string;
-  readonly caret: number | null;
-  readonly readOnly: boolean;
-  readonly commandCatalog: ComposerProviderCatalog | null | undefined;
-}) {
-  if (input.readOnly || input.commandCatalog === undefined || input.caret === null) return null;
-  return botPromptCommandTrigger(input.draft, input.caret);
-}
-
 export function BotPromptComposer({
   botName,
   draftKey,
@@ -187,7 +168,6 @@ export function BotPromptComposer({
   readOnly = false,
   mentionBots = EMPTY_MENTION_BOTS,
   mentionScope = null,
-  commandCatalog,
   activitySlot = null,
   busy = false,
   pendingActionSlot = null,
@@ -196,7 +176,6 @@ export function BotPromptComposer({
   replyPreview,
   onCancelReply,
   sendBlockedDescriptionId,
-  onAddressedBotChange,
   onSubmit,
 }: {
   botName: string;
@@ -206,14 +185,9 @@ export function BotPromptComposer({
   mentionBots?: ReadonlyArray<MentionBot>;
   /** Enables `@browser` and `@chat:` mentions for this chat's environment. */
   mentionScope?: BotPromptMentionScope | null;
-  /**
-   * The answering provider's skills and commands, offered by the `$` and `/` pickers.
-   * Null keeps the pickers open with a connect-a-provider line; omit it to turn them off.
-   */
-  commandCatalog?: ComposerProviderCatalog | null;
   /** Live turn status, docked above the prompt box where it stays visible without scrolling. */
   activitySlot?: ReactNode;
-  /** A turn is still running, so sending again would queue behind it. */
+  /** A turn is still running; a message sent now joins it. */
   busy?: boolean;
   /** Rendered above the prompt box so a pending decision reads as part of the composer. */
   pendingActionSlot?: ReactNode;
@@ -223,31 +197,17 @@ export function BotPromptComposer({
   onCancelReply?: () => void;
   /** Id of the element explaining why Send is off, announced with the Send button. */
   sendBlockedDescriptionId?: string | undefined;
-  /** Reports the bot the draft's mention addresses, or null when it addresses none. */
-  onAddressedBotChange?: (botId: string | null) => void;
   onSubmit: (prompt: string, files: readonly File[], respondingBotId?: string) => Promise<boolean>;
 }) {
   const { t, plural } = useI18n();
   const prefersReducedMotion = useReducedMotion();
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
-  // A bot chat keys its draft by bot id; group and onboarding composers namespace
-  // theirs, so a key that names a live bot is the one composer that speaks for it.
-  const composerBotId = useRosterStore((state) =>
-    draftKey !== undefined &&
-    state.bots.some((bot) => bot.id === draftKey && bot.archivedAt === null)
-      ? draftKey
-      : null,
-  );
   const [draft, setDraft] = useState(() => (draftKey ? readBotDraft(draftKey) : ""));
   // Bumped whenever the draft is sent, stashed, or swapped, so a late transcript is dropped.
   const [dictationGeneration, setDictationGeneration] = useState(0);
   const mentionHintId = useId();
   const draftMention = resolveBotMention(draft, mentionBots);
   const mentionHint = botMentionHint(draftMention, t);
-  const addressedBotId = draftMention.kind === "bot" ? draftMention.botId : null;
-  useEffect(() => {
-    onAddressedBotChange?.(addressedBotId);
-  }, [addressedBotId, onAddressedBotChange]);
   const [attachments, setAttachments] = useState<BotPromptAttachment[]>([]);
   const [failedAttachmentIds, setFailedAttachmentIds] = useState<ReadonlySet<string>>(
     () => new Set(),
@@ -260,11 +220,9 @@ export function BotPromptComposer({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const promptInputRef = useRef<HTMLTextAreaElement>(null);
   const mentionMenuRef = useRef<BotPromptMentionMenuHandle>(null);
-  const commandMenuRef = useRef<BotPromptCommandMenuHandle>(null);
   const mentionListboxId = useId();
   const [caret, setCaret] = useState<number | null>(null);
   const [dismissedMentionStart, setDismissedMentionStart] = useState<number | null>(null);
-  const [dismissedCommandStart, setDismissedCommandStart] = useState<number | null>(null);
   const [activeMentionOptionId, setActiveMentionOptionId] = useState<string | null>(null);
   const revisionRef = useRef(0);
   const stashPulseTimeoutRef = useRef<number | null>(null);
@@ -340,40 +298,6 @@ export function BotPromptComposer({
     },
     [persistDraft],
   );
-  const candidateCommandTrigger = botPromptCommandMenuTrigger({
-    draft,
-    caret,
-    readOnly,
-    commandCatalog,
-  });
-  const commandTrigger =
-    candidateCommandTrigger && candidateCommandTrigger.rangeStart !== dismissedCommandStart
-      ? candidateCommandTrigger
-      : null;
-  const selectCommand = useCallback(
-    (inserted: string) => {
-      const input = promptInputRef.current;
-      if (!input || input.selectionStart === null) return;
-      const trigger = botPromptCommandTrigger(input.value, input.selectionStart);
-      if (!trigger) return;
-      const next = applyBotPromptCommand(input.value, trigger, inserted);
-      persistDraft(next.text);
-      setCaret(next.caret);
-      window.requestAnimationFrame(() => {
-        promptInputRef.current?.focus();
-        promptInputRef.current?.setSelectionRange(next.caret, next.caret);
-      });
-    },
-    [persistDraft],
-  );
-  const closeCommandMenu = useCallback(() => {
-    const input = promptInputRef.current;
-    const trigger =
-      input && input.selectionStart !== null
-        ? botPromptCommandTrigger(input.value, input.selectionStart)
-        : null;
-    setDismissedCommandStart(trigger?.rangeStart ?? null);
-  }, []);
   const closeMentionMenu = useCallback(() => {
     const input = promptInputRef.current;
     const trigger =
@@ -773,11 +697,6 @@ export function BotPromptComposer({
             onToggleMenu={() => setIsStashMenuOpen((open) => !open)}
           />
         </ComposerBanner.Dock>
-        {composerBotId !== null ? (
-          <div className="mb-1 flex min-w-0 items-center px-1" data-testid="bot-composer-model">
-            <BotComposerModelControl botId={composerBotId} disabled={readOnly} />
-          </div>
-        ) : null}
         <AnimatePresence initial={false}>
           {activitySlot ? (
             <motion.div
@@ -818,15 +737,6 @@ export function BotPromptComposer({
               onSelect={selectMention}
               onClose={closeMentionMenu}
               onActiveOptionChange={setActiveMentionOptionId}
-            />
-          ) : null}
-          {commandTrigger && commandCatalog !== undefined ? (
-            <BotPromptCommandMenu
-              ref={commandMenuRef}
-              trigger={commandTrigger}
-              catalog={commandCatalog}
-              onSelect={selectCommand}
-              onClose={closeCommandMenu}
             />
           ) : null}
           <div
@@ -905,17 +815,11 @@ export function BotPromptComposer({
                 if (botPromptMentionTrigger(value, selectionStart) === null) {
                   setDismissedMentionStart(null);
                 }
-                if (botPromptCommandTrigger(value, selectionStart) === null) {
-                  setDismissedCommandStart(null);
-                }
               }}
               onSelect={(event) => setCaret(event.currentTarget.selectionStart)}
               onBlur={() => setCaret(null)}
               onKeyDown={(event) => {
-                if (
-                  (mentionTrigger && mentionMenuRef.current?.handleKeyDown(event)) ||
-                  (commandTrigger && commandMenuRef.current?.handleKeyDown(event))
-                ) {
+                if (mentionTrigger && mentionMenuRef.current?.handleKeyDown(event)) {
                   event.preventDefault();
                   event.stopPropagation();
                   return;
@@ -1027,7 +931,7 @@ export function BotPromptComposer({
                   }
                   data-busy={showBusyMeter || undefined}
                   disabled={!canSubmit || mentionHint !== null}
-                  className="pointer-events-auto flex size-9 items-center justify-center rounded-full bg-foreground text-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:opacity-25 data-busy:opacity-70"
+                  className="chat-accent-fill pointer-events-auto flex size-9 items-center justify-center rounded-full bg-foreground text-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:opacity-25 data-busy:opacity-70"
                 >
                   {showBusyMeter ? <LoaderMeter /> : <ArrowUpIcon className="size-5" />}
                 </button>

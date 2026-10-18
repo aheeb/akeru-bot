@@ -11,6 +11,9 @@ import {
   AuthSessionId,
   ChannelDeliveryState,
   ChatAttachment,
+  ChatCard,
+  ChatCardReply,
+  ChatCardResponse,
   ChannelMessageOrigin,
   MessageId,
   OrchestrationMessageReaction,
@@ -40,6 +43,9 @@ export const ProjectionThreadMessage = Schema.Struct({
   text: Schema.String,
   attachments: Schema.optional(Schema.Array(ChatAttachment)),
   reactions: Schema.optional(Schema.Array(OrchestrationMessageReaction)),
+  card: Schema.optional(Schema.NullOr(ChatCard)),
+  cardResponse: Schema.optional(Schema.NullOr(ChatCardResponse)),
+  cardReply: Schema.optional(Schema.NullOr(ChatCardReply)),
   isStreaming: Schema.Boolean,
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
@@ -47,7 +53,13 @@ export const ProjectionThreadMessage = Schema.Struct({
 export type ProjectionThreadMessage = typeof ProjectionThreadMessage.Type;
 
 export const AppendStreamingProjectionThreadMessage = Schema.Struct(
-  Struct.omit(ProjectionThreadMessage.fields, ["isStreaming", "reactions"]),
+  Struct.omit(ProjectionThreadMessage.fields, [
+    "isStreaming",
+    "reactions",
+    "card",
+    "cardResponse",
+    "cardReply",
+  ]),
 );
 export type AppendStreamingProjectionThreadMessage =
   typeof AppendStreamingProjectionThreadMessage.Type;
@@ -69,6 +81,40 @@ export const HasProjectionThreadAssistantMessageInput = Schema.Struct({
 });
 export type HasProjectionThreadAssistantMessageInput =
   typeof HasProjectionThreadAssistantMessageInput.Type;
+
+export const ProjectionThreadMessagePreview = Schema.Struct({
+  role: Schema.Literals(["user", "assistant"]),
+  text: Schema.String,
+  createdAt: IsoDateTime,
+});
+export type ProjectionThreadMessagePreview = typeof ProjectionThreadMessagePreview.Type;
+
+/** A settled message cut short for prompts: quiet-run chat digests and budget lines. */
+export const ProjectionThreadMessageExcerpt = Schema.Struct({
+  messageId: MessageId,
+  threadId: ThreadId,
+  role: Schema.Literals(["user", "assistant"]),
+  text: Schema.String,
+  respondingBotId: Schema.NullOr(BotId),
+  authorDisplayName: Schema.NullOr(Schema.String),
+  createdAt: IsoDateTime,
+});
+export type ProjectionThreadMessageExcerpt = typeof ProjectionThreadMessageExcerpt.Type;
+
+export const ListRecentProjectionThreadMessagesInput = Schema.Struct({
+  threadId: ThreadId,
+  limit: Schema.Number,
+  maxLength: Schema.Number,
+});
+export type ListRecentProjectionThreadMessagesInput =
+  typeof ListRecentProjectionThreadMessagesInput.Type;
+
+export const ListQuietProjectionThreadMessagesInput = Schema.Struct({
+  botId: BotId,
+  since: IsoDateTime,
+});
+export type ListQuietProjectionThreadMessagesInput =
+  typeof ListQuietProjectionThreadMessagesInput.Type;
 
 export const DeleteProjectionThreadMessagesInput = Schema.Struct({
   threadId: ThreadId,
@@ -117,9 +163,24 @@ export interface ProjectionThreadMessageRepositoryShape {
   ) => Effect.Effect<ReadonlyArray<ProjectionThreadMessage>, ProjectionRepositoryError>;
 
   /** Read the latest user-message timestamp without loading message bodies. */
+  /** The newest settled, readable message, cut for chat-list previews. */
+  readonly getLatestPreview: (
+    input: ListProjectionThreadMessagesInput,
+  ) => Effect.Effect<Option.Option<ProjectionThreadMessagePreview>, ProjectionRepositoryError>;
+
   readonly getLatestUserMessageAt: (
     input: ListProjectionThreadMessagesInput,
   ) => Effect.Effect<ProjectionThreadMessage["createdAt"] | null, ProjectionRepositoryError>;
+
+  /** The newest settled, readable messages of a chat, oldest first, each cut to `maxLength`. */
+  readonly listRecent: (
+    input: ListRecentProjectionThreadMessagesInput,
+  ) => Effect.Effect<ReadonlyArray<ProjectionThreadMessageExcerpt>, ProjectionRepositoryError>;
+
+  /** Messages a bot posted on its own from quiet runs since `since`, oldest first. */
+  readonly listQuietMessagesForBot: (
+    input: ListQuietProjectionThreadMessagesInput,
+  ) => Effect.Effect<ReadonlyArray<ProjectionThreadMessageExcerpt>, ProjectionRepositoryError>;
 
   /**
    * Delete projected thread messages by thread.

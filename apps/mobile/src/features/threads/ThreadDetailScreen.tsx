@@ -1,4 +1,5 @@
 import type { ThreadSilentRun } from "@akeru/client-runtime/silent-run";
+import { ComposerBackdropFade } from "./ComposerBackdropFade";
 import { useMobileI18n } from "../../lib/i18n";
 import { type EnvironmentConnectionPhase } from "@akeru/client-runtime/connection";
 import { presentThreadError, type ThreadErrorContext } from "@akeru/client-runtime/errors";
@@ -43,11 +44,7 @@ import {
   View,
   type GestureResponderEvent,
 } from "react-native";
-import {
-  KeyboardController,
-  KeyboardStickyView,
-  useKeyboardState,
-} from "react-native-keyboard-controller";
+import { KeyboardStickyView, useKeyboardState } from "react-native-keyboard-controller";
 import Animated, {
   Easing,
   FadeInDown,
@@ -56,7 +53,9 @@ import Animated, {
   useSharedValue,
   withTiming,
 } from "react-native-reanimated";
+
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import type { MessageReplyTarget } from "@akeru/client-runtime/message-replies";
 import { useAtomValue } from "@effect/atom-react";
 
 import { ControlPill } from "../../components/ControlPill";
@@ -85,10 +84,19 @@ import {
 import {
   COMPOSER_COLLAPSED_CHROME,
   COMPOSER_EXPANDED_CHROME,
+  COMPOSER_TRANSITION_DURATION_MS,
   ThreadComposer,
   type ThreadComposerProps,
 } from "./ThreadComposer";
 import { ThreadFeed } from "./ThreadFeed";
+import { useReplyHaptics } from "./useReplyHaptics";
+import { BotAvatarView, seededBlobAvatar } from "../../components/BotAvatarView";
+import { botAccentColor } from "@akeru/client-runtime/bot-accent";
+import { useThreadCardActions } from "../../state/use-thread-card-actions";
+import { useThreadCredentialSubmit } from "../../state/use-thread-credential-submit";
+import { useThreadMessageReactions } from "../../state/use-thread-message-reactions";
+import { useMarkThreadVisitedWhileOpen } from "../../state/use-thread-visits";
+import { setThreadReplyTarget, threadReplyTargetAtom } from "../../state/thread-reply-target";
 import type { ThreadContentPresentation } from "./threadContentPresentation";
 import { resolveThreadFeedSubmissionAnchor } from "./thread-feed-live-follow";
 
@@ -119,6 +127,10 @@ export interface ThreadDetailScreenProps {
   readonly threadSyncStatus?: EnvironmentThreadStatus;
   /** Non-null when older turns exist beyond the loaded window. */
   readonly loadEarlier?: { readonly loading: boolean; readonly onLoadEarlier: () => void } | null;
+  /** A message to scroll into view, such as one opened from a bot's Library. */
+  readonly focusMessageId?: string | null;
+  /** Runs once the focused message is in view, or the whole chat loaded without it. */
+  readonly onMessageFocusSettled?: () => void;
   readonly environmentId: EnvironmentId;
   readonly projectWorkspaceRoot: string | null;
   readonly threadCwd: string | null;
@@ -130,6 +142,7 @@ export interface ThreadDetailScreenProps {
   readonly onOpenConnectionEditor: () => void;
   readonly onChangeDraftMessage: (value: string) => void;
   readonly onPickDraftImages: () => Promise<void>;
+  readonly onTakeDraftPhoto?: () => Promise<void>;
   readonly onNativePasteImages: (uris: ReadonlyArray<string>) => Promise<void>;
   readonly onRemoveDraftImage: (imageId: string) => void;
   readonly onStopThread: () => void;
@@ -265,11 +278,16 @@ const ThreadDraftComposer = memo(function ThreadDraftComposer(
     environmentId: props.environmentId,
     threadId,
   });
+  const threadKey = scopedThreadKey(props.environmentId, threadId);
+  const replyTarget = useAtomValue(threadReplyTargetAtom(threadKey));
+  const cancelReply = useCallback(() => setThreadReplyTarget(threadKey, null), [threadKey]);
   return (
     <ThreadComposer
       {...composerProps}
       draftMessage={draftMessage}
       draftAttachments={draftAttachments}
+      replyTarget={replyTarget}
+      onCancelReply={cancelReply}
     />
   );
 });
@@ -279,11 +297,77 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
   const insets = useSafeAreaInsets();
   const groups = useAtomValue(environmentGroupsAtom(props.environmentId));
   const groupId = props.selectedThread.groupId ?? null;
+  const botId = props.selectedThread.botId ?? null;
+  const botAvatar = botId ? props.botsById?.get(botId)?.avatar : undefined;
+  const accentColor = useMemo(() => botAccentColor(botAvatar), [botAvatar]);
+  const onCardAction = useThreadCardActions(props.environmentId, props.selectedThread);
+  const onSubmitCredential = useThreadCredentialSubmit(
+    props.environmentId,
+    props.selectedThread.id,
+  );
+  const reactions = useThreadMessageReactions(props.environmentId, props.selectedThread.id);
+  useMarkThreadVisitedWhileOpen(props.environmentId, props.selectedThread);
+  const onReply = useCallback(
+    (target: MessageReplyTarget) =>
+      setThreadReplyTarget(scopedThreadKey(props.environmentId, props.selectedThread.id), target),
+    [props.environmentId, props.selectedThread.id],
+  );
+  const replyBotId = props.selectedThread.respondingBotId ?? props.selectedThread.botId;
+  const replyBotLabel = replyBotId ? props.botsById?.get(replyBotId)?.name : undefined;
   const groupBossBotId =
     groupId === null ? null : (groups.find((group) => group.id === groupId)?.bossBotId ?? null);
+  const group = groupId === null ? null : groups.find((entry) => entry.id === groupId);
+  const groupBossName = groupBossBotId ? props.botsById?.get(groupBossBotId)?.name : undefined;
+  const groupName = group?.name;
+  // Memoized: a fresh object would repaint the whole memoized feed on every keyboard change.
+  const emptyInvite = useMemo(
+    () =>
+      groupName
+        ? {
+            title: t("Say hi to {name}", { name: groupName }),
+            detail: groupBossName
+              ? t(
+                  "{boss} answers first and brings in the others when it helps. Type @ to ask one bot.",
+                  {
+                    boss: groupBossName,
+                  },
+                )
+              : t("Type @ to ask one bot."),
+          }
+        : replyBotLabel
+          ? {
+              ...(botAvatar ? { avatar: <BotAvatarView avatar={botAvatar} size={72} /> } : {}),
+              title: t("Say hi to {name}", { name: replyBotLabel }),
+              detail: t(
+                "Tell {name} its job, like checking your inbox each morning or drafting replies. It remembers what you agree on.",
+                { name: replyBotLabel },
+              ),
+            }
+          : undefined,
+    [botAvatar, groupBossName, groupName, replyBotLabel, t],
+  );
   const speakerGroup = useMemo(
     () => (groupId === null ? null : { bossBotId: groupBossBotId }),
     [groupBossBotId, groupId],
+  );
+  // Bot and group chats name the bot that is working, Grok-style: in a group,
+  // the one answering (else its boss). Never the provider.
+  const isTeammateChat = botId !== null || groupId !== null;
+  const workingBotId =
+    groupId !== null ? (props.selectedThread.respondingBotId ?? groupBossBotId) : botId;
+  const workingBotRecord = workingBotId ? props.botsById?.get(workingBotId) : undefined;
+  const workingBotName = workingBotRecord?.name ?? groupName ?? t("Bot");
+  const workingBotAvatar = workingBotRecord?.avatar;
+  const workingBotSeed = workingBotId ?? groupId ?? props.selectedThread.id;
+  const workingBot = useMemo(
+    () =>
+      isTeammateChat
+        ? {
+            name: workingBotName,
+            avatar: workingBotAvatar ?? seededBlobAvatar(workingBotSeed),
+          }
+        : null,
+    [isTeammateChat, workingBotAvatar, workingBotName, workingBotSeed],
   );
   const isKeyboardVisible = useKeyboardState((state) => state.isVisible);
   const liveKeyboardHeight = useKeyboardState((state) => state.height);
@@ -407,11 +491,17 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
   // its end-scroll math matches the real resting position.
   const nativeInsetOvercount =
     props.usesAutomaticContentInsets === true && Platform.OS === "ios" ? insets.bottom : 0;
+  // The composer resizes with a 220 ms layout transition (a reply quote, a
+  // second line, attachments). The patched hook glides the feed's end inset
+  // with the same duration and withTiming's default curve, matching the
+  // composer's LinearTransition, so the conversation rides on top of it as in
+  // Messages. Android has no composer transition, so its inset snaps.
   const { contentInsetEndAdjustment, onComposerLayout } = useKeyboardChatComposerInset(
     listRef,
     composerOverlayRef,
     Math.max(0, estimatedOverlayHeight - nativeInsetOvercount),
     -nativeInsetOvercount,
+    Platform.OS === "ios" ? COMPOSER_TRANSITION_DURATION_MS : 0,
   );
   // The expanded questionnaire is an absolute overlay on iOS, so it never
   // changes the measured overlay height (that constancy is what keeps the
@@ -516,6 +606,11 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
   const contentMaxWidth = isSplitLayout ? CHAT_CONTENT_MAX_WIDTH : undefined;
   const selectedInstanceId = props.selectedThread.modelSelection.instanceId;
   useStreamingHaptics(props.selectedThread.id, props.selectedThreadFeed);
+  useReplyHaptics(
+    props.selectedThread.id,
+    props.selectedThreadFeed,
+    props.threadSyncStatus === undefined || props.threadSyncStatus === "live",
+  );
   const selectedProvider = props.serverConfig?.providers.find(
     (provider) => provider.instanceId === selectedInstanceId,
   );
@@ -560,31 +655,13 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
         return;
       }
       lastScrolledSubmittedMessageIdRef.current = submittedMessageId;
-      // Wait for the keyboard dismissal (started by blur() on send) to finish
-      // before scrolling: scrollMessageToEnd freezes keyboard-driven inset
-      // updates while it runs, and a close event swallowed by that freeze
-      // leaves the keyboard padding permanently applied — overshooting the
-      // anchor and leaving a phantom bottom inset once the reply streams in.
-      void KeyboardController.dismiss()
-        .then(() => {
-          if (
-            selectedThreadKeyRef.current !== targetThreadKey ||
-            lastScrolledSubmittedMessageIdRef.current !== submittedMessageId
-          ) {
-            return;
-          }
-          return scrollMessageToEnd({ animated: true, closeKeyboard: false });
-        })
-        .catch(() => {
-          if (
-            selectedThreadKeyRef.current !== targetThreadKey ||
-            lastScrolledSubmittedMessageIdRef.current !== submittedMessageId
-          ) {
-            return;
-          }
-          lastScrolledSubmittedMessageIdRef.current = null;
-          freeze.set(false);
-        });
+      // Like Messages, the keyboard stays up after a send and the new bubble
+      // rises into view right away.
+      void scrollMessageToEnd({ animated: true, closeKeyboard: false }).catch(() => {
+        if (lastScrolledSubmittedMessageIdRef.current !== submittedMessageId) return;
+        lastScrolledSubmittedMessageIdRef.current = null;
+        freeze.set(false);
+      });
     });
     return () => cancelAnimationFrame(frame);
   }, [
@@ -623,7 +700,6 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
         queuedMessageCount: props.selectedThreadQueueCount,
       }),
     );
-    composerEditorRef.current?.blur();
     return messageId;
   }, [
     anchorMessageId,
@@ -693,15 +769,18 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
             environmentId={props.environmentId}
             threadId={props.selectedThread.id}
             botId={props.selectedThread.botId ?? null}
+            hideWorkLog={isTeammateChat}
             workspaceRoot={props.threadCwd}
             feed={props.selectedThreadFeed}
             botsById={props.botsById}
+            accentColor={accentColor}
             speakerGroup={speakerGroup}
             contentPresentation={props.contentPresentation}
             agentLabel={agentLabel}
             latestTurn={props.selectedThread.latestTurn}
             activeWorkStartedAt={props.activeWorkStartedAt}
             silentRun={props.silentRun}
+            workingBot={workingBot}
             listRef={listRef}
             freeze={freeze}
             anchorMessageId={anchorMessageId}
@@ -716,6 +795,17 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
             onEndFollowEnabledChange={setEndFollowEnabled}
             skills={selectedProviderSkills}
             loadEarlier={props.loadEarlier ?? null}
+            focusMessageId={props.focusMessageId ?? null}
+            {...(props.onMessageFocusSettled
+              ? { onMessageFocusSettled: props.onMessageFocusSettled }
+              : {})}
+            onCardAction={onCardAction}
+            onSubmitCredential={onSubmitCredential}
+            currentPersonId={reactions.currentPersonId}
+            onReactionChange={reactions.onReactionChange}
+            onReply={onReply}
+            replyBotLabel={replyBotLabel ?? selectedProviderName}
+            {...(emptyInvite ? { emptyInvite } : {})}
           />
         </View>
       ) : (
@@ -736,6 +826,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
               list's bottom inset, so any padding above the pill/composer
               pushes the resting content floor up by the same amount. */}
           <View ref={composerOverlayRef} onLayout={onComposerLayout} className="w-full">
+            {Platform.OS === "ios" ? <ComposerBackdropFade /> : null}
             {showScrollToEndButton ? (
               <Animated.View
                 pointerEvents="box-none"
@@ -799,13 +890,13 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                   />
                   <Pressable
                     accessibilityRole="button"
-                    accessibilityLabel="Resume interrupted request"
+                    accessibilityLabel={t("Resume interrupted reply")}
                     className="rounded-xl bg-primary px-3 py-2 disabled:opacity-50"
                     disabled={props.resumingThread}
                     onPress={props.onResumeThread}
                   >
                     <Text className="font-semibold text-primary-foreground">
-                      {props.resumingThread ? "Resuming…" : "Resume"}
+                      {props.resumingThread ? t("Resuming…") : t("Resume")}
                     </Text>
                   </Pressable>
                 </View>
@@ -826,6 +917,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                   {props.activePendingApproval ? (
                     <PendingApprovalCard
                       approval={props.activePendingApproval}
+                      botName={isTeammateChat ? workingBotName : null}
                       respondingApprovalId={props.respondingApprovalId}
                       onRespond={props.onRespondToApproval}
                     />
@@ -833,6 +925,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                   {props.activePendingUserInput ? (
                     <PendingUserInputCard
                       pendingUserInput={props.activePendingUserInput}
+                      botName={isTeammateChat ? workingBotName : null}
                       maxHeight={pendingUserInputMaxHeight}
                       collapsed={userInputCollapsed}
                       onToggleCollapsed={handleToggleUserInputCollapsed}
@@ -863,9 +956,14 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                 composer slot, so composer drafts and editor state survive. */}
             <View style={activeUserInputRequestId !== null ? { display: "none" } : undefined}>
               <ThreadDraftComposer
+                // One composer per chat: a notification tap that swaps the chat
+                // under this screen must not carry over the editor, selection,
+                // or dictation of the chat that was open.
+                key={scopedThreadKey(props.environmentId, props.selectedThread.id)}
                 threadId={props.selectedThread.id}
+                accentColor={accentColor}
                 editorRef={composerEditorRef}
-                placeholder={t("Message, or run a command…")}
+                placeholder={t("Message")}
                 contentMaxWidth={contentMaxWidth}
                 connectionState={props.connectionStateLabel}
                 connectionError={props.connectionError}
@@ -879,6 +977,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                 bottomInset={composerBottomInset}
                 onChangeDraftMessage={props.onChangeDraftMessage}
                 onPickDraftImages={props.onPickDraftImages}
+                onTakeDraftPhoto={props.onTakeDraftPhoto}
                 onNativePasteImages={props.onNativePasteImages}
                 onRemoveDraftImage={props.onRemoveDraftImage}
                 onStopThread={props.onStopThread}

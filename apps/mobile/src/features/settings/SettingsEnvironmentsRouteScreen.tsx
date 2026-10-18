@@ -12,27 +12,19 @@ import { AndroidScreenHeader } from "../../components/AndroidScreenHeader";
 import { ConnectionEnvironmentRow } from "../connection/ConnectionEnvironmentRow";
 import { cn } from "../../lib/cn";
 import { useThemeColor } from "../../lib/useThemeColor";
-import { useRemoteConnections } from "../../state/use-remote-environment-registry";
-import {
-  applyShowcaseLocalEnvironmentDisplayUrls,
-  resolveShowcaseEnvironmentUpdateDisplayUrl,
-} from "../showcase/showcaseEnvironmentRows";
-
-const SHOWCASE_ENABLED = process.env.EXPO_PUBLIC_SHOWCASE === "1";
+import { useSettingsEnvironments } from "./useSettingsEnvironments";
 
 export function SettingsEnvironmentsRouteScreen() {
   const { t } = useMobileI18n();
   const {
-    connectedEnvironments,
-    onReconnectEnvironment,
-    onRemoveEnvironmentPress,
-    onUpdateEnvironment,
-  } = useRemoteConnections();
+    environments: localEnvironments,
+    updateEnvironment: handleUpdateEnvironment,
+    reconnectEnvironment: onReconnectEnvironment,
+    removeEnvironment: onRemoveEnvironmentPress,
+    addEnvironment,
+  } = useSettingsEnvironments();
   const navigation = useNavigation();
   const insets = useSafeAreaInsets();
-  const localEnvironments = SHOWCASE_ENABLED
-    ? applyShowcaseLocalEnvironmentDisplayUrls(connectedEnvironments)
-    : connectedEnvironments;
   const hasLocalEnvironments = localEnvironments.length > 0;
   const [expandedId, setExpandedId] = useState<EnvironmentId | null>(null);
   const accentColor = useThemeColor("--color-icon-muted");
@@ -41,32 +33,6 @@ export function SettingsEnvironmentsRouteScreen() {
   const handleToggle = useCallback((environmentId: EnvironmentId) => {
     setExpandedId((prev) => (prev === environmentId ? null : environmentId));
   }, []);
-  const handleUpdateEnvironment = useCallback(
-    (
-      environmentId: EnvironmentId,
-      updates: { readonly label: string; readonly displayUrl: string },
-    ) => {
-      if (!SHOWCASE_ENABLED) return onUpdateEnvironment(environmentId, updates);
-      const actualEnvironment = connectedEnvironments.find(
-        (environment) => environment.environmentId === environmentId,
-      );
-      const presentedEnvironment = localEnvironments.find(
-        (environment) => environment.environmentId === environmentId,
-      );
-      return onUpdateEnvironment(environmentId, {
-        ...updates,
-        displayUrl:
-          actualEnvironment && presentedEnvironment
-            ? resolveShowcaseEnvironmentUpdateDisplayUrl({
-                actualDisplayUrl: actualEnvironment.displayUrl,
-                presentedDisplayUrl: presentedEnvironment.displayUrl,
-                submittedDisplayUrl: updates.displayUrl,
-              })
-            : updates.displayUrl,
-      });
-    },
-    [connectedEnvironments, localEnvironments, onUpdateEnvironment],
-  );
 
   return (
     <View collapsable={false} className="flex-1 bg-sheet">
@@ -81,11 +47,7 @@ export function SettingsEnvironmentsRouteScreen() {
               {
                 accessibilityLabel: t("Add environment"),
                 icon: "plus",
-                onPress: () =>
-                  navigation.navigate("SettingsSheet", {
-                    screen: "SettingsContent",
-                    params: { screen: "SettingsEnvironmentNew" },
-                  }),
+                onPress: addEnvironment,
               },
             ]}
           />
@@ -94,12 +56,7 @@ export function SettingsEnvironmentsRouteScreen() {
         <NativeHeaderToolbar placement="right">
           <NativeHeaderToolbar.Button
             icon="plus"
-            onPress={() =>
-              navigation.navigate("SettingsSheet", {
-                screen: "SettingsContent",
-                params: { screen: "SettingsEnvironmentNew" },
-              })
-            }
+            onPress={addEnvironment}
             separateBackground
             tintColor={headerIconColor}
           />

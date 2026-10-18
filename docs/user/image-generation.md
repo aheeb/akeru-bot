@@ -35,7 +35,7 @@ message the provider returned.
 
 When access has expired or been revoked, select **Reconnect**. Without a
 subscription, select **Connect**. Both open that provider's sign-in under
-**Settings > Providers** for the same environment.
+**Settings > Accounts** for the same environment.
 
 **Disconnect** signs the subscription out of the environment. Chats that use
 the same subscription are signed out too, so Akeru asks before it disconnects.

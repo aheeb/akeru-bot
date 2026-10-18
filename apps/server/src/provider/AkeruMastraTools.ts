@@ -10,6 +10,7 @@ import {
   type AkeruToolRuntime,
 } from "./AkeruToolRuntime.ts";
 import { AkeruMemoryToolInputSchema } from "../memory/BotMemoryToolHandlers.ts";
+import { flattenObjectUnionJsonSchema } from "./AkeruToolJsonSchema.ts";
 
 function inputSchema(toolId: AkeruRuntimeToolId) {
   return isMemoryToolId(toolId) ? AkeruMemoryToolInputSchema : AkeruToolInputSchemas[toolId];
@@ -30,8 +31,11 @@ export function createAkeruMastraTools(threadId: string, runtime: AkeruToolRunti
       const tool = createTool({
         id: definition.id,
         description: definition.description,
+        // Action unions become one object so every provider accepts the schema.
         inputSchema: z.fromJSONSchema(
-          standardSchema["~standard"].jsonSchema.input({ target: "draft-07" }),
+          flattenObjectUnionJsonSchema(
+            standardSchema["~standard"].jsonSchema.input({ target: "draft-07" }),
+          ) as never,
           { defaultTarget: "draft-7" },
         ),
         requireApproval: approval,
@@ -46,6 +50,7 @@ export function createAkeruMastraTools(threadId: string, runtime: AkeruToolRunti
             toolCallId,
             input: omitNullValues(input),
             approvalMode: "require-grant",
+            ...(context.abortSignal ? { abortSignal: context.abortSignal } : {}),
           });
         },
       });

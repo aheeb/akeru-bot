@@ -57,7 +57,6 @@ import {
   useSidebar,
 } from "../ui/sidebar";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
-import { SidebarProviderUpdatePill } from "./SidebarProviderUpdatePill";
 import { SidebarUpdateArchitectureWarning, SidebarUpdatePill } from "./SidebarUpdatePill";
 
 export const SidebarChromeHeader = memo(function SidebarChromeHeader({
@@ -358,12 +357,11 @@ function ComputerUseControl() {
   return environmentId ? <ComputerUseControlForEnvironment environmentId={environmentId} /> : null;
 }
 
-/** Status that must stay visible whatever chrome hosts it: computer use and update notices. */
+/** Status that must stay visible whatever chrome hosts it: computer use and app update warnings. */
 export function SidebarStatusStack({ className }: { className?: string }) {
   return (
     <div className={cn("flex flex-col gap-2 empty:hidden", className)}>
       <ComputerUseControl />
-      <SidebarProviderUpdatePill />
       <SidebarUpdateArchitectureWarning />
     </div>
   );
@@ -434,7 +432,6 @@ export const SidebarChromeFooter = memo(function SidebarChromeFooter() {
     <SidebarFooter className="max-h-[min(45dvh,22rem)] shrink-0 overflow-y-auto overscroll-contain p-[var(--sidebar-content-inset)]">
       <div className="flex flex-col gap-2 empty:hidden group-data-[collapsible=icon]:hidden">
         <ComputerUseControl />
-        <SidebarProviderUpdatePill />
         <SidebarUpdateArchitectureWarning />
       </div>
       {/* A labeled column, not a row of glyphs: each destination gets a

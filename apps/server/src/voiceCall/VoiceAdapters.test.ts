@@ -1,6 +1,6 @@
 import * as NodeBuffer from "node:buffer";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { VOICE_AUDIO_MAX_BYTES } from "@akeru/contracts";
+import { VOICE_AUDIO_MAX_BYTES, XAI_TRANSCRIPTION_FAILURES } from "@akeru/contracts";
 import { makeVoiceAdapters, readVoiceResponse, type VoiceFetch } from "./VoiceAdapters.ts";
 
 const signal = () => new AbortController().signal;
@@ -11,6 +11,12 @@ describe("voice capability adapters", () => {
     ["openai", "https://api.openai.com/v1/audio/transcriptions", "model", "gpt-4o-mini-transcribe"],
     ["elevenlabs", "https://api.elevenlabs.io/v1/speech-to-text", "model_id", "scribe_v2"],
     ["cartesia", "https://api.cartesia.ai/stt", "model", "ink-whisper"],
+    [
+      "openrouter",
+      "https://openrouter.ai/api/v1/audio/transcriptions",
+      "model",
+      "openai/gpt-4o-mini-transcribe",
+    ],
   ] as const)(
     "transcribes with the official %s multipart API",
     async (provider, url, modelField, model) => {
@@ -31,6 +37,73 @@ describe("voice capability adapters", () => {
       expect(
         await makeVoiceAdapters(fetcher).transcribe(provider, "secret", audio, signal()),
       ).toEqual({ text: "transcript" });
+    },
+  );
+
+  it("checks an OpenRouter key against its key endpoint", async () => {
+    const fetcher = vi.fn<VoiceFetch>(async (actual, init) => {
+      expect(String(actual)).toBe("https://openrouter.ai/api/v1/key");
+      expect(new Headers(init?.headers).get("Authorization")).toBe("Bearer secret");
+      return Response.json({ data: {} });
+    });
+    await makeVoiceAdapters(fetcher).test("openrouter", "secret", signal());
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
+
+  it("transcribes with Grok Voice Transcribe, fields before the file and no language", async () => {
+    const fetcher = vi.fn<VoiceFetch>(async (actual, init) => {
+      expect(String(actual)).toBe("https://api.x.ai/v1/stt");
+      expect(init?.method).toBe("POST");
+      expect(init?.redirect).toBe("error");
+      expect(new Headers(init?.headers).get("Authorization")).toBe("Bearer grok-token");
+      const form = init?.body as FormData;
+      expect([...form.keys()]).toEqual(["model", "file"]);
+      expect(form.get("model")).toBe("grok-voice-transcribe-2.0");
+      const file = form.get("file") as File;
+      expect(file.name).toBe("audio.mp4");
+      expect(await file.text()).toBe("audio");
+      return Response.json({
+        text: "Hallo, kannst du das deployen?",
+        language: "de",
+        duration: 1.2,
+        words: [{ text: "Hallo", start: 0, end: 0.4 }],
+      });
+    });
+    expect(
+      await makeVoiceAdapters(fetcher).transcribe(
+        "xai",
+        "grok-token",
+        { ...audio, mimeType: "audio/mp4" },
+        signal(),
+      ),
+    ).toEqual({ text: "Hallo, kannst du das deployen?" });
+  });
+
+  it.each([
+    [
+      403,
+      JSON.stringify({
+        code: "The caller does not have permission to execute the specified operation",
+        error:
+          "You have run out of credits or need a Grok subscription. Add credits at https://grok.com/?_s=usage or upgrade at https://grok.com/supergrok. [WKE=personal-team-blocked:spending-limit]",
+      }),
+      "provider-quota",
+      XAI_TRANSCRIPTION_FAILURES.credits,
+    ],
+    [403, JSON.stringify({ error: "Forbidden" }), "provider-auth", XAI_TRANSCRIPTION_FAILURES.auth],
+    [401, "unauthorized", "provider-auth", XAI_TRANSCRIPTION_FAILURES.auth],
+    [429, "slow down", "provider-quota", XAI_TRANSCRIPTION_FAILURES.rateLimit],
+    [503, "unavailable", "upstream-failed", undefined],
+  ] as const)(
+    "maps a Grok %i response to fixed wording without upstream detail",
+    async (status, body, reason, message) => {
+      const fetcher = vi.fn<VoiceFetch>(async () => new Response(body, { status }));
+      const failure = await makeVoiceAdapters(fetcher)
+        .transcribe("xai", "grok-token", audio, signal())
+        .catch((error: unknown) => error);
+      expect(failure).toMatchObject({ _tag: "VoiceCallError", reason });
+      if (message) expect((failure as { message: string }).message).toBe(message);
+      expect(JSON.stringify(failure)).not.toContain("grok.com/?_s");
     },
   );
 

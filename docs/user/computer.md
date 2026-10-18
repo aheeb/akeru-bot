@@ -27,6 +27,33 @@ Control lasts up to one minute and cannot be extended. When the minute runs out,
 so that no one keeps typing into a screen the bot also drives. Select **Resume** to start it again,
 then take control again if you still need it.
 
+## Use the computer on iPhone
+
+Open the computer from either place:
+
+- In a bot chat, select **Open computer** on the card above the message field. The card appears
+  while the bot's computer is running.
+- Tap the info button at the top of a bot chat, then select **Computer**. This page shows whether
+  the computer is running and opens it with **Open computer**. If the bot has no computer, the
+  page says why.
+
+The Computer page also shows where the bot works. Pick a cloud computer such as **Daytona** there to
+give the bot a computer you can watch; the bot's next task starts in the place you pick. Only sandboxes already
+connected in Settings on desktop or web are offered. Pick **Your computer** or the app default to
+go back.
+
+The picture fits the screen. Pinch to zoom in, and drag to move around while zoomed. To go back to
+the full picture, select the shrink button in the corner.
+
+1. Select **Take over**. The bot finishes its current browser step, then waits.
+2. Tap to click and drag up or down to scroll. Select the keyboard button to type. What you type,
+   Return, and Delete go to the bot's computer, and the Tab and Esc buttons send those keys. Codes
+   from Messages appear above the keyboard, so you can fill in a two-factor code with one tap.
+3. Select **I'm done** to hand control back. The bot continues its work.
+
+Select **Done** or leave the page to close the computer. Like on desktop, closing it or sending the
+app to the background stops the picture and hands control back to the bot.
+
 ## Stop the computer
 
 Select **Stop** to stop the computer immediately, whoever is in control. The bot cannot use its
@@ -57,8 +84,7 @@ The computer starts when the bot begins work in its Daytona sandbox. If the wind
 has not started, send the bot a message and open the computer again. To set up Daytona, see
 [Configure sandboxes](./sandboxes.md).
 
-The desktop app and the web client can watch and control the computer. The mobile app shows when a
-bot's computer is running and asks you to open Akeru Bot on a desktop or in a web browser.
+The desktop app, the web client, and the iPhone app can watch and control the computer.
 
 ## Privacy
 

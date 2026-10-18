@@ -3,6 +3,7 @@ import {
   ProviderDriverKind,
   type ProviderInstanceId,
 } from "@akeru/contracts";
+import { readableModelName } from "./providerSnapshot.ts";
 import { getAvailableThinkingLevelsForModel } from "@mastra/code-sdk/thinking";
 import { createModelCapabilities } from "@akeru/shared/model";
 import * as DateTime from "effect/DateTime";
@@ -117,7 +118,7 @@ export const makeHarnessProviderStatus = Effect.fn("makeHarnessProviderStatus")(
         .filter((slug) => !draft.models.some((model) => !model.isCustom && model.slug === slug))
         .map((slug, index) => ({
           slug,
-          name: slug,
+          name: readableModelName(slug),
           isCustom: false,
           ...(index === 0 && !draft.models.some((model) => !model.isCustom)
             ? { isDefault: true }

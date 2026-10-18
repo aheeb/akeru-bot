@@ -23,8 +23,9 @@ const highlightedCodeCache = new Map<string, HighlightedCode>();
 const highlightedCodePromiseCache = new Map<string, Promise<HighlightedCode>>();
 const HIGHLIGHTED_CODE_CACHE_LIMIT = 64;
 
+/** Stable while a node grows: start and type only, so streamed appends update views in place. */
 function nodeKey(node: MarkdownNode, index: number): string {
-  return `${node.type}:${node.beg ?? index}:${node.end ?? index}`;
+  return `${node.type}:${node.beg ?? index}`;
 }
 
 /** Code inside markdown scales with the base text size (12pt at the default 15pt body). */
@@ -183,8 +184,7 @@ function HighlightedCodeText(props: {
   const highlighted = props.highlighted;
   let sourceOffset = 0;
   const keyOccurrences = new Map<string, number>();
-  const keyedLines = highlighted.map((line) => {
-    const lineStart = sourceOffset;
+  const keyedLines = highlighted.map((line, lineIndex) => {
     const tokens = line.map((token) => {
       const start = sourceOffset;
       sourceOffset += token.content.length;
@@ -194,8 +194,9 @@ function HighlightedCodeText(props: {
       return { key: `${signature}:${occurrence}`, token };
     });
     sourceOffset += 1;
+    // By position, not text: appending to the last line updates it in place.
     return {
-      key: `line:${lineStart}:${line.map((token) => token.content).join("")}`,
+      key: `line:${lineIndex}`,
       tokens,
     };
   });

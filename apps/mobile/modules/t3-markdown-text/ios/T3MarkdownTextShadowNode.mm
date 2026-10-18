@@ -213,11 +213,22 @@ Size T3MarkdownTextShadowNode::measureContent(
 
     NSMutableAttributedString *convertedAttributedString =
         [RCTNSAttributedStringFromAttributedString(baseAttributedString) mutableCopy];
+    T3MarkdownTextApplySyntheticItalics(convertedAttributedString, baseAttributedString);
     applyParagraphStyles(convertedAttributedString, paragraphStyleRanges);
     applyAttachments(convertedAttributedString, attachmentRanges);
 
+    // Wrap at the pixel-floored width. Yoga rounds each frame edge to the pixel
+    // grid, so the view can end up a fraction of a point narrower than a
+    // fractional maximum (bubbles use a percentage max width). The view's
+    // UITextView lays out in a container bounded by its frame: a line that only
+    // fit in that sliver re-wraps on draw and TextKit drops whatever no longer
+    // fits, leaving the last line missing above an empty gap. A pixel-aligned
+    // width survives rounding, so the frame is never narrower than this layout.
+    const Float pointScaleFactor =
+        layoutContext.pointScaleFactor > 0 ? layoutContext.pointScaleFactor : 1;
     const CGFloat maximumWidth = std::isfinite(layoutConstraints.maximumSize.width)
-        ? layoutConstraints.maximumSize.width
+        ? std::floor(layoutConstraints.maximumSize.width * pointScaleFactor + 0.001) /
+            pointScaleFactor
         : CGFLOAT_MAX;
     NSTextStorage *textStorage =
         [[NSTextStorage alloc] initWithAttributedString:convertedAttributedString];
@@ -243,7 +254,7 @@ Size T3MarkdownTextShadowNode::measureContent(
 
     return {
         std::clamp(
-            static_cast<Float>(std::ceil(usedRect.size.width)),
+            static_cast<Float>(std::min(std::ceil(usedRect.size.width), maximumWidth)),
             layoutConstraints.minimumSize.width,
             layoutConstraints.maximumSize.width),
         std::clamp(

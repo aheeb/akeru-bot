@@ -19,6 +19,7 @@ import {
   type VoiceSynthesizeInput,
   type VoiceListVoicesResult,
   VOICE_API_PROVIDERS,
+  XAI_TRANSCRIPTION_FAILURES,
   VoiceTranscribeInput as TranscribeSchema,
   VoiceSynthesizeInput as SynthesizeSchema,
   type OrchestrationEvent,
@@ -91,7 +92,18 @@ export interface VoiceCallManagerOptions {
   readonly getCodexCliCredential?: () => Promise<
     { readonly accessToken: string; readonly accountId: string } | undefined
   >;
+  /** The environment's Grok login. Defaults to the subscription auth store's `xai` entry. */
+  readonly xaiLogin?: {
+    readonly signedIn: Effect.Effect<boolean>;
+    /** A ready token, refreshed when expired; undefined when the login cannot be used. */
+    readonly accessToken: Effect.Effect<string | undefined>;
+  };
 }
+
+/** A refused credential is worth retrying with the next one; rate limits and outages are not. */
+const tryNextCredential = (error: VoiceCallError) =>
+  error.reason === "provider-auth" ||
+  (error.reason === "provider-quota" && error.message === XAI_TRANSCRIPTION_FAILURES.credits);
 
 export function parseCodexCliAuth(
   encoded: string,
@@ -224,6 +236,7 @@ export class VoiceCallManager extends Context.Service<
           provider: VoiceApiProvider;
           connected: boolean;
           keyRejected: boolean;
+          signedIn?: boolean;
         }>;
       },
       VoiceCallError
@@ -298,6 +311,39 @@ const make = (options?: VoiceCallManagerOptions) =>
         .pipe(Effect.mapError(() => voiceFailure("provider-unavailable")));
       if (Option.isNone(value)) return yield* voiceFailure("provider-unavailable");
       return new TextDecoder().decode(value.value);
+    });
+    const xaiLogin = options?.xaiLogin ?? {
+      signedIn: auth
+        .reload()
+        .pipe(
+          Effect.map(
+            () =>
+              auth.getOAuthCredential("xai") !== undefined ||
+              auth.getApiKeyCredential("xai") !== undefined,
+          ),
+        ),
+      accessToken: auth.reload().pipe(
+        Effect.andThen(Effect.tryPromise(() => auth.getAccessToken("xai"))),
+        Effect.orElseSucceed(() => undefined),
+      ),
+    };
+    // Grok tries the environment's Grok login first, then a saved xAI key, so a login
+    // without transcription credits can still fall back to a paid API key.
+    const xaiCredentials = Effect.fn("VoiceCallManager.xaiCredentials")(function* () {
+      const signedIn = yield* xaiLogin.signedIn;
+      const token = signedIn ? yield* xaiLogin.accessToken : undefined;
+      const key = yield* Effect.option(getKey("xai"));
+      const keys = [
+        ...new Set(
+          [token, Option.getOrUndefined(key)].filter(
+            (value): value is string => value !== undefined && value.length > 0,
+          ),
+        ),
+      ];
+      if (keys.length > 0) return keys;
+      return yield* signedIn
+        ? new VoiceCallError({ reason: "provider-auth", message: XAI_TRANSCRIPTION_FAILURES.auth })
+        : voiceFailure("provider-unavailable");
     });
     const selectedProviders = (settings: VoiceSettings): ReadonlyArray<VoiceApiProvider> =>
       settings.provider === "chatgpt"
@@ -384,6 +430,7 @@ const make = (options?: VoiceCallManagerOptions) =>
             Option.isSome(key) &&
             Option.isSome(rejected) &&
             new TextDecoder().decode(rejected.value) === keyDigest(key.value),
+          ...(provider === "xai" ? { signedIn: yield* xaiLogin.signedIn } : {}),
         });
       }
       return { providers: result };
@@ -485,26 +532,40 @@ const make = (options?: VoiceCallManagerOptions) =>
               capability === "transcription"
                 ? (settings.transcriptionProvider ?? "openai")
                 : (settings.synthesisProvider ?? "openai");
-            const key = call ? call.credentials[provider] : yield* getKey(provider);
-            if (!key) return yield* voiceFailure("provider-unavailable");
+            // Grok credentials resolve outside the lock because a login may need a refresh.
+            const key =
+              provider === "xai"
+                ? undefined
+                : call
+                  ? call.credentials[provider]
+                  : yield* getKey(provider);
+            if (provider !== "xai" && !key) return yield* voiceFailure("provider-unavailable");
             if (!call) operations.set(id, { ownerId, controller, provider });
             if (controller.signal.aborted) return yield* voiceFailure("cancelled");
             return { settings, key, callSignal: call?.abortController.signal };
           }),
         );
+        const keys = pinned.key === undefined ? yield* xaiCredentials() : [pinned.key];
         return yield* Effect.tryPromise({
-          try: (signal) =>
-            run(
-              pinned.settings,
-              pinned.key,
-              AbortSignal.any([
-                signal,
-                controller.signal,
-                AbortSignal.timeout(60_000),
-                ...(pinned.callSignal ? [pinned.callSignal] : []),
-              ]),
-            ),
-          catch: (cause) => (isVoiceCallError(cause) ? voiceFailure(cause.reason) : voiceFailure()),
+          try: async (signal) => {
+            const combined = AbortSignal.any([
+              signal,
+              controller.signal,
+              AbortSignal.timeout(60_000),
+              ...(pinned.callSignal ? [pinned.callSignal] : []),
+            ]);
+            for (const [index, key] of keys.entries()) {
+              try {
+                return await run(pinned.settings, key, combined);
+              } catch (cause) {
+                const last = index === keys.length - 1;
+                if (last || !isVoiceCallError(cause) || !tryNextCredential(cause)) throw cause;
+              }
+            }
+            throw voiceFailure();
+          },
+          // Adapter errors carry fixed wording, such as Grok's credit message, so they pass through.
+          catch: (cause) => (isVoiceCallError(cause) ? cause : voiceFailure()),
         });
       }).pipe(Effect.scoped);
     const transcribe = (input: VoiceTranscribeInput, ownerId: string) =>
@@ -587,8 +648,15 @@ const make = (options?: VoiceCallManagerOptions) =>
             });
           }
           const credentials: Partial<Record<VoiceApiProvider, string>> = {};
-          for (const provider of selectedProviders(voiceSettings))
-            credentials[provider] = yield* getKey(provider);
+          for (const provider of selectedProviders(voiceSettings)) {
+            // Grok resolves per request, so a long call outlives an expiring login token.
+            if (provider !== "xai") credentials[provider] = yield* getKey(provider);
+            else if (
+              !(yield* xaiLogin.signedIn) &&
+              Option.isNone(yield* Effect.option(getKey(provider)))
+            )
+              return yield* voiceFailure("provider-unavailable");
+          }
           const startedAt = DateTime.formatIso(yield* DateTime.now);
           const call: ActiveVoiceCall = {
             callId: NodeCrypto.randomUUID(),

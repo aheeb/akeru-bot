@@ -4,6 +4,7 @@ import {
   threadDelegations,
   type DelegationAction,
 } from "@akeru/client-runtime/delegation-presentation";
+import type { RoutineReceipt } from "@akeru/client-runtime/routine-receipts";
 import { botChatTimeline } from "@akeru/client-runtime/state/bot-chat-timeline";
 import {
   derivePendingApprovals,
@@ -29,8 +30,6 @@ import { formatDuration } from "@akeru/shared/orchestrationTiming";
 
 import * as Arr from "effect/Array";
 import * as Order from "effect/Order";
-
-import { buildBotStepMeters, type BotStepMeterData } from "../features/threads/botStepUsage";
 
 export type { PendingApproval, PendingUserInput };
 export { derivePendingApprovals, derivePendingUserInputs };
@@ -103,7 +102,8 @@ type RawThreadFeedEntry =
       /** Provider of the channel conversation this message delivers to, when the
           message is a channel-originated assistant reply. */
       readonly channelProvider?: ChannelProvider;
-      readonly botStepMeter?: BotStepMeterData;
+      /** Shown only on this device, such as a message still being sent; the server cannot react to it. */
+      readonly local?: true;
     }
   | {
       readonly type: "activity";
@@ -124,9 +124,21 @@ export type ThreadFeedEntry =
       readonly actions: ReadonlyArray<DelegationAction>;
     }
   | {
+      /** A routine note: created, started a run, finished, failed, or canceled. */
+      readonly type: "receipt";
+      readonly id: string;
+      readonly createdAt: string;
+      readonly receipt: RoutineReceipt;
+    }
+  | {
       readonly type: "working";
       readonly id: string;
       readonly createdAt: string;
+      /**
+       * The turn finished; the row keeps its space, empty, until the next turn
+       * so the end of the conversation does not drop when work stops.
+       */
+      readonly settled?: true;
     }
   | {
       readonly type: "activity-group";
@@ -1114,11 +1126,17 @@ interface ThreadFeedTurnFold {
 function deriveThreadFeedTurnFolds(
   feed: ReadonlyArray<ThreadFeedEntry>,
   latestTurn: ThreadFeedLatestTurn | null,
+  heldTurnId: TurnId | null,
 ): ReadonlyMap<string, ThreadFeedTurnFold> {
   const firstAssistantMessageIdByTurn = new Map<TurnId, string>();
   const terminalAssistantMessageIdByTurn = new Map<TurnId, string>();
   for (const entry of feed) {
-    if (entry.type === "message" && entry.message.role === "assistant" && entry.message.turnId) {
+    if (
+      entry.type === "message" &&
+      entry.message.role === "assistant" &&
+      entry.message.turnId &&
+      !entry.message.card
+    ) {
       if (!firstAssistantMessageIdByTurn.has(entry.message.turnId)) {
         firstAssistantMessageIdByTurn.set(entry.message.turnId, entry.id);
       }
@@ -1137,10 +1155,11 @@ function deriveThreadFeedTurnFolds(
       pendingUserBoundary = entry.message.createdAt;
       continue;
     }
-    // Delegation cards never join a fold: bot work stays visible in the chat
-    // without opening the turn's work log, as it does on web.
+    // Delegation cards and chat cards never join a fold: bot work stays visible
+    // in the chat without opening the turn's work log, as it does on web, and a
+    // card waits for the user.
     const turnId =
-      entry.type === "message" && entry.message.role === "assistant"
+      entry.type === "message" && entry.message.role === "assistant" && !entry.message.card
         ? entry.message.turnId
         : entry.type === "activity-group"
           ? entry.turnId
@@ -1164,7 +1183,7 @@ function deriveThreadFeedTurnFolds(
   const foldsByAnchorId = new Map<string, ThreadFeedTurnFold>();
   for (const [turnId, group] of groupsByTurnId) {
     const { entries } = group;
-    if (turnId === unsettledTurnId) {
+    if (turnId === unsettledTurnId || turnId === heldTurnId) {
       continue;
     }
     if (entries.some((entry) => entry.type === "message" && entry.message.streaming)) {
@@ -1233,12 +1252,28 @@ export function deriveThreadFeedPresentation(
   expandedTurnIds: ReadonlySet<TurnId>,
   expandedWorkGroupIds: ReadonlySet<string> = new Set(),
   activeWorkStartedAt: string | null = null,
+  /**
+   * Bot and group chats read like a conversation: every message shows, and
+   * tool activity and "Worked for" folds stay out of sight.
+   */
+  hideWorkLog = false,
+  /**
+   * A settled turn that stays unfolded, such as the one that just finished
+   * while the reader may still be reading it. Folding it then would collapse
+   * the answer's work log under the reader's eyes.
+   */
+  heldTurnId: TurnId | null = null,
 ): ThreadFeedEntry[] {
-  const sourceFeed = feed.filter(
-    (entry) =>
-      entry.type !== "turn-fold" && entry.type !== "work-toggle" && entry.type !== "working",
-  );
-  const foldsByAnchorId = deriveThreadFeedTurnFolds(sourceFeed, latestTurn);
+  const sourceFeed = feed
+    .filter(
+      (entry) =>
+        entry.type !== "turn-fold" && entry.type !== "work-toggle" && entry.type !== "working",
+    )
+    .filter((entry) => !(hideWorkLog && entry.type === "activity-group"))
+    .filter((entry, index, all) => !(hideWorkLog && repeatsNextReply(entry, all, index)));
+  const foldsByAnchorId = hideWorkLog
+    ? new Map<string, ThreadFeedTurnFold>()
+    : deriveThreadFeedTurnFolds(sourceFeed, latestTurn, heldTurnId);
   const collapsedEntryIds = new Set<string>();
   for (const fold of foldsByAnchorId.values()) {
     if (!expandedTurnIds.has(fold.turnId)) {
@@ -1275,6 +1310,29 @@ export function deriveThreadFeedPresentation(
   return result;
 }
 
+/**
+ * A bot that says the same sentence before and after a tool call reads as a
+ * stutter once the work log is hidden; only its later copy is shown.
+ */
+function repeatsNextReply(
+  entry: ThreadFeedEntry,
+  feed: ReadonlyArray<ThreadFeedEntry>,
+  index: number,
+): boolean {
+  if (entry.type !== "message" || entry.message.role !== "assistant") return false;
+  if (entry.message.turnId === null || entry.message.card) return false;
+  const text = entry.message.text.trim();
+  if (text.length === 0) return false;
+  for (let next = index + 1; next < feed.length; next++) {
+    const candidate = feed[next];
+    if (candidate?.type !== "message") continue;
+    if (candidate.message.role !== "assistant") return false;
+    if (candidate.message.turnId !== entry.message.turnId) return false;
+    return candidate.message.text.trim() === text;
+  }
+  return false;
+}
+
 function appendPresentedFeedEntry(
   result: ThreadFeedEntry[],
   entry: Exclude<ThreadFeedEntry, { readonly type: "turn-fold" | "work-toggle" | "working" }>,
@@ -1292,8 +1350,13 @@ function appendPresentedFeedEntry(
     return;
   }
   if (activities.length <= MAX_VISIBLE_WORK_LOG_ENTRIES) {
+    // A one-row log is keyed by the activity it shows, the same key that row
+    // keeps once the group outgrows the limit and splits into per-activity
+    // rows, so the list updates the row instead of replacing it.
+    const onlyActivity = activities.length === 1 ? activities[0] : undefined;
     result.push({
       ...entry,
+      ...(onlyActivity ? { id: onlyActivity.id } : {}),
       activities,
     });
     return;
@@ -1458,7 +1521,6 @@ const activityFeedDerivations = new WeakMap<
   ReadonlyArray<OrchestrationThreadActivity>,
   {
     readonly delegations: ReadonlyArray<AkeruDelegationRecord>;
-    readonly botStepMeters: ReturnType<typeof buildBotStepMeters>;
     readonly workLogEntries: ReturnType<typeof deriveWorkLogEntries>;
   }
 >();
@@ -1472,7 +1534,6 @@ function deriveActivityFeed(
   if (cached !== undefined && sameEntries(cached.delegations, delegations)) return cached;
   const derivation = {
     delegations,
-    botStepMeters: buildBotStepMeters(activities),
     workLogEntries: deriveWorkLogEntries(
       withoutCardedDelegationActivities(activities, delegations),
     ),
@@ -1494,9 +1555,15 @@ export function buildThreadFeed(
      * for a record that has a card are dropped so it shows once.
      */
     readonly delegations?: ReadonlyArray<AkeruDelegationRecord>;
+    /** Routine notes for this chat; they sit by time between messages, as on web. */
+    readonly receipts?: ReadonlyArray<RoutineReceipt>;
   },
 ): ThreadFeedEntry[] {
-  const loadedMessages = options?.loadedMessages ?? thread.messages;
+  // A routine run starts with an internal `routine:` user message; the chat
+  // shows the routine's receipt instead, as web does.
+  const loadedMessages = (options?.loadedMessages ?? thread.messages).filter(
+    (message) => !(message.role === "user" && String(message.id).startsWith("routine:")),
+  );
   const messages = options?.localMessages
     ? [...loadedMessages, ...options.localMessages]
     : loadedMessages;
@@ -1516,16 +1583,17 @@ export function buildThreadFeed(
   }
   const oldestLoadedMessageCreatedAt =
     options?.loadedMessages !== undefined ? (loadedMessages[0]?.createdAt ?? null) : null;
-  const { botStepMeters, workLogEntries } = deriveActivityFeed(
+  const { workLogEntries } = deriveActivityFeed(
     thread.activities,
     options?.delegations ?? NO_FEED_DELEGATIONS,
   );
   const timed: Array<{ readonly at: number; readonly entry: RawThreadFeedEntry }> = [];
+  const localMessages = new Set(options?.localMessages);
   for (const message of messages) {
     const entry = messageFeedEntry(
       message,
-      message.turnId === null ? undefined : botStepMeters.get(message.turnId),
       channelProviderByMessageId.get(message.id),
+      localMessages.has(message),
     );
     timed.push({ at: Date.parse(entry.createdAt), entry });
   }
@@ -1544,11 +1612,51 @@ export function buildThreadFeed(
   // Date per comparison.
   timed.sort((left, right) => compareFeedTimes(left.at, right.at));
 
-  return mergeDelegationCards(
-    groupAdjacentActivities(timed.map((item) => item.entry)),
-    messages,
-    options?.delegations ?? [],
+  return mergeRoutineReceipts(
+    mergeDelegationCards(
+      groupAdjacentActivities(timed.map((item) => item.entry)),
+      messages,
+      options?.delegations ?? [],
+    ),
+    options?.receipts ?? NO_FEED_RECEIPTS,
   );
+}
+
+const NO_FEED_RECEIPTS: ReadonlyArray<RoutineReceipt> = [];
+const receiptFeedEntryCache = new WeakMap<RoutineReceipt, ThreadFeedEntry>();
+
+/** Inserts each receipt before the first row that is newer than it. */
+function mergeRoutineReceipts(
+  feed: ThreadFeedEntry[],
+  receipts: ReadonlyArray<RoutineReceipt>,
+): ThreadFeedEntry[] {
+  if (receipts.length === 0) return feed;
+  const merged: ThreadFeedEntry[] = [];
+  let next = 0;
+  const receiptEntry = (receipt: RoutineReceipt) => {
+    const cached = receiptFeedEntryCache.get(receipt);
+    if (cached) return cached;
+    const entry: ThreadFeedEntry = {
+      type: "receipt",
+      id: `receipt:${receipt.id}`,
+      createdAt: receipt.createdAt,
+      receipt,
+    };
+    receiptFeedEntryCache.set(receipt, entry);
+    return entry;
+  };
+  for (const entry of feed) {
+    while (next < receipts.length && receipts[next]!.createdAt.localeCompare(entry.createdAt) < 0) {
+      merged.push(receiptEntry(receipts[next]!));
+      next += 1;
+    }
+    merged.push(entry);
+  }
+  while (next < receipts.length) {
+    merged.push(receiptEntry(receipts[next]!));
+    next += 1;
+  }
+  return merged;
 }
 
 export function createThreadFeedBuilder() {
@@ -1559,6 +1667,7 @@ export function createThreadFeedBuilder() {
         readonly loadedMessages: ReadonlyArray<OrchestrationThread["messages"][number]> | undefined;
         readonly localMessages: ReadonlyArray<OrchestrationThread["messages"][number]> | undefined;
         readonly delegations: ReadonlyArray<AkeruDelegationRecord>;
+        readonly receipts: ReadonlyArray<RoutineReceipt>;
         readonly feed: ThreadFeedEntry[];
       }
     | undefined;
@@ -1567,8 +1676,10 @@ export function createThreadFeedBuilder() {
     options?: Parameters<typeof buildThreadFeed>[1],
   ): ThreadFeedEntry[] => {
     const delegations = options?.delegations ?? NO_FEED_DELEGATIONS;
+    const receipts = options?.receipts ?? NO_FEED_RECEIPTS;
     if (
       previous !== undefined &&
+      previous.receipts === receipts &&
       previous.messages === thread.messages &&
       previous.activities === thread.activities &&
       previous.loadedMessages === options?.loadedMessages &&
@@ -1584,6 +1695,7 @@ export function createThreadFeedBuilder() {
       loadedMessages: options?.loadedMessages,
       localMessages: options?.localMessages,
       delegations,
+      receipts,
       feed,
     };
     return feed;
@@ -1612,15 +1724,11 @@ const messageFeedEntryCache = new WeakMap<
 
 function messageFeedEntry(
   message: OrchestrationThread["messages"][number],
-  botStepMeter: BotStepMeterData | undefined,
   channelProvider: ChannelProvider | undefined,
+  local: boolean,
 ): MessageFeedEntry {
   const cached = messageFeedEntryCache.get(message);
-  if (
-    cached !== undefined &&
-    cached.channelProvider === channelProvider &&
-    botStepMetersEqual(cached.botStepMeter, botStepMeter)
-  ) {
+  if (cached !== undefined && cached.channelProvider === channelProvider) {
     return cached;
   }
   const entry: MessageFeedEntry = {
@@ -1629,27 +1737,10 @@ function messageFeedEntry(
     createdAt: message.createdAt,
     message,
     ...(channelProvider === undefined ? {} : { channelProvider }),
-    ...(message.turnId === null ? {} : { botStepMeter }),
+    ...(local ? { local: true as const } : {}),
   };
   messageFeedEntryCache.set(message, entry);
   return entry;
-}
-
-function botStepMetersEqual(
-  left: BotStepMeterData | undefined,
-  right: BotStepMeterData | undefined,
-): boolean {
-  if (left === right) return true;
-  if (left === undefined || right === undefined) return false;
-  return (
-    left.tokens === right.tokens &&
-    left.costUsd === right.costUsd &&
-    left.hardStopReached === right.hardStopReached &&
-    (left.engine === right.engine ||
-      (left.engine.provider === right.engine.provider &&
-        left.engine.model === right.engine.model &&
-        left.engine.options === right.engine.options))
-  );
 }
 
 type ActivityFeedEntry = Extract<RawThreadFeedEntry, { type: "activity" }>;
@@ -1748,11 +1839,12 @@ export function threadFeedEntriesEqual(previous: ThreadFeedEntry, next: ThreadFe
       return (
         next.type === "message" &&
         previous.message === next.message &&
-        previous.channelProvider === next.channelProvider &&
-        botStepMetersEqual(previous.botStepMeter, next.botStepMeter)
+        previous.channelProvider === next.channelProvider
       );
+    case "receipt":
+      return next.type === "receipt" && previous.receipt === next.receipt;
     case "working":
-      return next.type === "working";
+      return next.type === "working" && previous.settled === next.settled;
     case "activity-group":
       return (
         next.type === "activity-group" &&
@@ -1860,6 +1952,18 @@ function mergeDelegationCards(
   });
   merged.push(...(delegationsByPosition.get(grouped.length) ?? []));
   return merged;
+}
+
+/** Speaker labels change only when a speaker run starts or ends, not on every streamed token. */
+export function groupSpeakerLabelsEqual(
+  previous: ReadonlyMap<string, BotId>,
+  next: ReadonlyMap<string, BotId>,
+): boolean {
+  if (previous.size !== next.size) return false;
+  for (const [messageId, botId] of next) {
+    if (previous.get(messageId) !== botId) return false;
+  }
+  return true;
 }
 
 /**

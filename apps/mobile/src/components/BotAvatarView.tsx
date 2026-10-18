@@ -30,7 +30,7 @@ const DEFAULT_BLOB_COLOR = "#8E8E93";
 const DARK_EYES = "#161616";
 const LIGHT_EYES = "#FFFFFF";
 
-const BLOB_SHAPES: ReadonlyArray<BotBlobShape> = [
+export const BLOB_SHAPES: ReadonlyArray<BotBlobShape> = [
   "circle",
   "squircle",
   "square",
@@ -41,7 +41,7 @@ const BLOB_SHAPES: ReadonlyArray<BotBlobShape> = [
   "drop",
 ];
 
-const BLOB_COLORS: readonly string[] = [
+export const BLOB_COLORS: readonly string[] = [
   "#FF4A5A",
   "#FF7A1F",
   "#FFA826",

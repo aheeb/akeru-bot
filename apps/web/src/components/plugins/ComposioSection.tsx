@@ -182,7 +182,7 @@ export function ComposioSection({
     toastManager.add({
       type: "error",
       title,
-      description: error instanceof Error ? error.message : t("The command failed."),
+      description: error instanceof Error ? error.message : t("Something went wrong. Try again."),
     });
     return true;
   };

@@ -24,7 +24,7 @@ import { GroupMemberStack } from "./GroupMemberStack";
 import { groupBotMembers, groupContainsBot, groupPersonMembers } from "./roster.logic";
 import type { Bot, Group } from "./types";
 import { useDetailsPanelState } from "./useDetailsPanelState";
-import { useGroupDetailsOpen } from "./detailsPanelOpen";
+import { useDetailsPanelOpenRequests, useGroupDetailsOpen } from "./detailsPanelOpen";
 
 type Translate = (message: string, params?: Record<string, string | number>) => string;
 
@@ -51,6 +51,26 @@ export function groupMemberRemovalHint(
     return t("To remove {name}, make another bot the boss first.", { name: input.bossName });
   }
   return null;
+}
+
+/**
+ * A person's name in the group's People list. A paired device that never chose a
+ * name carries a raw client id such as `agent-mobile-514935B9`; that reads as the
+ * kind of device instead. Real names pass through unchanged.
+ */
+export function groupPersonDisplayName(
+  displayName: string,
+  t: Translate = englishTranslate,
+): string {
+  const id = displayName.trim().toLowerCase();
+  if (!/^[a-z]+(?:-[a-z]+)*-[0-9a-f]{6,}$/.test(id)) return displayName;
+  const words = new Set(id.split("-"));
+  if (words.has("ipad")) return t("iPad");
+  if (words.has("iphone") || words.has("ios")) return t("iPhone");
+  if (words.has("mobile") || words.has("android")) return t("Mobile device");
+  if (words.has("desktop") || words.has("mac") || words.has("electron")) return t("Desktop app");
+  if (words.has("web") || words.has("browser")) return t("Web browser");
+  return displayName;
 }
 
 /** True when the removal hint explains why this row's remove button is disabled. */
@@ -306,24 +326,25 @@ function GroupEditor({
         {people.length > 0 ? (
           <section className="space-y-2" aria-labelledby="group-people-heading">
             <h3 id="group-people-heading" className="text-sm font-medium">
-              People
+              {t("People")}
             </h3>
             <div className="space-y-1 rounded-lg border p-2">
               {people.map((person) => {
                 const current = person.personId === currentPersonId;
+                const name = groupPersonDisplayName(person.displayName, t);
                 return (
                   <div
                     key={person.personId}
                     className="flex min-h-9 items-center gap-2 rounded-md px-1"
                   >
                     <span className="min-w-0 flex-1 truncate text-sm">
-                      {current ? "You" : person.displayName}
+                      {current ? t("You") : name}
                     </span>
                     <Button
                       aria-label={
                         current
-                          ? `Leave ${group.name}`
-                          : `Remove ${person.displayName} from ${group.name}`
+                          ? t("Leave {group}", { group: group.name })
+                          : t("Remove {name} from {group}", { name, group: group.name })
                       }
                       disabled={busy}
                       size="icon-sm"
@@ -347,8 +368,8 @@ function GroupEditor({
                                   },
                                 }),
                           current
-                            ? "Could not leave group"
-                            : `Could not remove ${person.displayName}`,
+                            ? t("Could not leave group")
+                            : t("Could not remove {name}", { name }),
                         )
                       }
                     >
@@ -400,6 +421,7 @@ export function GroupDetailsPanel(props: {
   const [mobileOpen, setMobileOpen] = useState(false);
   const desktopPanel = useDetailsPanelState(desktopOpen);
   const shortcutLabel = shortcutLabelForCommand(keybindings, "rightPanel.toggle");
+  useDetailsPanelOpenRequests({ desktop: setDesktopOpen, mobile: setMobileOpen });
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {

@@ -1,6 +1,10 @@
 import { useMobileI18n } from "../../lib/i18n";
 import { StackActions, useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import { useAtomValue } from "@effect/atom-react";
+import {
+  APPROVAL_RULE_ACTION_COPY,
+  APPROVAL_RULE_DECISION_LABELS,
+} from "@akeru/client-runtime/approval-rules";
 import { botInboxItemCopy, botInboxRowAction } from "@akeru/client-runtime/bot-inbox";
 import {
   describeDurableFactFailure,
@@ -8,7 +12,14 @@ import {
   type MemoryApprovalIntent,
 } from "@akeru/client-runtime/durable-memory";
 import { squashAtomCommandFailure } from "@akeru/client-runtime/state/runtime";
-import type { BotInboxItem, EnvironmentId } from "@akeru/contracts";
+import {
+  APPROVAL_RULE_ACTIONS,
+  type ApprovalRuleDecision,
+  approvalRuleDecision,
+  type BotInboxItem,
+  type EnvironmentId,
+  withApprovalRuleDecision,
+} from "@akeru/contracts";
 import { useState } from "react";
 import { Platform, Pressable, RefreshControl, ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -168,7 +179,7 @@ function BotInboxRow({
           </View>
         </>
       )}
-      {error ? <Text className="text-sm text-danger">{error}</Text> : null}
+      {error ? <Text className="text-sm text-danger-foreground">{error}</Text> : null}
     </View>
   );
 }
@@ -259,6 +270,69 @@ function LocalExecution({ environmentId }: { readonly environmentId: Environment
   );
 }
 
+const APPROVAL_RULE_DECISIONS: ReadonlyArray<ApprovalRuleDecision> = ["allow", "ask"];
+
+/** The auto-review actions with their decisions; the iPhone screen uses native menus instead. */
+function AutoReview({ environmentId }: { readonly environmentId: EnvironmentId }) {
+  const { t } = useMobileI18n();
+  const settings = useAtomValue(serverEnvironment.settingsValueAtom(environmentId));
+  const updateSettings = useAtomCommand(serverEnvironment.updateSettings, { reportFailure: false });
+  const rules = settings?.approvalRules;
+  return (
+    <SettingsSection title={t("Auto-review")} card>
+      <Text className="px-4 pt-4 text-sm text-foreground-muted">
+        {t(
+          "Allow automatically applies in Auto review and Full access. Ask me first applies in every mode.",
+        )}
+      </Text>
+      {APPROVAL_RULE_ACTIONS.map((action) => {
+        const decision = rules ? approvalRuleDecision(rules, action) : undefined;
+        return (
+          <View key={action} className="gap-2 p-4">
+            <Text className="text-sm text-foreground">
+              {t(APPROVAL_RULE_ACTION_COPY[action].label)}
+            </Text>
+            <View className="flex-row gap-2">
+              {APPROVAL_RULE_DECISIONS.map((option) => (
+                <Pressable
+                  key={option}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: decision === option, disabled: !rules }}
+                  disabled={!rules}
+                  className={
+                    decision === option
+                      ? "flex-1 rounded-[14px] bg-foreground px-4 py-3"
+                      : "flex-1 rounded-[14px] bg-subtle px-4 py-3"
+                  }
+                  onPress={() => {
+                    if (!rules || decision === option) return;
+                    void updateSettings({
+                      environmentId,
+                      input: {
+                        patch: { approvalRules: withApprovalRuleDecision(rules, action, option) },
+                      },
+                    });
+                  }}
+                >
+                  <Text
+                    className={
+                      decision === option
+                        ? "text-center text-sm font-t3-medium text-background"
+                        : "text-center text-sm font-t3-medium text-foreground"
+                    }
+                  >
+                    {t(APPROVAL_RULE_DECISION_LABELS[option])}
+                  </Text>
+                </Pressable>
+              ))}
+            </View>
+          </View>
+        );
+      })}
+    </SettingsSection>
+  );
+}
+
 export function SettingsProviderHealthRouteScreen({
   route,
 }: StaticScreenProps<SettingsProviderHealthParams>) {
@@ -280,7 +354,9 @@ export function SettingsProviderHealthRouteScreen({
         ? t("Provider connections")
         : route.params.target === "image-generation"
           ? t("Image generation")
-          : t("Local execution");
+          : route.params.target === "auto-review"
+            ? t("Auto-review")
+            : t("Local execution");
   const inboxView =
     route.params.target === "bot-inbox"
       ? settingsInboxView({ error: query.error, data: query.data })
@@ -288,6 +364,8 @@ export function SettingsProviderHealthRouteScreen({
   const section =
     route.params.target === "local-execution" ? (
       <LocalExecution environmentId={route.params.environmentId} />
+    ) : route.params.target === "auto-review" ? (
+      <AutoReview environmentId={route.params.environmentId} />
     ) : inboxView?.kind === "ready" ? (
       <BotInbox
         environmentId={route.params.environmentId}
@@ -328,10 +406,12 @@ export function SettingsProviderHealthRouteScreen({
             key={route.params.environmentId}
             environmentId={route.params.environmentId}
           />
-        ) : route.params.target === "local-execution" ? (
+        ) : route.params.target === "local-execution" || route.params.target === "auto-review" ? (
           section
         ) : inboxView?.kind === "error" ? (
-          <Text className="py-16 text-center text-sm text-danger">{inboxView.message}</Text>
+          <Text className="py-16 text-center text-sm text-danger-foreground">
+            {inboxView.message}
+          </Text>
         ) : inboxView?.kind === "loading" ? (
           <Text className="py-16 text-center text-sm text-foreground-muted">
             {t("Loading bot inbox…")}

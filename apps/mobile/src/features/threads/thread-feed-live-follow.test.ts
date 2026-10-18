@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  isThreadFeedAtLiveEdge,
   resolveThreadFeedLiveFollow,
   resolveThreadFeedSubmissionAnchor,
 } from "./thread-feed-live-follow";
@@ -102,6 +103,17 @@ describe("resolveThreadFeedLiveFollow", () => {
     ).toBe(false);
   });
 
+  it.each([
+    { isAtEnd: false, userScrollSessionActive: false, expected: false },
+    { isAtEnd: true, userScrollSessionActive: false, expected: true },
+    { isAtEnd: false, userScrollSessionActive: true, expected: false },
+    { isAtEnd: true, userScrollSessionActive: true, expected: false },
+  ])("reconciles follow after a disclosure settles: %j", ({ expected, ...state }) => {
+    expect(resolveThreadFeedLiveFollow(!expected, { type: "disclosure-settled", ...state })).toBe(
+      expected,
+    );
+  });
+
   it("re-arms at the actual end only after the user scroll session ends", () => {
     expect(
       resolveThreadFeedLiveFollow(false, {
@@ -131,5 +143,33 @@ describe("resolveThreadFeedLiveFollow", () => {
 
   it("re-arms after an explicit reset", () => {
     expect(resolveThreadFeedLiveFollow(false, { type: "reset" })).toBe(true);
+  });
+});
+
+describe("isThreadFeedAtLiveEdge", () => {
+  // contentLength includes the bottom inset (composer plus keyboard), as LegendList reports it.
+  const base = { contentLength: 2_400, scrollLength: 800 };
+
+  it("is at the live edge only at the scrollable end", () => {
+    expect(isThreadFeedAtLiveEdge({ ...base, scroll: 1_600 })).toBe(true);
+    expect(isThreadFeedAtLiveEdge({ ...base, scroll: 1_598.5 })).toBe(true);
+    // Rubber-band overscroll past the end still counts.
+    expect(isThreadFeedAtLiveEdge({ ...base, scroll: 1_640 })).toBe(true);
+  });
+
+  it("is not at the live edge one inset above the end", () => {
+    // A 340 pt keyboard-and-composer inset above the end: the old check said "at end" here.
+    expect(isThreadFeedAtLiveEdge({ ...base, scroll: 1_260 })).toBe(false);
+    expect(isThreadFeedAtLiveEdge({ ...base, scroll: 1_590 })).toBe(false);
+  });
+
+  it("treats content shorter than the viewport as at the edge", () => {
+    expect(isThreadFeedAtLiveEdge({ contentLength: 500, scrollLength: 800, scroll: -100 })).toBe(
+      true,
+    );
+  });
+
+  it("is not at the edge before the list has a viewport", () => {
+    expect(isThreadFeedAtLiveEdge({ contentLength: 0, scrollLength: 0, scroll: 0 })).toBe(false);
   });
 });

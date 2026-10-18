@@ -17,6 +17,7 @@ export const ComputerAction = Schema.Union([
     button: Schema.Literals(["left", "right", "middle"]),
   }),
   Schema.TaggedStruct("move", { x: Coordinate, y: Coordinate }),
+  // `amount` counts mouse wheel clicks, not pixels.
   Schema.TaggedStruct("scroll", {
     direction: Schema.Literals(["up", "down"]),
     amount: PositiveInt.check(Schema.isLessThanOrEqualTo(2000)),

@@ -4,6 +4,8 @@ import {
   type BotEngine,
   type ModelSelection,
   type ServerProvider,
+  type ServerProviderSkill,
+  type ServerProviderSlashCommand,
   type ServerProviderUnavailability,
   type UnifiedSettings,
 } from "@akeru/contracts";
@@ -13,7 +15,6 @@ import { driverSupportsDelegation } from "@akeru/shared/delegationProviders";
 import type { ProviderAvailabilityTranslate } from "@akeru/client-runtime/provider-availability";
 
 import { resolveAppModelSelectionForInstance } from "../../modelSelection";
-import type { ComposerProviderCatalog } from "../chat/composerProviderMenuItems";
 import { formatProviderDriverKindLabel } from "../../providerModels";
 import {
   providerInstanceUnavailability,
@@ -160,7 +161,14 @@ export function botEngineFailureContext(
   };
 }
 
-/** The skills and commands of the instance a bot answers with, for the composer's `$` and `/` menus. */
+/** The skills and commands of the provider instance that will run the next turn. */
+export interface ComposerProviderCatalog {
+  readonly provider: ProviderDriverKind;
+  readonly skills: ReadonlyArray<ServerProviderSkill>;
+  readonly slashCommands: ReadonlyArray<ServerProviderSlashCommand>;
+}
+
+/** The skills and commands of the instance a bot answers with, used to label sent skill tokens. */
 export function botEngineCatalog(
   selection: ModelSelection | null,
   instanceEntries: ReadonlyArray<ProviderInstanceEntry>,

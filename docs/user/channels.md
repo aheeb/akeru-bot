@@ -10,17 +10,17 @@ Open **Settings > Channels** with an environment administrator connection.
 
 1. Select a service and open its setup form.
 2. Enter the credentials and a connection name.
-3. Select the bot that answers, choose a project, and click **Connect**.
+3. Select the bot that answers, choose a folder, and click **Connect**.
 
 Select **Connect later** to save a connection without assigning a bot. You can assign it from the saved connection card.
 
 If the connection saves but cannot connect, the form names the connection and says why, for example "Telegram rejected the bot token." The saved card keeps the bot and project you chose, so you can fix the problem and click **Reconnect** without choosing them again. Settings remembers the service tab you last opened.
 
-Choose the project that should receive this channel's turns when you connect the bot. Akeru suggests the project the bot used most recently, but you can pick any project. It keeps replies in that project, so messages cannot silently move between workspaces. **Connect** stays unavailable until a project is selected. If the environment has no projects yet, the form asks you to add one first.
+Choose the folder that should receive this channel's turns when you connect the bot. Akeru suggests the folder the bot used most recently, but you can pick any folder. It keeps replies in that folder, so messages cannot silently move between workspaces. **Connect** stays unavailable until a folder is selected. If Akeru Bot isn't fully set up on your computer yet, the form asks you to finish setup first.
 
-To move a working channel, pick another project on its row in **Settings > Channels** or in the bot's Channels panel, then click **Move to this project**. Akeru restarts the channel in the new project. If the move fails, the channel keeps running in its earlier project. If that project no longer exists, the channel stays assigned to the project you picked, so you can fix the problem and reconnect it there. Moving a disconnected channel only changes its project; it stays disconnected until you click **Reconnect**.
+To move a working channel, pick another folder on its row in **Settings > Channels** or in the bot's Channels panel, then click **Move to this folder**. Akeru restarts the channel in the new folder. If the move fails, the channel keeps running in its earlier folder. If that folder no longer exists, the channel stays assigned to the folder you picked, so you can fix the problem and reconnect it there. Moving a disconnected channel only changes its folder; it stays disconnected until you click **Reconnect**.
 
-You can reconnect, disconnect, unassign, or delete a connection. Akeru asks you to confirm before it deletes a connection and its saved credentials. Disconnect stops messages but keeps the bot and project assignment. To bring a disconnected channel back in a different project, pick that project first, then click **Reconnect**. If moving a disconnected connection to another bot fails, it stays disconnected on its original bot. Unassign removes that assignment so you can use the connection with another bot or delete it. A connection that fails while the server restores it after a restart shows a repair state instead of appearing connected; the server still starts, and the card offers the right repair for the failure.
+You can reconnect, disconnect, unassign, or delete a connection. Akeru asks you to confirm before it deletes a connection and its saved credentials. Disconnect stops messages but keeps the bot and folder assignment. To bring a disconnected channel back in a different folder, pick that folder first, then click **Reconnect**. If moving a disconnected connection to another bot fails, it stays disconnected on its original bot. Unassign removes that assignment so you can use the connection with another bot or delete it. A connection that fails while the server restores it after a restart shows a repair state instead of appearing connected; the server still starts, and the card offers the right repair for the failure.
 
 If reassignment changes the workspace, replies from the earlier workspace cannot use the new assignment.
 
@@ -34,7 +34,7 @@ Each channel card shows whether the channel is working. When something is wrong,
 - **Needs reconnect** means the channel stopped after it was working, for example after a server restart or a dropped Discord or iMessage connection. Click **Reconnect** to resume.
 - **Connection failed** means the provider rejected the connection or Akeru could not reach it. If the provider rejected the credentials, click **Update credentials**. Otherwise click **Reconnect**.
 - **Not live** means WhatsApp cannot receive messages because the environment has no public HTTPS address. The card shows the webhook URL when the server knows it. Give the environment a public URL, then reconnect.
-- **Choose another project** means the channel's project is unavailable.
+- **Choose another folder** means the channel's folder is unavailable. iPhone shows this as **Choose another project**.
 - **Disconnected** means someone stopped the channel. Click **Connect** to start it again.
 
 A connected channel can show **Needs attention** while it keeps working. If you reconnect with a token the provider rejects, the channel keeps running on its earlier connection and the card offers **Update credentials**. After a network or restart problem, the card offers **Reconnect**. If a reply's delivery is unknown, the card offers **Check the channel**, which opens the provider's console so you can see whether the reply arrived. If the connection has also failed, **Reconnect** remains available even when there is no provider console link. Reconnecting does not confirm whether the earlier reply arrived, so the warning remains.
@@ -131,10 +131,10 @@ Enter the credentials in Akeru, select a bot, and click **Connect**. Direct mess
 
 ## Access warning
 
-Anyone who can reach a connected bot can ask it to use the selected project and its enabled tools. The bot's permission mode still controls sensitive work, but channel membership is part of the access boundary.
+Anyone who can reach a connected bot can ask it to use the selected folder and its enabled tools. The bot's permission mode still controls sensitive work, but channel membership is part of the access boundary.
 
 The setup form repeats this warning before you click **Connect**.
 
-Keep Slack bots out of channels that should not reach the workspace. Limit Discord server and channel access. Use a private phone or messaging identity for Telegram, iMessage, and WhatsApp when the selected project contains sensitive data.
+Keep Slack bots out of channels that should not reach the workspace. Limit Discord server and channel access. Use a private phone or messaging identity for Telegram, iMessage, and WhatsApp when the selected folder contains sensitive data.
 
-If the selected project is removed, the channel pauses and shows **Choose another project**. To repair it, pick a project on the channel card in Settings or in the bot's Channels panel and click **Reconnect in this project**. On mobile, the chat's Channels section points you to Settings > Bot channels on the host. Messages resume once the channel reconnects.
+If the selected folder is removed, the channel pauses and shows **Choose another folder**. To repair it, pick a folder on the channel card in Settings or in the bot's Channels panel and click **Reconnect in this folder**. On mobile, the chat's Channels section points you to Settings > Bot channels on the host. Messages resume once the channel reconnects.

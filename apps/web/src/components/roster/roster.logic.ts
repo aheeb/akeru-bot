@@ -511,6 +511,70 @@ function isPhrasingNode(node: MarkdownNode): boolean {
   }
 }
 
+/** Last thing said in a group chat, with who said it, for the group's roster row. */
+export interface GroupRosterLastMessage extends RosterLastMessage {
+  /** "you" for a user message; otherwise the bot that replied, when known. */
+  readonly speaker:
+    | { readonly kind: "you" }
+    | { readonly kind: "bot"; readonly botId: string }
+    | null;
+}
+
+/**
+ * The group row's preview: the newest visible message in the loaded chat, or the
+ * thread shell's settled-message preview when the messages are not loaded. A shell
+ * preview names the bot through `respondingBotId`, the bot that replied last.
+ */
+export function resolveLatestGroupRosterMessage(
+  messages: ReadonlyArray<{
+    role: "user" | "assistant" | "system";
+    text: string;
+    createdAt: string;
+    respondingBotId?: string | null | undefined;
+    parentThreadId?: string | null | undefined;
+  }>,
+  shell: Pick<
+    OrchestrationThreadShell,
+    "latestMessagePreview" | "respondingBotId" | "latestUserMessageAt" | "latestTurn" | "updatedAt"
+  > | null,
+): GroupRosterLastMessage | null {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (!message || message.parentThreadId != null || message.role === "system") continue;
+    const text = flattenMarkdownPreview(message.text);
+    if (text.length === 0) continue;
+    return {
+      text,
+      at: message.createdAt,
+      speaker:
+        message.role === "user"
+          ? { kind: "you" }
+          : message.respondingBotId
+            ? { kind: "bot", botId: message.respondingBotId }
+            : null,
+    };
+  }
+  const preview = shell?.latestMessagePreview;
+  if (!shell || !preview) return null;
+  const text = flattenMarkdownPreview(preview.text);
+  if (text.length === 0) return null;
+  // Older servers send no preview time; the user's last message or the turn stands in.
+  const at =
+    preview.createdAt ??
+    (preview.role === "user" ? shell.latestUserMessageAt : shell.latestTurn?.completedAt) ??
+    shell.updatedAt;
+  return {
+    text,
+    at,
+    speaker:
+      preview.role === "user"
+        ? { kind: "you" }
+        : shell.respondingBotId
+          ? { kind: "bot", botId: shell.respondingBotId }
+          : null,
+  };
+}
+
 export function resolveLatestRosterMessage(
   fallback: RosterLastMessage | null,
   messages: ReadonlyArray<{
@@ -670,6 +734,20 @@ export function orderRosterBotsForShortcuts(
   for (const bot of bots) addBot(bot.id);
 
   return ordered;
+}
+
+/**
+ * The order jump shortcuts and the command palette number bots in: favorites,
+ * then the roster's own order of the rest, which "Move up" and "Move down"
+ * edit, then any bot the stored order has not caught up with yet.
+ */
+export function rosterShortcutBots(roster: {
+  readonly bots: readonly Bot[];
+  readonly pinnedItems: readonly RosterShortcutItem[];
+  readonly unassignedItems: readonly RosterShortcutItem[];
+}): Bot[] {
+  const botIds = roster.unassignedItems.flatMap((item) => (item.kind === "bot" ? [item.id] : []));
+  return orderRosterBotsForShortcuts(roster.bots, roster.pinnedItems, [{ botIds }]);
 }
 
 export function resolveRosterShortcutBot(command: string, orderedBots: readonly Bot[]): Bot | null {

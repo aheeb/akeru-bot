@@ -7,12 +7,12 @@ import {
   type CommandResult,
   type ExecuteCommandOptions,
   LocalFilesystem,
-  LocalSandbox,
   MastraSandbox,
   type ProviderStatus,
   Workspace,
 } from "@mastra/core/workspace";
 import type { BotSandbox } from "@akeru/contracts";
+import { AkeruLocalSandbox } from "./AkeruLocalSandbox.ts";
 import { BotWorkspaceFilesystem } from "./botWorkspaceFilesystem.ts";
 import { DaytonaComputer } from "./daytonaComputer.ts";
 import { WorkspaceComputer } from "./workspaceComputer.ts";
@@ -110,7 +110,7 @@ export async function createBotWorkspace(
     id: input.workspaceId ?? `akeru-${input.threadId}`,
     name: `Akeru ${input.threadId}`,
     filesystem: new LocalFilesystem({ basePath: root }),
-    sandbox: new LocalSandbox({ workingDirectory: root }),
+    sandbox: new AkeruLocalSandbox({ workingDirectory: root }),
     tools: TOOL_NAME_OVERRIDES,
   });
   return wrap(workspace, "local");

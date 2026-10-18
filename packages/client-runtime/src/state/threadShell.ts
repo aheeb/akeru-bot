@@ -12,6 +12,7 @@ import { Atom } from "effect/unstable/reactivity";
 import type { EnvironmentThreadShell } from "./models.ts";
 import { scopeThreadShell } from "./models.ts";
 import type { EnvironmentCatalogState } from "./connections.ts";
+import { threadReplyAt } from "./threadUnread.ts";
 import {
   arrayElementsEqual,
   parseProjectRefCollectionKey,
@@ -87,7 +88,7 @@ export function latestOwnerThreadIds(
 
 const OWNER_KEY_SEPARATOR = "\u0000";
 
-/** When one of a bot's own live chats last finished a turn. */
+/** When one of a bot's own live chats last had a reply: a finished turn or a post of its own. */
 export interface BotChatCompletion {
   readonly threadId: ThreadId;
   readonly completedAt: string;
@@ -224,7 +225,7 @@ export function createEnvironmentThreadShellAtoms(input: {
         if (thread.botId !== botId || thread.archivedAt !== null || thread.parentThreadId != null) {
           continue;
         }
-        const completedAt = thread.latestTurn?.completedAt;
+        const completedAt = threadReplyAt(thread);
         if (completedAt) next.push({ threadId: thread.id, completedAt });
       }
       if (!botChatCompletionsEqual(previous, next)) previous = next;

@@ -26,6 +26,8 @@ import {
   SANDBOX_PROVIDER_CREDENTIALS,
   type RuntimeMode,
   type TurnId,
+  isQuietRunThreadId,
+  isRoutineRunMessageId,
 } from "@akeru/contracts";
 import { collectComposerMentionReferences } from "@akeru/shared/composerInlineTokens";
 import {
@@ -61,6 +63,7 @@ import * as TxRef from "effect/TxRef";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { makeDrainableWorker } from "@akeru/shared/DrainableWorker";
 
+import { cardSendGrantFor } from "../../provider/cardSendGrant.ts";
 import { resolveThreadWorkspaceCwd } from "../../checkpointing/Utils.ts";
 import { increment, orchestrationEventsProcessedTotal } from "../../observability/Metrics.ts";
 import { ProviderAdapterRequestError, readableErrorDetail } from "../../provider/Errors.ts";
@@ -176,6 +179,7 @@ const STARTUP_RECOVERY_INPUT = [
   "Inspect the current workspace and tool state before acting, and do not repeat side effects that already completed.",
   "If an approval or question was open, recreate it only if it is still needed.",
 ].join(" ");
+const RESTART_EXPIRED_REQUEST_TEXT = "This request expired when Akeru restarted. Ask again.";
 const MANUAL_RECOVERY_INPUT = [
   "Resume the interrupted request from the last durable conversation state.",
   "Inspect the current workspace and tool state before acting, and do not repeat side effects that already completed.",
@@ -578,6 +582,8 @@ const make = Effect.gen(function* () {
     );
 
   const threadModelSelections = new Map<string, ModelSelection>();
+  // The user's timezone from each thread's latest turn start, for resumed turns.
+  const threadTimezones = new Map<string, string>();
   const threadBotWorkspaceKeys = new Map<string, string>();
   const threadMcpServers = new Map<string, readonly McpServer[]>();
   const threadsAwaitingRestrictiveSessionCleanup = new Set<string>();
@@ -1392,6 +1398,7 @@ const make = Effect.gen(function* () {
     readonly attachments?: ReadonlyArray<ChatAttachment>;
     readonly modelSelection?: ModelSelection;
     readonly hiddenWake?: boolean;
+    readonly routineRun?: boolean;
     readonly timezone?: string;
     readonly createdAt: string;
   }) {
@@ -1401,6 +1408,7 @@ const make = Effect.gen(function* () {
         new Error(`Thread '${input.threadId}' was not found in read model.`),
       );
     }
+    if (input.timezone !== undefined) threadTimezones.set(input.threadId, input.timezone);
     const ensured = yield* ensureSessionForThread(input.threadId, input.createdAt, {
       ...(input.modelSelection !== undefined ? { modelSelection: input.modelSelection } : {}),
       pendingTurnStart: true,
@@ -1452,6 +1460,7 @@ const make = Effect.gen(function* () {
       ...(modelForTurn !== undefined ? { modelSelection: modelForTurn } : {}),
       interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
       ...(input.hiddenWake !== undefined ? { hiddenWake: input.hiddenWake } : {}),
+      ...(input.routineRun ? { routineRun: true } : {}),
       ...(input.timezone !== undefined ? { timezone: input.timezone } : {}),
     };
   });
@@ -1826,6 +1835,25 @@ const make = Effect.gen(function* () {
       return;
     }
     const { message, hasOtherUserMessages } = turnStart.value;
+    // A Send on an email or message card approves sending that draft.
+    const cardSendGrant = message.cardReply
+      ? yield* projectionSnapshotQuery
+          .getTurnStartMessage({ threadId: thread.id, messageId: message.cardReply.messageId })
+          .pipe(
+            Effect.map((row) =>
+              Option.isSome(row) && row.value.message.card
+                ? cardSendGrantFor(
+                    row.value.message.card,
+                    row.value.message.cardResponse,
+                    row.value.message.card.actions.find(
+                      (action) => action.id === message.cardReply?.actionId,
+                    ),
+                  )
+                : null,
+            ),
+            Effect.orElseSucceed(() => null),
+          )
+      : null;
 
     yield* ensureThreadWorktree(thread);
 
@@ -1940,6 +1968,7 @@ const make = Effect.gen(function* () {
         ? { modelSelection: event.payload.modelSelection }
         : {}),
       ...(event.payload.hiddenWake !== undefined ? { hiddenWake: event.payload.hiddenWake } : {}),
+      ...(isRoutineRunMessageId(message.id) ? { routineRun: true } : {}),
       ...(event.payload.timezone !== undefined ? { timezone: event.payload.timezone } : {}),
       createdAt: event.payload.createdAt,
     }).pipe(
@@ -1983,30 +2012,48 @@ const make = Effect.gen(function* () {
       .sendTurn({
         ...sendTurnRequest.value,
         ...(delegationResults.value ? { delegationResults: delegationResults.value } : {}),
+        ...(cardSendGrant ? { cardSendGrant } : {}),
       })
       .pipe(
         Effect.tap((result) =>
           respondingBotId === null
             ? Effect.void
-            : botUsageLedger.bindTurn({ reservationId, turnId: result.turnId }).pipe(
-                Effect.catchCause(() =>
-                  botUsageLedger
-                    .settle({
-                      reservationId,
-                      state: "unavailable",
-                      reason: "Usage reservation could not bind to the provider turn.",
-                      settledAt: event.payload.createdAt,
-                    })
-                    .pipe(
-                      Effect.catchCause((settleCause) =>
-                        Effect.logWarning("failed to charge an unbound bot usage reservation", {
-                          reservationId,
-                          cause: Cause.pretty(settleCause),
-                        }),
-                      ),
+            : result.steered
+              ? // The message joined the running turn, whose own reservation
+                // covers the work it causes.
+                botUsageLedger
+                  .settle({
+                    reservationId,
+                    state: "released",
+                    settledAt: event.payload.createdAt,
+                  })
+                  .pipe(
+                    Effect.catchCause((settleCause) =>
+                      Effect.logWarning("failed to release a steered message's usage reservation", {
+                        reservationId,
+                        cause: Cause.pretty(settleCause),
+                      }),
                     ),
+                  )
+              : botUsageLedger.bindTurn({ reservationId, turnId: result.turnId }).pipe(
+                  Effect.catchCause(() =>
+                    botUsageLedger
+                      .settle({
+                        reservationId,
+                        state: "unavailable",
+                        reason: "Usage reservation could not bind to the provider turn.",
+                        settledAt: event.payload.createdAt,
+                      })
+                      .pipe(
+                        Effect.catchCause((settleCause) =>
+                          Effect.logWarning("failed to charge an unbound bot usage reservation", {
+                            reservationId,
+                            cause: Cause.pretty(settleCause),
+                          }),
+                        ),
+                      ),
+                  ),
                 ),
-              ),
         ),
         Effect.catchCause((cause) =>
           (respondingBotId === null
@@ -2038,6 +2085,18 @@ const make = Effect.gen(function* () {
         detail: "No active provider session is bound to this chat.",
         turnId: event.payload.turnId ?? null,
         createdAt: event.payload.createdAt,
+      });
+    }
+    // A stop sent for a turn that already ended must not stop the turn after it.
+    if (
+      event.payload.turnId !== undefined &&
+      session.activeTurnId !== null &&
+      session.activeTurnId !== event.payload.turnId
+    ) {
+      return yield* Effect.logInfo("provider command reactor ignored a stale turn stop", {
+        threadId: event.payload.threadId,
+        turnId: event.payload.turnId,
+        activeTurnId: session.activeTurnId,
       });
     }
 
@@ -2111,10 +2170,53 @@ const make = Effect.gen(function* () {
       });
     };
 
-    // Orchestration turn ids are not provider turn ids, so interrupt by session.
+    // The controller checks the target again: the projection can trail a turn
+    // that started after this stop was sent.
     yield* agentController
-      .interruptTurn({ threadId: event.payload.threadId })
+      .interruptTurn({
+        threadId: event.payload.threadId,
+        ...(event.payload.turnId !== undefined ? { turnId: event.payload.turnId } : {}),
+        runUnreadMessages: true,
+      })
       .pipe(Effect.catchCause(recoverInterruptFailure));
+  });
+
+  // A resumed turn keeps the user's timezone so routines and follow-ups land in
+  // their day: the thread's latest turn start, else the bot's check-in timezone.
+  const resolveResumeTimezone = Effect.fn("resolveResumeTimezone")(function* (
+    thread: Pick<OrchestrationThreadShell, "id" | "botId" | "respondingBotId">,
+  ) {
+    const remembered = threadTimezones.get(thread.id);
+    if (remembered !== undefined) return remembered;
+    const throughSequence = yield* orchestrationEngine.latestSequence;
+    let cursor = 0;
+    let timezone: string | undefined;
+    while (cursor < throughSequence) {
+      const page = Array.from(
+        yield* Stream.runCollect(
+          orchestrationEngine.readThreadEvents({
+            threadId: thread.id,
+            fromSequenceExclusive: cursor,
+            toSequenceInclusive: throughSequence,
+            limit: 500,
+          }),
+        ),
+      );
+      if (page.length === 0) break;
+      for (const event of page) {
+        if (event.type === "thread.turn-start-requested" && event.payload.timezone) {
+          timezone = event.payload.timezone;
+        }
+      }
+      const nextCursor = page.at(-1)?.sequence ?? cursor;
+      if (nextCursor <= cursor) break;
+      cursor = nextCursor;
+    }
+    if (timezone !== undefined) return timezone;
+    const botId = resolveControllerBotId(thread);
+    if (botId === null || !projectionSnapshotQuery.getBotById) return undefined;
+    const bot = yield* projectionSnapshotQuery.getBotById(botId);
+    return Option.isSome(bot) ? (bot.value.proactivity?.timezone ?? undefined) : undefined;
   });
 
   const resumeInterruptedTurn = Effect.fn("resumeInterruptedTurn")(function* (input: {
@@ -2125,11 +2227,22 @@ const make = Effect.gen(function* () {
   }) {
     const thread = yield* resolveThreadShell(input.threadId);
     if (!thread) return;
+    const timezone = yield* resolveResumeTimezone(thread).pipe(
+      Effect.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause)
+          ? Effect.interrupt
+          : Effect.logWarning("provider command reactor could not read the resume timezone", {
+              threadId: thread.id,
+              cause: Cause.pretty(cause),
+            }).pipe(Effect.as(undefined)),
+      ),
+    );
     yield* buildSendTurnRequestForThread({
       threadId: thread.id,
       messageText: input.messageText,
       ...(input.attachments ? { attachments: input.attachments } : {}),
       modelSelection: thread.modelSelection,
+      ...(timezone !== undefined ? { timezone } : {}),
       createdAt: input.createdAt,
     }).pipe(Effect.flatMap(agentController.sendTurn));
   });
@@ -2342,7 +2455,11 @@ const make = Effect.gen(function* () {
     event: Extract<ProviderIntentEvent, { type: "thread.session-stop-requested" }>,
     restrictiveSessionCleanupConfirmed: boolean,
   ) {
-    const thread = yield* resolveThreadShell(event.payload.threadId);
+    // Archive and bot deletion stop sessions after the thread is archived, so
+    // this cleanup must still see archived threads.
+    const thread = yield* projectionSnapshotQuery
+      .getThreadShellById(event.payload.threadId, { includeArchived: true })
+      .pipe(Effect.map(Option.getOrUndefined));
     if (!thread) {
       return;
     }
@@ -2610,20 +2727,20 @@ const make = Effect.gen(function* () {
     return match;
   });
 
-  const settleStalePendingRequests = Effect.fn("settleStalePendingRequests")(function* (input: {
-    readonly threadId: ThreadId;
-    readonly activities: ReadonlyArray<{
+  // Approvals and questions still open in a thread's activity log. After a
+  // restart, the provider callbacks behind them are gone.
+  const findStalePendingRequests = (
+    activities: ReadonlyArray<{
       readonly kind: string;
       readonly payload: unknown;
       readonly turnId: TurnId | null;
-    }>;
-    readonly createdAt: string;
-  }) {
+    }>,
+  ) => {
     const pending = new Map<
       string,
       { readonly kind: "approval" | "user-input"; readonly turnId: TurnId | null }
     >();
-    for (const activity of input.activities) {
+    for (const activity of activities) {
       const payload =
         typeof activity.payload === "object" && activity.payload !== null
           ? (activity.payload as Record<string, unknown>)
@@ -2646,38 +2763,74 @@ const make = Effect.gen(function* () {
         }
       }
     }
+    return Array.from(pending, ([requestId, request]) => ({ requestId, ...request }));
+  };
 
-    yield* Effect.forEach(
-      pending,
-      ([requestId, request]) =>
-        serverEventId().pipe(
-          Effect.flatMap((eventId) =>
-            orchestrationEngine.dispatch({
-              type: "thread.activity.append",
-              commandId: CommandId.make(`server:restart-request-expired:${eventId}`),
-              threadId: input.threadId,
-              activity: {
-                id: eventId,
-                tone: request.kind === "approval" ? "approval" : "info",
-                kind: request.kind === "approval" ? "approval.resolved" : "user-input.resolved",
-                summary:
-                  request.kind === "approval"
-                    ? "Approval expired after restart"
-                    : "Question expired after restart",
-                payload: {
-                  requestId,
-                  outcome: "interrupted",
-                  ...(request.kind === "user-input" ? { answers: {} } : {}),
-                },
-                turnId: request.turnId,
-                createdAt: input.createdAt,
-              },
-              createdAt: input.createdAt,
-            }),
-          ),
-        ),
-      { discard: true },
+  // Closes the requests a restart orphaned. A turn that was waiting on one of
+  // them ends in the same transaction: one reply says the request expired, and
+  // the session settles as interrupted, which offers Resume. The provider
+  // callback died with the process, so continuing would have the bot start over.
+  const expireRestartRequests = Effect.fn("expireRestartRequests")(function* (input: {
+    readonly threadId: ThreadId;
+    readonly requests: ReadonlyArray<{
+      readonly requestId: string;
+      readonly kind: "approval" | "user-input";
+      readonly turnId: TurnId | null;
+    }>;
+    readonly endTurn?: {
+      readonly session: OrchestrationSession;
+      readonly turnId: TurnId | null;
+      readonly requestId: string;
+    };
+    readonly createdAt: string;
+  }) {
+    const activities = yield* Effect.forEach(input.requests, (request) =>
+      serverEventId().pipe(
+        Effect.map((eventId) => ({
+          id: eventId,
+          tone: request.kind === "approval" ? ("approval" as const) : ("info" as const),
+          kind: request.kind === "approval" ? "approval.resolved" : "user-input.resolved",
+          summary:
+            request.kind === "approval"
+              ? "Approval expired after restart"
+              : "Question expired after restart",
+          payload: {
+            requestId: request.requestId,
+            outcome: "interrupted",
+            detail: RESTART_EXPIRED_REQUEST_TEXT,
+            ...(request.kind === "user-input" ? { answers: {} } : {}),
+          },
+          turnId: request.turnId,
+          createdAt: input.createdAt,
+        })),
+      ),
     );
+    const endTurn = input.endTurn;
+    yield* orchestrationEngine.dispatch({
+      type: "thread.restart-requests.expire",
+      commandId: yield* serverCommandId("restart-requests-expire"),
+      threadId: input.threadId,
+      activities,
+      ...(endTurn
+        ? {
+            endTurn: {
+              messageId: MessageId.make(
+                `assistant:restart-request-expired:${input.threadId}:${endTurn.requestId}`,
+              ),
+              text: RESTART_EXPIRED_REQUEST_TEXT,
+              ...(endTurn.turnId ? { turnId: endTurn.turnId } : {}),
+              session: {
+                ...withoutUnavailability(endTurn.session),
+                status: "interrupted",
+                activeTurnId: null,
+                lastError: null,
+                updatedAt: input.createdAt,
+              },
+            },
+          }
+        : {}),
+      createdAt: input.createdAt,
+    });
   });
 
   // Hands back delegated results still acknowledged by a turn start that
@@ -2738,9 +2891,13 @@ const make = Effect.gen(function* () {
     // A delegated child's turn reports only to the in-memory watch that started it, and no watch
     // survives a restart. Startup fails the owning delegation, so replaying or resuming the child
     // would run work that nothing observes and the card cannot show.
+    // A quiet run (a bot's follow-up or check-in) is at most once: its routine
+    // run fails as interrupted instead, so a restart never sends its message twice.
     const delegatedChildThreadIds = new Set(
       initialReadModel.threads
-        .filter((thread) => (thread.parentDelegationId ?? null) !== null)
+        .filter(
+          (thread) => (thread.parentDelegationId ?? null) !== null || isQuietRunThreadId(thread.id),
+        )
         .map((thread) => String(thread.id)),
     );
     const pendingTurnStarts = (
@@ -2821,11 +2978,51 @@ const make = Effect.gen(function* () {
           const threadDetail = yield* projectionSnapshotQuery
             .getThreadDetailById(thread.id)
             .pipe(Effect.map(Option.getOrUndefined));
-          yield* settleStalePendingRequests({
-            threadId: thread.id,
-            activities: threadDetail?.activities ?? [],
-            createdAt: recoveredAt,
-          });
+          const expired = findStalePendingRequests(threadDetail?.activities ?? []);
+          // A turn blocked on the user ends here instead of resuming; only stale
+          // requests left over from earlier turns let it continue.
+          const turnId = thread.latestTurn?.turnId ?? null;
+          const blockingRequest = expired.find(
+            (request) =>
+              request.turnId === null ||
+              request.turnId === turnId ||
+              request.turnId === thread.session?.activeTurnId,
+          );
+          if (blockingRequest && thread.session) {
+            return yield* expireRestartRequests({
+              threadId: thread.id,
+              requests: expired,
+              endTurn: {
+                session: thread.session,
+                turnId,
+                requestId: blockingRequest.requestId,
+              },
+              createdAt: recoveredAt,
+            }).pipe(
+              Effect.tap(() =>
+                Effect.logInfo("provider command reactor ended turn waiting on expired request", {
+                  threadId: thread.id,
+                  turnId,
+                  requestId: blockingRequest.requestId,
+                }),
+              ),
+              Effect.catchCause((cause) =>
+                Cause.hasInterruptsOnly(cause)
+                  ? Effect.interrupt
+                  : Effect.logWarning(
+                      "provider command reactor could not end turn waiting on expired request",
+                      { threadId: thread.id, cause: Cause.pretty(cause) },
+                    ),
+              ),
+            );
+          }
+          if (expired.length > 0) {
+            yield* expireRestartRequests({
+              threadId: thread.id,
+              requests: expired,
+              createdAt: recoveredAt,
+            });
+          }
           yield* resumeInterruptedTurn({
             threadId: thread.id,
             messageText: STARTUP_RECOVERY_INPUT,

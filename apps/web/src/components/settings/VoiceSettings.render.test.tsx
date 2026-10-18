@@ -20,13 +20,15 @@ const environmentId = "environment-1" as EnvironmentId;
 
 function renderMode(
   voice: Partial<VoiceSettings>,
-  connected: ReadonlyArray<"openai" | "fish"> | null,
+  connected: ReadonlyArray<"openai" | "fish" | "xai"> | null,
+  grokSignedIn = false,
 ) {
   return renderToStaticMarkup(
     <VoiceModeRows
       voice={{ ...DEFAULT_SERVER_SETTINGS.voice, ...voice }}
       environmentId={environmentId}
       connected={connected}
+      grokSignedIn={grokSignedIn}
       onChange={() => {}}
     />,
   );
@@ -59,7 +61,17 @@ describe("voice mode rows", () => {
     expect(html).toContain("No API key is billed");
     expect(html).toContain("Voice selection");
     expect(html).not.toContain("API connections");
-    expect(html).not.toContain("Transcription provider");
+    // Dictation transcribes in every mode, so its provider is always choosable.
+    expect(html).toContain("Transcription provider");
+    expect(html).toContain("Turns what you dictate into text.");
+  });
+
+  it("shows Grok transcription through the Grok login, or how to set it up", () => {
+    const signedIn = renderMode({ transcriptionProvider: "xai" }, ["xai"], true);
+    expect(signedIn).toContain("Grok");
+    expect(signedIn).toContain("Uses your Grok login.");
+    const missing = renderMode({ transcriptionProvider: "xai" }, []);
+    expect(missing).toContain("Sign in to Grok in Settings, Providers");
   });
 
   it("explains realtime billing and flags a missing OpenAI key", () => {
@@ -84,6 +96,26 @@ describe("voice mode rows", () => {
 });
 
 describe("voice API provider row", () => {
+  it("shows the Grok login in place of a missing key and keeps the key as a fallback", () => {
+    const html = renderToStaticMarkup(
+      <VoiceApiProviderRow
+        provider="xai"
+        connected={false}
+        signedIn
+        busyAction={null}
+        disabled={false}
+        message={null}
+        onConnect={async () => true}
+        onTest={() => {}}
+        onDisconnect={() => {}}
+      />,
+    );
+    expect(html).toContain("Grok login");
+    expect(html).not.toContain("Not connected");
+    expect(html).toContain("Uses your Grok login.");
+    expect(html).toContain("xAI API key");
+  });
+
   it("asks for a key when a provider is not connected", () => {
     const html = renderProvider(false);
     expect(html).toContain("Not connected");

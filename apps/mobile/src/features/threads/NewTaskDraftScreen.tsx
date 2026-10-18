@@ -7,7 +7,7 @@ import {
   usePreventRemove,
 } from "@react-navigation/native";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Alert, Platform, Pressable, ScrollView, View } from "react-native";
+import { Alert, Platform, ScrollView, View } from "react-native";
 import {
   KeyboardController,
   KeyboardStickyView,
@@ -33,6 +33,8 @@ import {
   ComposerToolbarRow,
   ComposerToolbarScroller,
 } from "../../components/ComposerToolbar";
+import { ComposerAttachMenu } from "../../components/ComposerAttachMenu";
+import { CAN_TAKE_PHOTO } from "../../lib/cameraAvailability";
 import { AndroidScreenHeader } from "../../components/AndroidScreenHeader";
 import { ComposerAttachmentStrip } from "../../components/ComposerAttachmentStrip";
 import { ProviderIcon } from "../../components/ProviderIcon";
@@ -298,7 +300,6 @@ export function NewTaskDraftScreen(props: {
 
   const foregroundColor = useThemeColor("--color-foreground");
   const sheetColor = String(useThemeColor("--color-sheet"));
-  const projectUnderlineColor = useThemeColor("--color-foreground-muted");
   const regularFontFamily = useFontFamily("regular");
   const bodyText = useScaledTextRole("body");
   const sheetFadeOpaque = sheetColor;
@@ -585,13 +586,16 @@ export function NewTaskDraftScreen(props: {
     flow.environments.find(
       (environment) => environment.environmentId === flow.selectedEnvironmentId,
     )?.environmentLabel ?? "Environment";
-  async function handlePickImages(): Promise<void> {
+  async function handlePickImages(source: "library" | "camera" = "library"): Promise<void> {
     if (isIncomingShareTransferPending) {
       return;
     }
-    const result = await pickComposerImages({ existingCount: flow.attachments.length });
+    const result = await pickComposerImages({ existingCount: flow.attachments.length, source });
     if (result.images.length > 0) {
       flow.appendAttachments(result.images);
+    }
+    if (result.error) {
+      Alert.alert(result.error);
     }
   }
 
@@ -739,7 +743,7 @@ export function NewTaskDraftScreen(props: {
         {Platform.OS === "android" ? (
           <>
             <NativeStackScreenOptions options={{ headerShown: false }} />
-            <AndroidScreenHeader title={t("New chat")} onBack={() => navigation.goBack()} />
+            <AndroidScreenHeader title={t("New project chat")} onBack={() => navigation.goBack()} />
           </>
         ) : (
           <NativeStackScreenOptions options={{ title: "Loading chat" }} />
@@ -814,60 +818,45 @@ export function NewTaskDraftScreen(props: {
     navigation.dispatch(StackActions.push("NewTaskEnvironment"));
   };
 
-  // The project title is a pressable, so the translated line is split around its placeholder.
-  const [projectLinePrefix = "", projectLineSuffix = ""] = t("in {project}?", {
-    project: "{project}",
-  }).split("{project}");
+  // With a single project there is nothing to pick, so the project reads as a label.
+  const canChangeProject = projectScopes.length > 1;
   const hero = (
     <View className="items-center gap-6 px-6" testID="new-task-hero">
-      <View className="w-full items-center gap-1.5">
-        <Text className="text-center text-2xl font-t3-medium tracking-tight text-foreground">
-          {t("What should we build")}
-        </Text>
-        <View className="max-w-full flex-row items-center justify-center">
-          <Text className="text-2xl font-t3-medium tracking-tight text-foreground">
-            {projectLinePrefix}
-          </Text>
-          <Pressable
-            accessibilityHint={t("Opens the project picker")}
-            accessibilityLabel={t("Change project from {project}", {
-              project: selectedProject.title,
-            })}
-            accessibilityRole="button"
-            disabled={isIncomingShareTransferPending}
-            onPress={chooseProject}
-            className="min-w-0 max-w-[250px] active:opacity-65"
-            style={{
-              borderBottomColor: projectUnderlineColor,
-              borderBottomWidth: 1,
-            }}
-          >
-            <Text
-              className="text-2xl font-t3-medium tracking-tight text-foreground"
-              numberOfLines={1}
-            >
-              {selectedProject.title}
-            </Text>
-          </Pressable>
-          <Text className="text-2xl font-t3-medium tracking-tight text-foreground">
-            {projectLineSuffix}
-          </Text>
-        </View>
-      </View>
+      <Text className="text-center text-2xl font-t3-medium tracking-tight text-foreground">
+        {t("What can I help with?")}
+      </Text>
 
-      <ComposerInlineControl
-        accessibilityLabel={t("Environment: {environment}", {
-          environment: selectedEnvironmentLabel,
-        })}
-        chevronDirection="right"
-        disabled={isIncomingShareTransferPending}
-        icon="desktopcomputer"
-        label={t("on {environment}", { environment: selectedEnvironmentLabel })}
-        maxWidth={260}
-        onPress={flow.environments.length > 1 ? openEnvironmentPicker : undefined}
-        showChevron={flow.environments.length > 1}
-        static={flow.environments.length <= 1}
-      />
+      <View className="items-center gap-2">
+        <ComposerInlineControl
+          accessibilityHint={canChangeProject ? t("Opens the project picker") : undefined}
+          accessibilityLabel={
+            canChangeProject
+              ? t("Change project from {project}", { project: selectedProject.title })
+              : undefined
+          }
+          chevronDirection="right"
+          disabled={isIncomingShareTransferPending}
+          icon="folder.fill"
+          label={selectedProject.title}
+          maxWidth={260}
+          onPress={canChangeProject ? chooseProject : undefined}
+          showChevron={canChangeProject}
+          static={!canChangeProject}
+        />
+        <ComposerInlineControl
+          accessibilityLabel={t("Environment: {environment}", {
+            environment: selectedEnvironmentLabel,
+          })}
+          chevronDirection="right"
+          disabled={isIncomingShareTransferPending}
+          icon="desktopcomputer"
+          label={t("on {environment}", { environment: selectedEnvironmentLabel })}
+          maxWidth={260}
+          onPress={flow.environments.length > 1 ? openEnvironmentPicker : undefined}
+          showChevron={flow.environments.length > 1}
+          static={flow.environments.length <= 1}
+        />
+      </View>
     </View>
   );
   const heroViewport = (
@@ -921,13 +910,24 @@ export function NewTaskDraftScreen(props: {
             fadeTransparent={sheetFadeTransparent}
             contentPaddingRight={8}
           >
-            <ComposerToolbarButton
-              accessibilityLabel={t("Add attachment")}
-              disabled={isIncomingShareTransferPending}
-              icon="plus"
-              onPress={() => void handlePickImages()}
-              showChevron={false}
-            />
+            <ComposerAttachMenu
+              onPickDraftImages={() => handlePickImages()}
+              onTakeDraftPhoto={
+                CAN_TAKE_PHOTO && !isIncomingShareTransferPending
+                  ? () => handlePickImages("camera")
+                  : undefined
+              }
+            >
+              {(onPress) => (
+                <ComposerToolbarButton
+                  accessibilityLabel={t("Add attachment")}
+                  disabled={isIncomingShareTransferPending}
+                  icon="plus"
+                  onPress={onPress}
+                  showChevron={false}
+                />
+              )}
+            </ComposerAttachMenu>
             <ComposerInlineControl
               accessibilityLabel={t("Model and reasoning settings")}
               disabled={isIncomingShareTransferPending}
@@ -967,7 +967,7 @@ export function NewTaskDraftScreen(props: {
     return (
       <View className="flex-1 bg-sheet" collapsable={false}>
         <NativeStackScreenOptions options={{ headerShown: false }} />
-        <AndroidScreenHeader title={t("New chat")} onBack={closeNewTask} />
+        <AndroidScreenHeader title={t("New project chat")} onBack={closeNewTask} />
         {heroViewport}
 
         <KeyboardStickyView

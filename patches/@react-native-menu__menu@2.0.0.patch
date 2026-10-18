@@ -1,5 +1,5 @@
 diff --git a/ios/NewArch/MenuView.mm b/ios/NewArch/MenuView.mm
-index a54e619eb39e3402fa63f2ee4f734063d4f8fc58..066b01259a3c8ad9532688606be3d29a94a8f7d4 100644
+index a54e619eb39e3402fa63f2ee4f734063d4f8fc58..3a182206c84f273727ffa505b29309773afab783 100644
 --- a/ios/NewArch/MenuView.mm
 +++ b/ios/NewArch/MenuView.mm
 @@ -105,6 +105,27 @@ - (void)onOpenMenu {
@@ -40,7 +40,12 @@ index a54e619eb39e3402fa63f2ee4f734063d4f8fc58..066b01259a3c8ad9532688606be3d29a
                  };
                  [subactionsArray addObject:subactionDict];
              }
-@@ -138,6 +161,7 @@ - (void)onOpenMenu {
+@@ -134,10 +157,12 @@ - (void)onOpenMenu {
+             @"image": [NSString stringWithUTF8String:action.image.c_str()],
+             @"imageColor": @(action.imageColor),
+             @"displayInline": @(action.displayInline),
++            @"preferredElementSize": [NSString stringWithUTF8String:action.preferredElementSize.c_str()],
+             @"attributes": @{
                  @"destructive": @(action.attributes.destructive),
                  @"disabled": @(action.attributes.disabled),
                  @"hidden": @(action.attributes.hidden),
@@ -221,7 +226,7 @@ index bb6bb2b7ad56135089f267587c974b166760539d..949b3f7ec49af7ba26d966a8923a51f6
  
              if #available(iOS 16.0, *) {
 diff --git a/src/NativeModuleSpecs/UIMenuNativeComponent.ts b/src/NativeModuleSpecs/UIMenuNativeComponent.ts
-index e6509355275596c451f9d082223cc16bfe504e1a..c783cdaf73f5635cf9835824ca85fba3b46453b4 100644
+index e6509355275596c451f9d082223cc16bfe504e1a..e9be0f52db3bac56c274bb3b3a09cd42896cf00a 100644
 --- a/src/NativeModuleSpecs/UIMenuNativeComponent.ts
 +++ b/src/NativeModuleSpecs/UIMenuNativeComponent.ts
 @@ -13,6 +13,22 @@ import codegenNativeComponent from "react-native/Libraries/Utilities/codegenNati
@@ -259,7 +264,13 @@ index e6509355275596c451f9d082223cc16bfe504e1a..c783cdaf73f5635cf9835824ca85fba3
  };
  type MenuAction = {
  	id?: string;
-@@ -41,6 +61,7 @@ type MenuAction = {
+@@ -37,10 +57,13 @@ type MenuAction = {
+ 	image?: string;
+ 	imageColor?: Int32;
+ 	displayInline?: boolean;
++	// UIMenu.ElementSize for an inline group: "small" lays its items out in a row.
++	preferredElementSize?: string;
+ 	attributes?: {
  		destructive?: boolean;
  		disabled?: boolean;
  		hidden?: boolean;

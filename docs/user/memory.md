@@ -108,7 +108,7 @@ A bot can ask to save a fact for the whole project, its group, or the workspace,
 later chats know it too. By default, Akeru asks you first. The chat shows a card above the message
 box, such as "Save to project memory?", with the bot that asked, the fact, and the bots that would
 see it. Facts the bot marks as sensitive, such as personal, health, or financial details, are
-labeled "Sensitive, always needs approval" and always wait for you, even when shared project memory
+labeled "Sensitive, always needs approval" and always wait for you, even when shared memory
 saves automatically.
 
 - **Approve** saves the fact as shown.
@@ -135,15 +135,22 @@ Settings has a Memory section under Privacy on desktop and web, and under Settin
   bot, the memory tool no longer offers the bot's private target, and Memory no longer offers
   **Make private** or **Move to this bot**. Existing bot-private facts still appear in Memory so
   you can review, forget, or delete them.
-- **Save shared project memory automatically** decides what happens when a fact is shared with a
-  whole project. When it is off, the default, the fact waits for your approval. When it is on, the
+- **Save shared memory automatically** decides what happens when a bot shares a fact with your other
+  bots. When it is off, the default, the fact waits for your approval. When it is on, the
   fact is approved right away, unless a bot marks it as sensitive.
 
-Private bot memory and shared project memory only apply while Memory is on, so their switches are
+Private bot memory and shared memory only apply while Memory is on, so their switches are
 unavailable while it is off.
 
 The mobile app shows the same facts, actions, and settings. Export and import durable facts from
 the desktop or web app; mobile does not offer them.
+
+On iPhone, Memory names the documents after the bot: **What _bot name_ knows about you** for
+`USER.md`, **_Bot name_'s notes** for `MEMORY.md`, and **_Bot name_'s notes for this group** for
+`GROUP.md`. **Save** and **Discard changes** appear once you edit a note, and the character count
+appears when a note nears its limit. Chat observations appear as **Chat summary**, and durable facts
+as **Saved facts**: pick This chat, This bot, or This project, then use a fact's **…** menu for
+its actions. Swipe a fact right to pin or unpin it, or left to delete it.
 
 ### Exporting and importing durable memory
 

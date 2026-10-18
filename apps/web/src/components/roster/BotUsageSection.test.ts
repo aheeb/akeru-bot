@@ -95,6 +95,9 @@ describe("formatUsageMeasurement", () => {
     ]) {
       expect(markup).toContain(value);
     }
+    // Memory upkeep rows sit inside the collapsed Advanced section.
+    expect(markup.indexOf("Observer")).toBeGreaterThan(markup.indexOf("data-advanced-disclosure"));
+    expect(markup.indexOf("data-advanced-disclosure")).toBeGreaterThan(markup.indexOf("Output"));
     expect(markup).toContain("12,345 / 20,000 tokens");
     expect(markup).toContain("$1.25");
     expect(markup).toContain("34% of pool");

@@ -69,12 +69,40 @@ function ProviderMark({ icon }: { readonly icon: Icon | string }) {
   return <img src={icon} alt="" className="size-4 shrink-0 brightness-0 dark:invert" />;
 }
 
+const KNOWN_PLAN_LABELS: Readonly<Record<string, string>> = {
+  free: "Free",
+  go: "Go",
+  plus: "Plus",
+  pro: "Pro",
+  max: "Max",
+  team: "Team",
+  business: "Business",
+  enterprise: "Enterprise",
+  edu: "Edu",
+};
+
+/**
+ * The plan name to show beside a provider. Providers sometimes report an internal
+ * id (`self_serve_business_prolite`) instead of a name: a known id maps to its
+ * name, an unknown one is left out, and a name the provider already formatted
+ * ("SuperGrok") shows as is.
+ */
+export function planDisplayLabel(plan: string | null): string | null {
+  const trimmed = plan?.trim() ?? "";
+  if (trimmed.length === 0) return null;
+  if (!/^[a-z0-9]+(?:[_-][a-z0-9]+)*$/.test(trimmed)) return trimmed;
+  const known = KNOWN_PLAN_LABELS[trimmed];
+  if (known) return known;
+  const parts = trimmed.split(/[_-]/);
+  if (parts.includes("enterprise")) return KNOWN_PLAN_LABELS.enterprise ?? null;
+  if (parts.includes("business")) return KNOWN_PLAN_LABELS.business ?? null;
+  return null;
+}
+
 export function UsagePlanMeters(props: { readonly limits: UsageProviderPlanLimits }) {
   const presentation = PLAN_PROVIDER_PRESENTATION[props.limits.provider];
-  const title =
-    props.limits.plan === null
-      ? presentation.label
-      : `${presentation.label} · ${props.limits.plan}`;
+  const plan = planDisplayLabel(props.limits.plan);
+  const title = plan === null ? presentation.label : `${presentation.label} · ${plan}`;
   return (
     <section className="flex min-w-0 flex-col gap-3">
       <h2 className="flex items-center gap-2 px-1 text-sm font-medium text-foreground">

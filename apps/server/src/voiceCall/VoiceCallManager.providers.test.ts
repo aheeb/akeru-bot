@@ -1,4 +1,9 @@
-import { BotId, type VoiceSettings } from "@akeru/contracts";
+import {
+  BotId,
+  VoiceCallError,
+  XAI_TRANSCRIPTION_FAILURES,
+  type VoiceSettings,
+} from "@akeru/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -55,6 +60,7 @@ const makeTest = (
   adapters: Partial<VoiceAdapters> = {},
   voice: Partial<VoiceSettings> = {},
   values = new Map<string, Uint8Array>(),
+  xaiLogin?: { readonly signedIn: boolean; readonly accessToken?: string },
 ) => {
   const secrets = ServerSecretStore.of({
     get: (name) => Effect.sync(() => Option.fromUndefinedOr(values.get(name))),
@@ -72,7 +78,17 @@ const makeTest = (
       }),
     getOrCreateRandom: () => Effect.succeed(new Uint8Array()),
   });
-  return layer({ adapters: { ...defaults, ...adapters } }).pipe(
+  return layer({
+    adapters: { ...defaults, ...adapters },
+    ...(xaiLogin
+      ? {
+          xaiLogin: {
+            signedIn: Effect.succeed(xaiLogin.signedIn),
+            accessToken: Effect.succeed(xaiLogin.accessToken),
+          },
+        }
+      : {}),
+  }).pipe(
     Layer.provide(Layer.succeed(ProjectionBotRepository, repository)),
     Layer.provide(Layer.succeed(ServerSecretStore, secrets)),
     Layer.provideMerge(
@@ -134,6 +150,8 @@ it.effect("pins composed settings and keys, rejects key changes, and enforces ow
         { provider: "elevenlabs", connected: false, keyRejected: false },
         { provider: "cartesia", connected: false, keyRejected: false },
         { provider: "fish", connected: true, keyRejected: false },
+        { provider: "xai", connected: false, keyRejected: false, signedIn: false },
+        { provider: "openrouter", connected: false, keyRejected: false },
       ],
     });
     yield* manager.hangup(started.call.callId, "owner");
@@ -523,6 +541,147 @@ it.effect("ignores a Test verdict from before the same key was reconnected", () 
           throw voiceFailure("provider-auth");
         },
       }),
+    ),
+  );
+});
+
+const dictation = { operationId: "dictate", audioBase64: "YQ==", mimeType: "audio/mp4" as const };
+
+it.effect("transcribes with the Grok login when no xAI key is saved", () => {
+  const used: string[] = [];
+  return Effect.gen(function* () {
+    const manager = yield* VoiceCallManager;
+    const xai = (yield* manager.providers).providers.find((p) => p.provider === "xai");
+    assert.deepEqual(xai, {
+      provider: "xai",
+      connected: false,
+      keyRejected: false,
+      signedIn: true,
+    });
+    assert.deepEqual(yield* manager.transcribe(dictation, "owner"), { text: "hallo" });
+    assert.deepEqual(used, ["xai:oauth-token"]);
+  }).pipe(
+    Effect.provide(
+      makeTest(
+        {
+          transcribe: async (provider, key) => {
+            used.push(`${provider}:${key}`);
+            return { text: "hallo" };
+          },
+        },
+        { provider: "chatgpt", transcriptionProvider: "xai" },
+        new Map(),
+        { signedIn: true, accessToken: "oauth-token" },
+      ),
+    ),
+  );
+});
+
+it.effect("falls back from a Grok login without credits to the saved xAI key", () => {
+  const used: string[] = [];
+  return Effect.gen(function* () {
+    const manager = yield* VoiceCallManager;
+    yield* manager.connect("xai", "api-key");
+    assert.deepEqual(yield* manager.transcribe(dictation, "owner"), { text: "hello" });
+    assert.deepEqual(used, ["oauth-token", "api-key"]);
+  }).pipe(
+    Effect.provide(
+      makeTest(
+        {
+          transcribe: async (_provider, key) => {
+            used.push(key);
+            if (key === "oauth-token")
+              throw new VoiceCallError({
+                reason: "provider-quota",
+                message: XAI_TRANSCRIPTION_FAILURES.credits,
+              });
+            return { text: "hello" };
+          },
+        },
+        { provider: "chatgpt", transcriptionProvider: "xai" },
+        new Map(),
+        { signedIn: true, accessToken: "oauth-token" },
+      ),
+    ),
+  );
+});
+
+it.effect("reports Grok's credit message when the login is the only credential", () => {
+  return Effect.gen(function* () {
+    const manager = yield* VoiceCallManager;
+    const result = yield* Effect.result(manager.transcribe(dictation, "owner"));
+    assert.equal(result._tag, "Failure");
+    if (result._tag === "Failure") {
+      assert.equal(result.failure.reason, "provider-quota");
+      assert.equal(result.failure.message, XAI_TRANSCRIPTION_FAILURES.credits);
+    }
+  }).pipe(
+    Effect.provide(
+      makeTest(
+        {
+          transcribe: async () => {
+            throw new VoiceCallError({
+              reason: "provider-quota",
+              message: XAI_TRANSCRIPTION_FAILURES.credits,
+            });
+          },
+        },
+        { provider: "chatgpt", transcriptionProvider: "xai" },
+        new Map(),
+        { signedIn: true, accessToken: "oauth-token" },
+      ),
+    ),
+  );
+});
+
+it.effect("uses a saved xAI key without a Grok login, and needs one of them", () => {
+  const used: string[] = [];
+  return Effect.gen(function* () {
+    const manager = yield* VoiceCallManager;
+    const missing = yield* Effect.result(manager.transcribe(dictation, "owner"));
+    assert.equal(missing._tag, "Failure");
+    if (missing._tag === "Failure") assert.equal(missing.failure.reason, "provider-unavailable");
+    yield* manager.connect("xai", "api-key");
+    yield* manager.transcribe({ ...dictation, operationId: "second" }, "owner");
+    assert.deepEqual(used, ["api-key"]);
+  }).pipe(
+    Effect.provide(
+      makeTest(
+        {
+          transcribe: async (_provider, key) => {
+            used.push(key);
+            return { text: "hello" };
+          },
+        },
+        { provider: "chatgpt", transcriptionProvider: "xai" },
+        new Map(),
+        { signedIn: false },
+      ),
+    ),
+  );
+});
+
+it.effect("starts a composed call that transcribes with the Grok login", () => {
+  const used: string[] = [];
+  return Effect.gen(function* () {
+    const manager = yield* VoiceCallManager;
+    yield* manager.connect("openai", "openai-key");
+    const call = yield* manager.start({ botId }, "owner");
+    yield* manager.transcribe({ ...dictation, callId: call.call.callId }, "owner");
+    assert.deepEqual(used, ["xai:oauth-token"]);
+  }).pipe(
+    Effect.provide(
+      makeTest(
+        {
+          transcribe: async (provider, key) => {
+            used.push(`${provider}:${key}`);
+            return { text: "hello" };
+          },
+        },
+        { transcriptionProvider: "xai" },
+        new Map(),
+        { signedIn: true, accessToken: "oauth-token" },
+      ),
     ),
   );
 });

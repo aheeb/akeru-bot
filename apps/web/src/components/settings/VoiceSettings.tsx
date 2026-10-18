@@ -40,6 +40,7 @@ import {
   nextVoiceKeyRejected,
   voiceKeyWasRejected,
   selectedSynthesisVoice,
+  usableVoiceProviders,
   voiceCapabilityLabel,
   voiceSetupProblem,
 } from "./voiceSettings.logic";
@@ -86,6 +87,15 @@ export function VoiceSettingsSection() {
         : null,
     [providersQuery.data],
   );
+  // Grok also works through the environment's Grok login, without a saved key.
+  const usable = useMemo(
+    () => usableVoiceProviders(providersQuery.data?.providers),
+    [providersQuery.data],
+  );
+  const grokSignedIn =
+    providersQuery.data?.providers.some(
+      (status) => status.provider === "xai" && status.signedIn === true,
+    ) ?? false;
   // The server keeps each saved key's last Test verdict, so every client agrees.
   const serverRejected = useMemo(
     () =>
@@ -128,7 +138,8 @@ export function VoiceSettingsSection() {
         <VoiceModeRows
           voice={voice}
           environmentId={environmentId}
-          connected={connected}
+          connected={usable}
+          grokSignedIn={grokSignedIn}
           keyRevision={keyRevision}
           onChange={updateSettings}
         />
@@ -139,6 +150,7 @@ export function VoiceSettingsSection() {
           key={environmentId}
           environmentId={environmentId}
           connected={connected}
+          grokSignedIn={grokSignedIn}
           serverRejected={serverRejected}
           loadError={providersQuery.error}
           onChanged={providersQuery.refresh}
@@ -154,12 +166,16 @@ export function VoiceModeRows({
   voice,
   environmentId,
   connected,
+  grokSignedIn = false,
   keyRevision = 0,
   onChange,
 }: {
   readonly voice: VoiceSettings;
   readonly environmentId: EnvironmentId | null;
+  /** Providers a request can use: saved keys, plus Grok through its login. */
   readonly connected: ReadonlyArray<VoiceApiProvider> | null;
+  /** The environment has a Grok login, which Grok transcription uses before any key. */
+  readonly grokSignedIn?: boolean;
   /** Changes when a voice key is saved, which reloads the voice list. */
   readonly keyRevision?: number;
   readonly onChange: (patch: VoicePatch) => void;
@@ -167,7 +183,18 @@ export function VoiceModeRows({
   const { t } = useI18n();
   const problem = voice.enabled ? voiceSetupProblem(voice, connected) : null;
   const synthesisProvider = voice.synthesisProvider ?? "openai";
+  const transcriptionProvider = voice.transcriptionProvider ?? "openai";
   const openaiVoice = voice.openaiVoice ?? "alloy";
+  const grokStatus =
+    transcriptionProvider !== "xai" || connected === null
+      ? null
+      : grokSignedIn
+        ? t("Uses your Grok login.")
+        : connected.includes("xai")
+          ? null
+          : t(
+              "Sign in to Grok in Settings, Providers, or add an xAI API key under API connections.",
+            );
 
   return (
     <>
@@ -233,21 +260,26 @@ export function VoiceModeRows({
           }
         />
       ) : null}
+      <SettingsRow
+        {...searchableSetting("voice-transcription-provider", t)}
+        description={
+          voice.provider === "composed"
+            ? t("Turns what you say into text for dictation and for the bot in calls.")
+            : t("Turns what you dictate into text.")
+        }
+        status={grokStatus}
+        control={
+          <ProviderSelect
+            value={transcriptionProvider}
+            providers={VOICE_TRANSCRIPTION_PROVIDERS}
+            disabled={!voice.enabled}
+            label="Transcription provider"
+            onChange={(provider) => onChange({ voice: { transcriptionProvider: provider } })}
+          />
+        }
+      />
       {voice.provider === "composed" ? (
         <>
-          <SettingsRow
-            {...searchableSetting("voice-transcription-provider", t)}
-            description="Turns what you say into a chat message for the bot."
-            control={
-              <ProviderSelect
-                value={voice.transcriptionProvider ?? "openai"}
-                providers={VOICE_TRANSCRIPTION_PROVIDERS}
-                disabled={!voice.enabled}
-                label="Transcription provider"
-                onChange={(transcriptionProvider) => onChange({ voice: { transcriptionProvider } })}
-              />
-            }
-          />
           <SettingsRow
             {...searchableSetting("voice-synthesis-provider", t)}
             description="Speaks the bot's reply."
@@ -461,6 +493,7 @@ type ProviderMessage = { readonly tone: "error" | "ok"; readonly text: string };
 function VoiceApiConnectionsSection({
   environmentId,
   connected,
+  grokSignedIn,
   serverRejected,
   loadError,
   onChanged,
@@ -468,6 +501,7 @@ function VoiceApiConnectionsSection({
 }: {
   readonly environmentId: EnvironmentId;
   readonly connected: ReadonlyArray<VoiceApiProvider> | null;
+  readonly grokSignedIn: boolean;
   readonly serverRejected: Partial<Record<VoiceApiProvider, boolean>>;
   readonly loadError: string | null;
   readonly onChanged: () => void;
@@ -543,6 +577,7 @@ function VoiceApiConnectionsSection({
           key={provider}
           provider={provider}
           connected={connected === null ? undefined : connected.includes(provider)}
+          signedIn={provider === "xai" && grokSignedIn}
           keyRejected={rejectedFor(provider)}
           busyAction={busy?.provider === provider ? busy.action : null}
           disabled={busy !== null}
@@ -589,6 +624,7 @@ function VoiceApiConnectionsSection({
 export function VoiceApiProviderRow({
   provider,
   connected,
+  signedIn = false,
   keyRejected = false,
   busyAction,
   disabled,
@@ -599,6 +635,8 @@ export function VoiceApiProviderRow({
 }: {
   readonly provider: VoiceApiProvider;
   readonly connected: boolean | undefined;
+  /** Grok only: the environment's Grok login works without a key. */
+  readonly signedIn?: boolean;
   /** The last Test found the saved key invalid. */
   readonly keyRejected?: boolean;
   readonly busyAction: string | null;
@@ -631,7 +669,11 @@ export function VoiceApiProviderRow({
       title={
         <span className="flex items-center gap-2">
           {label}
-          {connected === undefined ? null : (
+          {connected === undefined ? null : signedIn && !connected ? (
+            <Badge variant="success" className="h-4 px-1.5 text-[10px]">
+              {t("Grok login")}
+            </Badge>
+          ) : (
             <Badge
               variant={connected ? (keyRejected ? "error" : "success") : "outline"}
               className="h-4 px-1.5 text-[10px]"
@@ -641,7 +683,15 @@ export function VoiceApiProviderRow({
           )}
         </span>
       }
-      description={voiceCapabilityLabel(provider)}
+      description={
+        provider === "xai"
+          ? `${voiceCapabilityLabel(provider)} · ${
+              signedIn
+                ? t("Uses your Grok login. A key here is tried if Grok refuses the login.")
+                : t("Sign in to Grok in Settings, Providers, or add an xAI API key.")
+            }`
+          : voiceCapabilityLabel(provider)
+      }
       status={
         message ? (
           <span

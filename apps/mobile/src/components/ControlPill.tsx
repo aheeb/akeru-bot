@@ -123,6 +123,7 @@ export function ControlPillMenu(
 ) {
   const { themeAppearance } = useAppearancePreferences();
   const isDarkMode = themeAppearance === "dark";
+  const menuImageColor = String(useThemeColor("--color-foreground"));
 
   if (Platform.OS === "android") {
     // Long-press menus keep their child interactive: the child element gets
@@ -163,6 +164,8 @@ export function ControlPillMenu(
   }
 
   const { className: _className, ...menuProps } = props;
+  // UIMenu draws SF Symbols black unless told otherwise, which vanishes on the dark menu.
+  menuProps.actions = withMenuImageColor(menuProps.actions, menuImageColor);
   let children = menuProps.children;
   // In long-press mode the wrapped pressable still receives the touch (the
   // patched MenuView button is touch-transparent) and RN's Fabric touch
@@ -184,4 +187,15 @@ export function ControlPillMenu(
       {children}
     </MenuView>
   );
+}
+
+type MenuActions = ComponentProps<typeof MenuView>["actions"];
+
+/** Gives every action icon a visible tint unless the action already chose one. */
+function withMenuImageColor(actions: MenuActions, color: string): MenuActions {
+  return actions.map((action) => ({
+    ...action,
+    ...(action.image && action.imageColor === undefined ? { imageColor: color } : {}),
+    ...(action.subactions ? { subactions: withMenuImageColor(action.subactions, color) } : {}),
+  }));
 }

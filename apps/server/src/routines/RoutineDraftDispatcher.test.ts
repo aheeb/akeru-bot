@@ -105,11 +105,18 @@ describe("routineStatusesForBot", () => {
         ],
         botId,
       ),
-    ).toEqual([
-      { id: "enabled", name: "Routine enabled", enabled: true, lifecycle: "enabled" },
-      { id: "disabled", name: "Routine disabled", enabled: false, lifecycle: "approved" },
-      { id: "blocked", name: "Routine blocked", enabled: false, lifecycle: "blocked" },
-    ]);
+    ).toEqual(
+      [
+        { id: "enabled", name: "Routine enabled", enabled: true, lifecycle: "enabled" },
+        { id: "disabled", name: "Routine disabled", enabled: false, lifecycle: "approved" },
+        { id: "blocked", name: "Routine blocked", enabled: false, lifecycle: "blocked" },
+      ].map((status) => ({
+        ...status,
+        instructions: "Reply in this chat.",
+        schedule: { kind: "daily", time: "09:00" },
+        timezone: "America/New_York",
+      })),
+    );
   });
 });
 
@@ -256,6 +263,98 @@ describe("RoutineDraftDispatcher.deleteForThread", () => {
             command.commandId.startsWith("agent:routine.delete:"),
         ),
       ).toBe(true);
+    }).pipe(Effect.provide(test.layer));
+  });
+});
+
+describe("RoutineDraftDispatcher create and update", () => {
+  const input = {
+    name: "Water",
+    instructions: "Remind me to drink water.",
+    schedule: { kind: "interval", everyMinutes: 120, time: "09:00" } as const,
+  };
+
+  it.effect("starts a routine created from chat on its schedule", () => {
+    const test = deleteHarness({ routines: [] });
+    return Effect.gen(function* () {
+      const dispatcher = yield* RoutineDraftDispatcher;
+      yield* dispatcher.createApprovedForThread(ThreadId.make("thread-1"), "Europe/Zurich", input);
+      expect(test.commands.map(({ type }) => type)).toEqual([
+        "routine.create-approved",
+        "routine.enable",
+      ]);
+    }).pipe(Effect.provide(test.layer));
+  });
+
+  it.effect("replaces an active routine's procedure and keeps it on", () => {
+    const test = deleteHarness({
+      routines: [
+        routine("water", {
+          enabled: true,
+          lifecycle: "enabled",
+          procedureVersion: PositiveInt.make(3),
+          approvalVersion: PositiveInt.make(3),
+        }),
+      ],
+    });
+    return Effect.gen(function* () {
+      const dispatcher = yield* RoutineDraftDispatcher;
+      yield* dispatcher.updateApprovedForThread(
+        ThreadId.make("thread-1"),
+        RoutineId.make("water"),
+        "Europe/Zurich",
+        input,
+      );
+      expect(test.commands.map(({ type }) => type)).toEqual([
+        "routine.draft",
+        "routine.approve",
+        "routine.enable",
+      ]);
+      const [draft, approve] = test.commands;
+      expect(draft).toMatchObject({
+        job: "Water",
+        schedule: input.schedule,
+        expectedProcedureVersion: 3,
+        sandbox: "local",
+      });
+      expect(approve).toMatchObject({ procedureVersion: 4 });
+    }).pipe(Effect.provide(test.layer));
+  });
+
+  it.effect("keeps a paused routine paused after a change", () => {
+    const test = deleteHarness({
+      routines: [routine("water", { enabled: false, lifecycle: "paused" })],
+    });
+    return Effect.gen(function* () {
+      const dispatcher = yield* RoutineDraftDispatcher;
+      yield* dispatcher.updateApprovedForThread(
+        ThreadId.make("thread-1"),
+        RoutineId.make("water"),
+        "Europe/Zurich",
+        input,
+      );
+      expect(test.commands.map(({ type }) => type)).toEqual([
+        "routine.draft",
+        "routine.approve",
+        "routine.pause",
+      ]);
+    }).pipe(Effect.provide(test.layer));
+  });
+
+  it.effect("refuses to change another bot's routine", () => {
+    const test = deleteHarness({ routines: [routine("theirs", { botId: otherBotId })] });
+    return Effect.gen(function* () {
+      const dispatcher = yield* RoutineDraftDispatcher;
+      const error = yield* dispatcher
+        .updateApprovedForThread(
+          ThreadId.make("thread-1"),
+          RoutineId.make("theirs"),
+          "Europe/Zurich",
+          input,
+        )
+        .pipe(Effect.flip);
+      expect(error.message).toBe("That routine is no longer available.");
+      expect(test.commands).toEqual([]);
     }).pipe(Effect.provide(test.layer));
   });
 });

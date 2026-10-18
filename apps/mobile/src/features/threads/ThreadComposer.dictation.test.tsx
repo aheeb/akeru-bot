@@ -57,6 +57,11 @@ vi.mock("react-native", () => ({
   StyleSheet: { absoluteFill: {}, create: <T,>(styles: T) => styles },
   View: "View",
 }));
+vi.mock("expo-haptics", () => ({ selectionAsync: async () => undefined }));
+vi.mock("../../components/PressableScale", () => ({
+  PressableScale: "Pressable",
+  pressHaptic: () => {},
+}));
 vi.mock("react-native-reanimated", () => {
   const transition = { duration: () => transition };
   return {
@@ -120,6 +125,8 @@ vi.mock("../../state/server", () => ({
 }));
 vi.mock("../../state/query", () => ({ useEnvironmentQuery: () => ({ data: null }) }));
 vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => vi.fn() }));
+vi.mock("../voiceChat/VoiceChatContext", () => ({ useVoiceChatControls: () => null }));
+vi.mock("../voiceChat/VoiceChatButton", () => ({ VoiceChatButton: "VoiceChatButton" }));
 vi.mock("./ComposerCommandPopover", () => ({ ComposerCommandPopover: "ComposerCommandPopover" }));
 vi.mock("./ComposerMentionPopover", () => ({ ComposerMentionPopover: "ComposerMentionPopover" }));
 vi.mock("./ThreadSettingsSheet", () => ({
@@ -244,7 +251,7 @@ function render(sessionStatus: "idle" | "running" = "idle") {
   const controls = slot ? DictationControls(slot.props as unknown as DictationControlsProps) : null;
   return {
     editor: findElement(tree, (element) => element.type === "ComposerEditor")!,
-    thumbnail: findElement(tree, (element) => element.type === "Image"),
+    attachmentStrip: findElement(tree, (element) => element.type === "ComposerAttachmentStrip"),
     find: (label: string) =>
       findElement([tree, controls], (element) => element.props.accessibilityLabel === label),
   };
@@ -302,7 +309,7 @@ describe("ThreadComposer dictation failure", () => {
 
     const retried = render();
     expect(retried.editor.props.value).toBe("Why does this crash?");
-    expect(retried.thumbnail?.props.source).toEqual({ uri: attachment.previewUri });
+    expect(retried.attachmentStrip?.props.attachments).toEqual([attachment]);
     expect(host.draftAttachments).toBe(attachments);
     expect(retried.find("Dismiss dictation error")).not.toBeNull();
 
@@ -312,7 +319,7 @@ describe("ThreadComposer dictation failure", () => {
     expect(dismissed.find("Retry dictation")).toBeNull();
     expect(dismissed.find("Send")?.props.disabled).toBe(false);
     expect(dismissed.editor.props.value).toBe("Why does this crash?");
-    expect(dismissed.thumbnail?.props.source).toEqual({ uri: attachment.previewUri });
+    expect(dismissed.attachmentStrip?.props.attachments).toEqual([attachment]);
     expect(host.draftMessage).toBe("Why does this crash?");
     expect(host.draftAttachments).toBe(attachments);
     expect(host.draftAttachments[0]).toBe(attachment);

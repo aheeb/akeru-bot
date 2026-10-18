@@ -1,3 +1,5 @@
+import * as Haptics from "expo-haptics";
+import type { MessageReplyTarget } from "@akeru/client-runtime/message-replies";
 import { useMobileI18n } from "../../lib/i18n";
 import type {
   EnvironmentId,
@@ -18,8 +20,8 @@ import { StackActions, useFocusEffect, useNavigation } from "@react-navigation/n
 import type { ReactNode } from "react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import {
+  Alert,
   ActivityIndicator,
-  Image,
   Platform,
   Pressable,
   StyleSheet,
@@ -37,27 +39,23 @@ import Animated, {
 } from "react-native-reanimated";
 import { useThemeColor } from "../../lib/useThemeColor";
 import { themeColorWithAlpha } from "../../lib/mobileTheme";
+import { cn } from "../../lib/cn";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 
 import { AppText as Text } from "../../components/AppText";
 import { ComposerAttachmentStrip } from "../../components/ComposerAttachmentStrip";
-import { composerActionIsDictation } from "@akeru/client-runtime/dictation";
 import { DictationControls } from "../../components/DictationControls";
 import { useEnvironmentComposerDictation } from "../../lib/useEnvironmentComposerDictation";
+import { useVoiceChatControls } from "../voiceChat/VoiceChatContext";
 import { GlassSurface } from "../../components/GlassSurface";
 import {
   ComposerEditor,
   type ComposerEditorHandle,
   type ComposerEditorSelection,
 } from "../../components/ComposerEditor";
-import {
-  ComposerInlineControl,
-  ComposerToolbarButton,
-  ComposerToolbarRow,
-  ComposerToolbarScroller,
-} from "../../components/ComposerToolbar";
-import { ControlPill } from "../../components/ControlPill";
+import { ComposerAttachMenu } from "../../components/ComposerAttachMenu";
 import { ProviderIcon } from "../../components/ProviderIcon";
+import { PressableScale } from "../../components/PressableScale";
 import type { DraftComposerImageAttachment } from "../../lib/composerImages";
 import { buildModelOptions, groupByProvider, resolveModelSendBlock } from "../../lib/modelOptions";
 import { useScaledTextRole } from "../settings/appearance/useScaledTextRole";
@@ -92,18 +90,26 @@ import {
 import { buildBotUsageCapPatch } from "./botStepUsage";
 
 /**
- * Height of the collapsed composer (pill + vertical padding, excluding safe-area inset).
- * Exported so the parent can compute feed overlap / content insets.
+ * Height of the resting composer (44pt capsule + vertical padding, excluding safe-area inset).
+ * Exported so the parent can estimate feed overlap before the overlay is measured.
  */
 export const COMPOSER_COLLAPSED_CHROME = 60;
 
 /**
- * Height of the expanded composer (card + toolbar + vertical padding, excluding safe-area inset).
- * Used by the parent to compute the larger feed bottom inset when the composer is focused.
+ * Height of the focused composer. Focus keeps the same capsule (it only grows with its
+ * text), so the estimate matches the resting one; the parent still keys the safe-area
+ * inset on focus.
  */
-export const COMPOSER_EXPANDED_CHROME = 156;
+export const COMPOSER_EXPANDED_CHROME = COMPOSER_COLLAPSED_CHROME;
+
+/** Height of the controls row inside the capsule; the capsule adds 6pt above and below. */
+const CAPSULE_ROW_HEIGHT = 32;
+/** The capsule grows with multi-line text up to this editor height, then scrolls. */
+const CAPSULE_EDITOR_MAX_HEIGHT = 140;
 
 export interface ThreadComposerProps {
+  /** The bot's accent for the primary button, or null for the theme's. */
+  readonly accentColor?: string | null;
   readonly draftMessage: string;
   readonly draftAttachments: ReadonlyArray<DraftComposerImageAttachment>;
   readonly placeholder: string;
@@ -126,6 +132,11 @@ export interface ThreadComposerProps {
   readonly editorRef?: RefObject<ComposerEditorHandle | null>;
   readonly onChangeDraftMessage: (value: string) => void;
   readonly onPickDraftImages: () => Promise<void>;
+  /** When set, "+" opens a menu with the photo library and the camera. */
+  readonly onTakeDraftPhoto?: () => Promise<void>;
+  /** The message the next send answers, shown above the composer. */
+  readonly replyTarget?: MessageReplyTarget | null;
+  readonly onCancelReply?: () => void;
   readonly onNativePasteImages: (uris: ReadonlyArray<string>) => Promise<void>;
   readonly onRemoveDraftImage: (imageId: string) => void;
   readonly onStopThread: () => void;
@@ -143,22 +154,31 @@ export interface ThreadComposerProps {
  * iOS 26+ devices and keeps the existing opaque fallback elsewhere.
  * Exported so NewTaskDraftScreen can render the same composer chrome.
  */
-// One timing for every piece of the expanded↔compact morph so the surface,
-// toolbar, and siblings move together instead of popping between layouts.
+// One timing for every layout change (the capsule growing with its text, the
+// reply strip, attachments) so the surface and its siblings move together.
 // Android gets NO layout transition: the composer rides the keyboard via
 // KeyboardStickyView (frame-synced to the IME), and a time-based morph
 // running alongside that translate reads as jitter. Snapping the layout and
 // letting the keyboard-synced slide be the only motion looks native there.
 const NO_PROVIDERS: NonNullable<ThreadComposerProps["serverConfig"]>["providers"] = [];
 
+/**
+ * Every composer resize animates over this time with withTiming's default
+ * curve; the thread feed glides its bottom inset with the same timing so the
+ * last message rides on the composer instead of drifting against it.
+ */
+export const COMPOSER_TRANSITION_DURATION_MS = 220;
+
 const COMPOSER_LAYOUT_TRANSITION =
-  Platform.OS === "android" ? undefined : LinearTransition.duration(220);
+  Platform.OS === "android"
+    ? undefined
+    : LinearTransition.duration(COMPOSER_TRANSITION_DURATION_MS);
 
 export function ComposerSurface(props: {
   readonly children: ReactNode;
   readonly style: ViewStyle;
   readonly isDarkMode: boolean;
-  /** Existing thread composers morph between pill and card layouts. */
+  /** Thread composers animate the capsule as it grows; fixed-size chrome opts out. */
   readonly animateLayout?: boolean;
 }) {
   const cardColor = useThemeColor("--color-card-translucent");
@@ -204,35 +224,23 @@ type ComposerStatusPillState = {
   readonly label: string;
 };
 
+/** The status pill's state, in plain words: no computer names or raw connection errors. */
 function composerConnectionStatus(input: {
-  readonly connectionError: string | null;
   readonly connectionState: RemoteClientConnectionState;
-  readonly environmentLabel: string | null;
   readonly threadSyncPhase?: "loading" | "syncing" | null;
+  readonly t: ReturnType<typeof useMobileI18n>["t"];
 }): ComposerStatusPillState | null {
-  const environmentLabel = input.environmentLabel ?? "Environment";
-
+  const { t } = input;
   switch (input.connectionState) {
     case "connecting":
     case "reconnecting":
-      return {
-        kind: "reconnecting",
-        label:
-          input.connectionError === null
-            ? `Reconnecting to ${environmentLabel}...`
-            : `Failed to connect. Retrying ${environmentLabel}...`,
-      };
+      return { kind: "reconnecting", label: t("Reconnecting…") };
     case "offline":
-      return { kind: "unavailable", label: "You are offline" };
+      return { kind: "unavailable", label: t("You're offline") };
     case "error":
-      return {
-        kind: "unavailable",
-        label: input.connectionError
-          ? `Failed to connect to ${environmentLabel}: ${input.connectionError}`
-          : `Failed to connect to ${environmentLabel}`,
-      };
+      return { kind: "unavailable", label: t("Can't reach your computer") };
     case "available":
-      return { kind: "unavailable", label: `${environmentLabel} is not connected` };
+      return { kind: "unavailable", label: t("Your computer isn't connected") };
     case "connected":
       break;
   }
@@ -242,12 +250,33 @@ function composerConnectionStatus(input: {
   // cached messages are already visible.
   switch (input.threadSyncPhase) {
     case "loading":
-      return { kind: "syncing", label: "Loading messages…" };
+      return { kind: "syncing", label: t("Loading messages…") };
     case "syncing":
-      return { kind: "syncing", label: "Syncing messages..." };
+      return { kind: "syncing", label: t("Syncing messages…") };
     default:
       return null;
   }
+}
+
+/** How long a status must last before the pill shows: brief syncs and reconnects stay invisible. */
+const STATUS_PILL_DELAY_MS = { syncing: 3000, reconnecting: 3000, unavailable: 1500 } as const;
+
+/**
+ * The status to show, once it has lasted long enough to matter. A sync or
+ * reconnect that finishes within a few seconds never shows a pill at all.
+ */
+function useSettledStatus(status: ComposerStatusPillState | null): ComposerStatusPillState | null {
+  const kind = status?.kind ?? null;
+  const [settledKind, setSettledKind] = useState<ComposerStatusPillState["kind"] | null>(null);
+  useEffect(() => {
+    if (kind === null) {
+      setSettledKind(null);
+      return;
+    }
+    const timer = setTimeout(() => setSettledKind(kind), STATUS_PILL_DELAY_MS[kind]);
+    return () => clearTimeout(timer);
+  }, [kind]);
+  return status !== null && settledKind === status.kind ? status : null;
 }
 
 const ComposerConnectionStatusPill = memo(function ComposerConnectionStatusPill(props: {
@@ -285,16 +314,71 @@ const ComposerConnectionStatusPill = memo(function ComposerConnectionStatusPill(
   );
 });
 
+/** "Replying to Ava · …" above the composer, with a way back out. */
+function ComposerReplyStrip(props: {
+  readonly target: MessageReplyTarget;
+  readonly onCancel?: () => void;
+}) {
+  const { t } = useMobileI18n();
+  const muted = useThemeColor("--color-icon-subtle");
+  const quoteBar = useThemeColor("--color-foreground-secondary");
+  // A quoted block inside the capsule, like an attachment waiting to be sent with the text.
+  return (
+    <Animated.View
+      entering={FadeIn.duration(140)}
+      exiting={FadeOut.duration(100)}
+      className="mx-1 mb-1.5 mt-0.5 flex-row items-center gap-2.5 rounded-[16px] bg-subtle py-2 pl-2.5 pr-1.5"
+      style={{ borderCurve: "continuous" }}
+    >
+      <View
+        style={{ alignSelf: "stretch", width: 3, borderRadius: 1.5, backgroundColor: quoteBar }}
+      />
+      <View className="min-w-0 flex-1">
+        <Text numberOfLines={1} className="font-t3-bold text-[13px] text-foreground">
+          {t("Replying to {name}", { name: props.target.label })}
+        </Text>
+        <Text numberOfLines={2} className="text-[13px] leading-[17px] text-foreground-secondary">
+          {props.target.text.replace(/\s+/g, " ")}
+        </Text>
+      </View>
+      {props.onCancel ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={t("Cancel reply")}
+          hitSlop={10}
+          onPress={() => {
+            void Haptics.selectionAsync();
+            props.onCancel?.();
+          }}
+          className="size-8 items-center justify-center"
+        >
+          <SymbolView name="xmark.circle.fill" size={20} tintColor={muted} type="hierarchical" />
+        </Pressable>
+      ) : null}
+    </Animated.View>
+  );
+}
+
 export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposerProps) {
   const { t, plural } = useMobileI18n();
   const navigation = useNavigation();
   const { themeAppearance } = useAppearancePreferences();
   const isDarkMode = themeAppearance === "dark";
   const foregroundColor = useThemeColor("--color-foreground");
-  const mutedColor = useThemeColor("--color-icon-muted");
+  const iconColor = useThemeColor("--color-icon");
+  const themePrimaryForeground = useThemeColor("--color-primary-foreground");
+  // In a bot's chat the primary button takes the bot's accent, as in Grok Bot.
+  const accent = props.accentColor ?? null;
+  const primaryForeground = accent ? "#FFFFFF" : themePrimaryForeground;
+  const accentFill = accent ? { backgroundColor: accent } : undefined;
+  const iconSubtle = useThemeColor("--color-icon-subtle");
   const bodyText = useScaledTextRole("body");
   const fallbackInputRef = useRef<ComposerEditorHandle>(null);
   const inputRef = props.editorRef ?? fallbackInputRef;
+  const replyMessageId = props.replyTarget?.messageId;
+  useEffect(() => {
+    if (replyMessageId) inputRef.current?.focus();
+  }, [inputRef, replyMessageId]);
   const [isFocused, setIsFocused] = useState(false);
   const settingsSheetPresentation = useThreadSettingsSheetPresentation({
     editorRef: inputRef,
@@ -331,6 +415,17 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
   const composerBotName = composerIdentity.isGroup
     ? composerIdentity.title
     : (bot?.name ?? providerBotName(composerProviderDriver));
+  const composerPlaceholder = composerBotName
+    ? composerIdentity.isGroup
+      ? t("Message {name}", { name: composerBotName })
+      : t("Ask {name}", { name: composerBotName })
+    : props.placeholder;
+  // A bot or group chat runs on the engine its bot is configured with, so the
+  // composer carries no model chip there; /model still opens the settings.
+  // These chats also skip the coding menus: no file search, provider commands
+  // or skills, so `@` offers bots and chats and `/` offers only /model.
+  const isAssistantChat = Boolean(props.selectedThread.botId || props.selectedThread.groupId);
+  const showModelChip = !isAssistantChat;
   const updateBot = useAtomCommand(botEnvironment.update, { reportFailure: false });
   const deleteBot = useAtomCommand(botEnvironment.delete, { reportFailure: false });
   const settingsRoutePresentedRef = useRef(false);
@@ -397,19 +492,17 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
     props.selectedThread.session?.status === "starting";
 
   const sendLabel =
-    props.connectionState !== "connected" || props.queueCount > 0 ? "Queue" : "Send";
+    props.connectionState !== "connected" || props.queueCount > 0 ? t("Queue") : t("Send");
   const currentModelSelection = props.selectedThread.modelSelection;
   const currentRuntimeMode = props.selectedThread.runtimeMode;
-  const connectionStatus = composerConnectionStatus({
-    connectionError: props.connectionError,
-    connectionState: props.connectionState,
-    environmentLabel: props.environmentLabel,
-    threadSyncPhase: props.threadSyncPhase,
-  });
-  const toolbarSurface = String(useThemeColor("--color-card"));
+  const connectionStatus = useSettledStatus(
+    composerConnectionStatus({
+      connectionState: props.connectionState,
+      threadSyncPhase: props.threadSyncPhase,
+      t,
+    }),
+  );
   const backdropSurface = String(useThemeColor("--color-screen"));
-  const toolbarFadeOpaque = themeColorWithAlpha(toolbarSurface, 0.95);
-  const toolbarFadeTransparent = themeColorWithAlpha(toolbarSurface, 0);
   const backdropGradient = `linear-gradient(to bottom, ${themeColorWithAlpha(backdropSurface, 0)} 0%, ${themeColorWithAlpha(backdropSurface, 0.6)} 55%, ${themeColorWithAlpha(backdropSurface, 0.9)} 100%)`;
   const selectedProviderStatus = useMemo(() => {
     if (!props.serverConfig) return null;
@@ -427,9 +520,14 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
   }));
 
   const [dictationGeneration, setDictationGeneration] = useState(0);
+  const voiceChat = useVoiceChatControls();
+  const voiceChatActive = voiceChat?.active ?? false;
+  const canStartVoiceChat =
+    voiceChat !== null && voiceChat.availability !== "hidden" && !voiceChatActive;
   const dictation = useEnvironmentComposerDictation({
     environmentId: props.environmentId,
     connected: props.connectionState === "connected",
+    callActive: voiceChatActive,
     threadId: props.selectedThread.id,
     draftId: props.selectedThread.id,
     generation: dictationGeneration,
@@ -440,21 +538,43 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
       inputRef.current?.setSelection(next.selection);
     },
   });
-  const showDictation = composerActionIsDictation({
-    hasDraft: props.draftMessage.trim().length > 0 || props.draftAttachments.length > 0,
-    status: dictation.status,
-  });
   useEffect(() => {
     setDictationGeneration((generation) => generation + 1);
   }, [props.environmentId, props.selectedThread.id]);
-  // The composer owns dictation, so focusing it and swapping the collapsed
-  // control for the expanded one keeps recording. Only the collapsed Stop
-  // action takes the slot away; dictation it hides is cancelled.
+  // The composer owns dictation, so focusing it keeps recording. While a turn
+  // runs, the resting composer shows only Stop; dictation it hides is cancelled.
   const dictationBusy =
     dictation.status === "requesting" ||
     dictation.status === "recording" ||
     dictation.status === "transcribing";
   const dictationHidden = !isExpanded && showStopAction;
+  const dictationIdle = dictation.status === "idle" || dictation.status === "canceled";
+  // The capsule's right edge: one primary pill, with the mic glyph (and Stop
+  // while a turn runs) beside it. Recording, transcribing, or a failed
+  // dictation keeps the edge to its own controls.
+  const dictationOwnsActions = !dictationIdle && !dictationHidden;
+  const primaryAction = dictationOwnsActions
+    ? null
+    : hasContent
+      ? ("send" as const)
+      : showStopAction
+        ? ("stop" as const)
+        : canStartVoiceChat
+          ? ("voice" as const)
+          : ("dictation" as const);
+  const showInlineStop = showStopAction && primaryAction !== "stop";
+  // Beside another primary action, a mic that cannot record is noise; it only
+  // stays (faded, explaining why on tap) when it is the primary action itself.
+  const showDictation =
+    !dictationHidden &&
+    (primaryAction === "dictation" || dictationOwnsActions || !dictation.unavailableReason);
+  const [editorContentHeight, setEditorContentHeight] = useState(0);
+  const editorInset = Math.max(0, (CAPSULE_ROW_HEIGHT - bodyText.lineHeight) / 2);
+  const editorMinHeight = Math.max(CAPSULE_ROW_HEIGHT, bodyText.lineHeight + editorInset * 2);
+  const editorHeight = Math.min(
+    CAPSULE_EDITOR_MAX_HEIGHT,
+    Math.max(editorMinHeight, Math.ceil(editorContentHeight)),
+  );
   const cancelDictation = dictation.onCancel;
   useEffect(() => {
     if (dictationHidden && dictationBusy) cancelDictation();
@@ -482,10 +602,12 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
     return detectComposerTrigger(props.draftMessage, composerSelection.end);
   }, [composerSelection, props.draftMessage]);
   const mentionQuery = composerTrigger?.kind === "path" ? composerTrigger.query : null;
+  const searchesFiles =
+    !isAssistantChat && mentionQuery !== null && !isThreadMentionQuery(mentionQuery);
   const pathSearch = useComposerPathSearch({
     environmentId: props.environmentId,
-    cwd: mentionQuery !== null && !isThreadMentionQuery(mentionQuery) ? props.projectCwd : null,
-    query: mentionQuery !== null && !isThreadMentionQuery(mentionQuery) ? mentionQuery : null,
+    cwd: searchesFiles ? props.projectCwd : null,
+    query: searchesFiles ? mentionQuery : null,
   });
 
   const composerMenuItems: ComposerCommandItem[] = useMemo(() => {
@@ -499,10 +621,11 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
           type: "slash-command" as const,
           command: "model",
           label: "/model",
-          description: "Switch model",
+          description: t("Change model"),
         },
       ];
       const builtIn = allBuiltIn.filter((item) => item.command.includes(q));
+      if (isAssistantChat) return builtIn;
 
       const providerCommands: ComposerCommandItem[] = [];
       for (const cmd of selectedProviderStatus?.slashCommands ?? []) {
@@ -530,6 +653,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
     }
 
     if (composerTrigger.kind === "skill") {
+      if (isAssistantChat) return [];
       const enabledSkills = (selectedProviderStatus?.skills ?? []).filter((s) => s.enabled);
       const normalizedQuery = normalizeSearchQuery(composerTrigger.query, {
         trimLeadingPattern: /^\$+/,
@@ -613,6 +737,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
     }
 
     if (composerTrigger.kind === "path") {
+      if (isAssistantChat) return [];
       const fileItems = pathSearch.entries.map((entry) => {
         const parts = entry.path.split("/");
         return {
@@ -628,7 +753,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
     }
 
     return [];
-  }, [composerTrigger, pathSearch.entries, selectedProviderStatus]);
+  }, [composerTrigger, isAssistantChat, pathSearch.entries, selectedProviderStatus, t]);
 
   // ── Handle command selection ──────────────────────────────
   const { onChangeDraftMessage, draftMessage, onSendMessage } = props;
@@ -647,36 +772,6 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
       inFlightThreadIdsRef.current.delete(threadKey);
     }
   }, [onSendMessage, props.environmentId, props.selectedThread.id]);
-  const handleCommandSelect = useCallback(
-    (item: ComposerCommandItem) => {
-      if (!composerTrigger) return;
-
-      let replacement = "";
-      if (item.type === "path") {
-        replacement = `${serializeComposerFileLink(item.path)} `;
-      } else if (item.type === "skill") {
-        replacement = `$${item.skill.name} `;
-      } else if (item.type === "slash-command") {
-        replacement = `/${item.command} `;
-      } else if (item.type === "provider-slash-command") {
-        replacement = `/${item.command.name} `;
-      } else {
-        const token = composerMentionItemToken(item);
-        if (token !== null) replacement = `${token} `;
-      }
-
-      const result = replaceTextRange(
-        draftMessage,
-        composerTrigger.rangeStart,
-        composerTrigger.rangeEnd,
-        replacement,
-      );
-      setComposerSelection({ start: result.cursor, end: result.cursor });
-      onChangeDraftMessage(result.text);
-    },
-    [composerTrigger, draftMessage, onChangeDraftMessage],
-  );
-
   // ── Model menu ───────────────────────────────────────────
   const modelOptions = useMemo(
     () => buildModelOptions(props.serverConfig, currentModelSelection, subscriptionStatuses, t),
@@ -714,14 +809,14 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
     [bot, currentModelOption?.providerDriver, props.environmentId, updateBot],
   );
   const deleteThreadBot = useCallback(async () => {
-    if (!bot) return t("The command failed.");
+    if (!bot) return t("Something went wrong. Try again.");
     const result = await deleteBot({
       environmentId: props.environmentId,
       input: { botId: bot.id },
     });
     if (result._tag !== "Failure") return null;
     const error = squashAtomCommandFailure(result);
-    return error instanceof Error ? error.message : t("The command failed.");
+    return error instanceof Error ? error.message : t("Something went wrong. Try again.");
   }, [bot, deleteBot, props.environmentId, t]);
   const settingsOwnerId = scopedThreadKey(props.environmentId, props.selectedThread.id);
   const settingsRouteSession = useMemo<ExistingThreadSettingsRouteSession>(
@@ -745,6 +840,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
               environmentId: props.environmentId,
               botId: bot.id,
               botName: bot.name,
+              threadId: props.selectedThread.id,
             },
           }
         : {}),
@@ -776,6 +872,51 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
     settingsRoutePresentation.present(settingsRouteSession);
     settingsSheetPresentation.open();
   }, [settingsRoutePresentation.present, settingsRouteSession, settingsSheetPresentation.open]);
+
+  const handleCommandSelect = useCallback(
+    (item: ComposerCommandItem) => {
+      if (!composerTrigger) return;
+
+      // /model opens the chat's model and reasoning settings instead of
+      // sending the command text; bot and group chats have no model chip.
+      if (item.type === "slash-command" && item.command === "model") {
+        const result = replaceTextRange(
+          draftMessage,
+          composerTrigger.rangeStart,
+          composerTrigger.rangeEnd,
+          "",
+        );
+        setComposerSelection({ start: result.cursor, end: result.cursor });
+        onChangeDraftMessage(result.text);
+        openSettings();
+        return;
+      }
+
+      let replacement = "";
+      if (item.type === "path") {
+        replacement = `${serializeComposerFileLink(item.path)} `;
+      } else if (item.type === "skill") {
+        replacement = `$${item.skill.name} `;
+      } else if (item.type === "slash-command") {
+        replacement = `/${item.command} `;
+      } else if (item.type === "provider-slash-command") {
+        replacement = `/${item.command.name} `;
+      } else {
+        const token = composerMentionItemToken(item);
+        if (token !== null) replacement = `${token} `;
+      }
+
+      const result = replaceTextRange(
+        draftMessage,
+        composerTrigger.rangeStart,
+        composerTrigger.rangeEnd,
+        replacement,
+      );
+      setComposerSelection({ start: result.cursor, end: result.cursor });
+      onChangeDraftMessage(result.text);
+    },
+    [composerTrigger, draftMessage, onChangeDraftMessage, openSettings],
+  );
 
   useEffect(() => {
     if (settingsSheetPresentation.isActive) {
@@ -820,8 +961,8 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
       className="px-4"
       layout={COMPOSER_LAYOUT_TRANSITION}
       style={{
-        paddingTop: isExpanded ? 8 : 6,
-        paddingBottom: (props.bottomInset ?? 0) + (isExpanded ? 8 : 6),
+        paddingTop: 8,
+        paddingBottom: (props.bottomInset ?? 0) + 8,
       }}
     >
       {/* The backdrop gradient lives on a plain View: Reanimated's Animated.View
@@ -847,7 +988,9 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
             threadId={props.selectedThread.id}
             projectId={props.selectedThread.projectId}
             groupId={props.selectedThread.groupId ?? null}
-            browserAvailable={props.serverConfig?.settings.enableAgentBrowserAccess === true}
+            browserAvailable={
+              !isAssistantChat && props.serverConfig?.settings.enableAgentBrowserAccess === true
+            }
             providers={props.serverConfig?.providers ?? NO_PROVIDERS}
             query={composerTrigger.query}
             fileItems={composerMenuItems}
@@ -856,7 +999,9 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
           />
         ) : composerTrigger &&
           // `$` stays open when empty so a missing provider or skill is stated, not silent.
-          (composerMenuItems.length > 0 || composerTrigger.kind === "skill") ? (
+          // Bot and group chats have no skills menu.
+          (composerMenuItems.length > 0 ||
+            (composerTrigger.kind === "skill" && !isAssistantChat)) ? (
           <View className="absolute inset-x-0 bottom-full z-10 mb-2">
             <ComposerCommandPopover
               items={composerMenuItems}
@@ -893,202 +1038,222 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
           </View>
         ) : null}
 
-        <ComposerSurface
-          isDarkMode={isDarkMode}
-          style={
-            isExpanded
-              ? {
-                  borderRadius: 26,
-                  minHeight: 140,
-                  overflow: "hidden" as const,
-                  paddingBottom: 6,
-                  paddingHorizontal: 14,
-                  paddingTop: 14,
-                }
-              : {
-                  borderRadius: 999,
-                  overflow: "hidden" as const,
-                  flexDirection: "row" as const,
-                  alignItems: "center" as const,
-                  paddingLeft: 18,
-                  paddingRight: 5,
-                  paddingVertical: 5,
-                }
-          }
-        >
-          {/* Attachment strip — inside the card, above the text input */}
-          {isExpanded ? (
-            <Animated.View
-              className={props.draftAttachments.length > 0 ? "pb-2.5" : undefined}
-              entering={FadeIn.duration(160)}
-              exiting={FadeOut.duration(120)}
-            >
-              <ComposerAttachmentStrip
-                attachments={props.draftAttachments}
-                onRemove={props.onRemoveDraftImage}
-                onPressImage={onPressImage}
-              />
-            </Animated.View>
-          ) : null}
-
-          {!isExpanded ? (
-            <Pressable
-              accessibilityLabel="Add attachment"
-              accessibilityRole="button"
-              className="mr-1 size-9 items-center justify-center rounded-full bg-subtle"
-              hitSlop={6}
-              onPress={() => void props.onPickDraftImages()}
-              style={({ pressed }) => ({ opacity: pressed ? 0.55 : 1 })}
-            >
-              <SymbolView name="plus" size={18} tintColor={mutedColor} type="monochrome" />
-            </Pressable>
-          ) : null}
-          {!isExpanded && !hasContent ? (
-            <Pressable
-              accessibilityLabel="Model and reasoning settings"
-              accessibilityRole="button"
-              className="mr-1 max-w-[112px] flex-row items-center gap-1.5 rounded-full bg-subtle px-2.5 py-2"
-              onPress={openSettings}
-              style={({ pressed }) => ({ opacity: pressed ? 0.55 : 1 })}
-            >
-              <ProviderIcon provider={currentModelOption?.providerDriver} size={15} />
-              <Text
-                className="shrink text-xs font-t3-medium text-foreground-muted"
-                numberOfLines={1}
+        <View className="flex-row items-end gap-2">
+          <ComposerAttachMenu
+            onPickDraftImages={props.onPickDraftImages}
+            onTakeDraftPhoto={props.onTakeDraftPhoto}
+          >
+            {(onPress) => (
+              <PressableScale
+                accessibilityLabel={t("Add attachment")}
+                accessibilityRole="button"
+                hitSlop={4}
+                haptic="light"
+                pressedScale={0.9}
+                onPress={onPress}
               >
-                {currentModelOption?.label ?? "Model"}
-              </Text>
-            </Pressable>
-          ) : null}
-          <View className={isExpanded ? undefined : "min-w-0 flex-1"}>
-            <ComposerEditor
-              ref={inputRef}
-              multiline
-              value={props.draftMessage}
-              skills={selectedProviderStatus?.skills ?? []}
-              selection={composerSelection}
-              onChangeText={props.onChangeDraftMessage}
-              onSelectionChange={handleSelectionChange}
-              onPasteImages={(uris) => void props.onNativePasteImages(uris)}
-              placeholder={
-                composerBotName ? t("Message {name}", { name: composerBotName }) : props.placeholder
-              }
-              onFocus={handleFocus}
-              onBlur={handleBlur}
-              onSubmit={handleSend}
-              scrollEnabled={isExpanded}
-              // Android: collapsed single line centers natively (gravity) in
-              // a pill-height box matching the send button; iOS keeps insets.
-              singleLineCentered={!isExpanded}
-              contentInsetVertical={isExpanded || Platform.OS === "android" ? 0 : 6}
-              style={
-                isExpanded
-                  ? {
-                      minHeight: 72,
-                      maxHeight: 160,
-                      paddingHorizontal: 4,
-                      paddingVertical: 4,
-                    }
-                  : {
-                      height: 36,
-                    }
-              }
-              textStyle={{
-                ...bodyText,
-                color: foregroundColor,
+                <ComposerSurface
+                  animateLayout={false}
+                  isDarkMode={isDarkMode}
+                  style={{
+                    width: 44,
+                    height: 44,
+                    borderRadius: 22,
+                    overflow: "hidden",
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                >
+                  <SymbolView
+                    name="plus"
+                    size={19}
+                    weight="medium"
+                    tintColor={iconColor}
+                    type="monochrome"
+                  />
+                </ComposerSurface>
+              </PressableScale>
+            )}
+          </ComposerAttachMenu>
+
+          <View className="min-w-0 flex-1">
+            <ComposerSurface
+              isDarkMode={isDarkMode}
+              style={{
+                borderRadius: 22,
+                overflow: "hidden",
+                paddingHorizontal: 6,
+                paddingVertical: 6,
               }}
-            />
-          </View>
-          {!isExpanded && props.draftAttachments.length > 0 ? (
-            <View className="flex-row gap-1 pl-1">
-              {props.draftAttachments.slice(0, 3).map((image) => (
-                <Pressable key={image.id} onPress={() => onPressImage(image.previewUri)}>
-                  <Image
-                    source={{ uri: image.previewUri }}
-                    className="size-[30px] rounded-lg bg-subtle"
-                    resizeMode="cover"
-                  />
-                </Pressable>
-              ))}
-              {props.draftAttachments.length > 3 ? (
-                <View className="size-[30px] items-center justify-center rounded-lg bg-subtle-strong">
-                  <Text className="text-foreground-muted text-2xs font-t3-bold">
-                    +{props.draftAttachments.length - 3}
-                  </Text>
-                </View>
+            >
+              {props.replyTarget ? (
+                <ComposerReplyStrip target={props.replyTarget} onCancel={props.onCancelReply} />
               ) : null}
-            </View>
-          ) : null}
-          {!isExpanded ? (
-            <Animated.View entering={FadeIn.duration(180)} exiting={FadeOut.duration(100)}>
-              {showStopAction ? (
-                <ControlPill icon="stop.fill" variant="danger" onPress={props.onStopThread} />
-              ) : showDictation ? (
-                <DictationControls appearance="send-slot" {...dictation} />
-              ) : (
-                <ControlPill
-                  accessibilityLabel={sendLabel}
-                  accessibilityHint={sendBlockHint}
-                  icon="arrow.up"
-                  variant="primary"
-                  disabled={!canSend}
-                  onPress={handleSend}
-                />
-              )}
-            </Animated.View>
-          ) : null}
-          {isExpanded ? (
-            <ComposerToolbarRow paddingBottom={0} paddingHorizontal={0} paddingTop={4}>
-              <ComposerToolbarScroller
-                fadeOpaque={toolbarFadeOpaque}
-                fadeTransparent={toolbarFadeTransparent}
-                contentPaddingRight={8}
-              >
-                <ComposerToolbarButton
-                  accessibilityLabel={t("Add attachment")}
-                  icon="plus"
-                  onPress={() => void props.onPickDraftImages()}
-                  showChevron={false}
-                />
-                <ComposerInlineControl
-                  accessibilityLabel={t("Model and reasoning settings")}
-                  emphasized
-                  iconNode={
-                    <ProviderIcon provider={currentModelOption?.providerDriver} size={16} />
-                  }
-                  label={currentModelOption?.label ?? currentModelSelection.model}
-                  maxWidth={152}
-                  onPress={openSettings}
-                />
-                {showStopAction ? (
-                  <ComposerToolbarButton
-                    accessibilityLabel={t("Stop")}
-                    icon="stop.fill"
-                    variant="danger"
-                    onPress={props.onStopThread}
-                    showChevron={false}
+              {props.draftAttachments.length > 0 ? (
+                <Animated.View
+                  className="px-1 pb-1.5 pt-0.5"
+                  entering={FadeIn.duration(160)}
+                  exiting={FadeOut.duration(120)}
+                >
+                  <ComposerAttachmentStrip
+                    attachments={props.draftAttachments}
+                    imageBorderRadius={14}
+                    imageSize={56}
+                    onRemove={props.onRemoveDraftImage}
+                    onPressImage={onPressImage}
                   />
+                </Animated.View>
+              ) : null}
+              <View className="flex-row items-end">
+                {showModelChip ? (
+                  <Pressable
+                    accessibilityLabel={t("Model and reasoning settings")}
+                    accessibilityRole="button"
+                    className={cn(
+                      "h-[32px] flex-row items-center gap-1.5 rounded-full bg-subtle",
+                      hasContent ? "w-[32px] justify-center" : "max-w-[120px] px-2.5",
+                    )}
+                    onPress={openSettings}
+                    style={({ pressed }) => ({ opacity: pressed ? 0.55 : 1 })}
+                  >
+                    <ProviderIcon provider={currentModelOption?.providerDriver} size={15} />
+                    {hasContent ? null : (
+                      <Text
+                        className="shrink text-xs font-t3-medium text-foreground-muted"
+                        numberOfLines={1}
+                      >
+                        {currentModelOption?.label ?? currentModelSelection.model}
+                      </Text>
+                    )}
+                  </Pressable>
                 ) : null}
-              </ComposerToolbarScroller>
-              {showDictation ? (
-                <DictationControls appearance="send-slot" {...dictation} />
-              ) : (
-                <ComposerToolbarButton
-                  accessibilityLabel={sendLabel}
-                  accessibilityHint={sendBlockHint}
-                  icon="arrow.up"
-                  variant="primary"
-                  disabled={!canSend}
-                  onPress={handleSend}
-                  showChevron={false}
-                />
-              )}
-            </ComposerToolbarRow>
-          ) : null}
-        </ComposerSurface>
+                <View
+                  className="min-w-0 flex-1"
+                  style={{ paddingLeft: showModelChip ? 6 : 10, paddingRight: 4 }}
+                >
+                  <ComposerEditor
+                    ref={inputRef}
+                    multiline
+                    value={props.draftMessage}
+                    skills={selectedProviderStatus?.skills ?? []}
+                    selection={composerSelection}
+                    onChangeText={props.onChangeDraftMessage}
+                    onSelectionChange={handleSelectionChange}
+                    onPasteImages={(uris) => void props.onNativePasteImages(uris)}
+                    onContentHeightChange={setEditorContentHeight}
+                    placeholder={composerPlaceholder}
+                    onFocus={handleFocus}
+                    onBlur={handleBlur}
+                    onSubmit={handleSend}
+                    contentInsetVertical={editorInset}
+                    style={{ height: editorHeight }}
+                    textStyle={{
+                      ...bodyText,
+                      color: foregroundColor,
+                    }}
+                  />
+                </View>
+                <View className="h-[32px] flex-row items-center gap-1.5">
+                  {showInlineStop ? (
+                    <PressableScale
+                      accessibilityLabel={t("Stop")}
+                      accessibilityRole="button"
+                      className="h-[32px] w-[32px] items-center justify-center rounded-full bg-subtle"
+                      hitSlop={4}
+                      haptic="rigid"
+                      pressedScale={0.88}
+                      onPress={props.onStopThread}
+                    >
+                      <SymbolView
+                        name="stop.fill"
+                        size={12}
+                        tintColor={iconColor}
+                        type="monochrome"
+                      />
+                    </PressableScale>
+                  ) : null}
+                  {showDictation ? (
+                    <DictationControls
+                      appearance="send-slot"
+                      size="compact"
+                      idleVariant={primaryAction === "dictation" ? "filled" : "glyph"}
+                      {...dictation}
+                      onBlockedPress={(reason) => Alert.alert(t("Dictation unavailable"), reason)}
+                      accentColor={accent}
+                    />
+                  ) : null}
+                  {primaryAction === "send" ? (
+                    <PressableScale
+                      accessibilityLabel={sendLabel}
+                      accessibilityHint={sendBlockHint}
+                      accessibilityRole="button"
+                      accessibilityState={{ disabled: !canSend }}
+                      className={cn(
+                        "h-[32px] w-[42px] items-center justify-center rounded-full",
+                        canSend ? "bg-primary" : "bg-subtle-strong",
+                      )}
+                      style={canSend ? accentFill : undefined}
+                      disabled={!canSend}
+                      haptic="medium"
+                      pressedScale={0.88}
+                      onPress={() => void handleSend()}
+                    >
+                      <SymbolView
+                        name="arrow.up"
+                        size={16}
+                        weight="semibold"
+                        tintColor={canSend ? primaryForeground : iconSubtle}
+                        type="monochrome"
+                      />
+                    </PressableScale>
+                  ) : primaryAction === "stop" ? (
+                    <PressableScale
+                      accessibilityLabel={t("Stop")}
+                      accessibilityRole="button"
+                      className="h-[32px] w-[42px] items-center justify-center rounded-full bg-primary"
+                      style={accentFill}
+                      haptic="rigid"
+                      pressedScale={0.88}
+                      onPress={props.onStopThread}
+                    >
+                      <SymbolView
+                        name="stop.fill"
+                        size={13}
+                        tintColor={primaryForeground}
+                        type="monochrome"
+                      />
+                    </PressableScale>
+                  ) : primaryAction === "voice" ? (
+                    <PressableScale
+                      accessibilityLabel={t("Start voice chat")}
+                      accessibilityHint={t(
+                        "Talk with the bot out loud. It listens, replies, and listens again.",
+                      )}
+                      accessibilityRole="button"
+                      className="h-[32px] w-[42px] items-center justify-center rounded-full bg-primary"
+                      style={accentFill}
+                      haptic="medium"
+                      pressedScale={0.88}
+                      onPress={voiceChat?.start}
+                    >
+                      <SymbolView
+                        name="waveform"
+                        size={17}
+                        weight="semibold"
+                        tintColor={primaryForeground}
+                        type="monochrome"
+                      />
+                    </PressableScale>
+                  ) : null}
+                </View>
+              </View>
+            </ComposerSurface>
+          </View>
+        </View>
 
-        {/* Queue count */}
-        {props.queueCount > 0 ? (
+        {/* Queue count: queued messages already show in the chat, so this only
+            explains why they wait while the computer can't be reached. */}
+        {props.queueCount > 0 && props.connectionState !== "connected" ? (
           <Animated.View entering={FadeIn.duration(180)} exiting={FadeOut.duration(120)}>
             <Text className="pt-2 text-xs text-foreground-muted">
               {plural(props.queueCount, {

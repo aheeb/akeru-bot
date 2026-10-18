@@ -5,7 +5,7 @@ import {
   type AppNativeStackNavigationOptions,
 } from "../../native/StackHeader";
 import { StackActions, useNavigation, type StaticScreenProps } from "@react-navigation/native";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as Option from "effect/Option";
 import { latestTurnFailure } from "@akeru/client-runtime/provider-availability";
 import {
@@ -13,6 +13,8 @@ import {
   PLACEHOLDER_THREAD_TITLE,
   ThreadId,
   type BotAvatar,
+  type MessageId,
+  type OrchestrationMessage,
 } from "@akeru/contracts";
 import { requestOlderThreadTurns, threadHasOlderTurns } from "@akeru/client-runtime/state/threads";
 import { Platform, Pressable, ScrollView, View } from "react-native";
@@ -37,7 +39,8 @@ import {
   useRemoteConnectionStatus,
   useRemoteEnvironmentRuntime,
 } from "../../state/use-remote-environment-registry";
-import { useSelectedThreadDetailState } from "../../state/use-thread-detail";
+import { useThreadDetail } from "../../state/use-thread-detail";
+import { useEnvironmentShellReadiness } from "../../state/shell";
 import { useThreadSelection } from "../../state/use-thread-selection";
 import { ThreadDetailScreen } from "./ThreadDetailScreen";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -50,8 +53,20 @@ import { threadEnvironment } from "../../state/threads";
 import { projectThreadContentPresentation } from "./threadContentPresentation";
 import { useAdaptiveWorkspaceLayout } from "../layout/AdaptiveWorkspaceLayout";
 import { withNativeGlassHeaderItem } from "../layout/native-glass-header-items";
+import { ChatDetailsSheet, NATIVE_CHAT_DETAILS } from "../bots/ChatDetailsSheet";
+import { ThreadVoiceChatHost } from "../voiceChat/ThreadVoiceChatHost";
+import {
+  botNotificationKey,
+  useMutedBotKeys,
+  useSetBotNotificationsMuted,
+} from "../../state/bot-notification-prefs";
+import { ThreadHeaderFade } from "./ThreadHeaderFade";
+import { ThreadHeaderPill } from "./ThreadHeaderPill";
+import { threadRouteIsHydrating } from "./thread-route-hydration";
+import type { ChatDetailsTarget } from "../bots/ChatDetailsSheet.types";
 
 type NativeHeaderItems = ReadonlyArray<Record<string, unknown>>;
+const NO_MESSAGES: ReadonlyArray<OrchestrationMessage> = [];
 
 function firstRouteParam(value: string | string[] | undefined): string | null {
   if (Array.isArray(value)) {
@@ -69,6 +84,8 @@ function OpeningThreadLoadingScreen() {
 type ThreadRouteScreenProps = StaticScreenProps<{
   readonly environmentId: string;
   readonly threadId: string;
+  /** A message to scroll into view once the chat loads, such as a file from a bot's Library. */
+  readonly messageId?: string;
 }>;
 
 function ThreadUnavailableScreen() {
@@ -111,7 +128,13 @@ export function ThreadRouteScreen(props: ThreadRouteScreenProps) {
     selectedThread === null
       ? null
       : scopedThreadKey(selectedThread.environmentId, selectedThread.id);
-  const selectedThreadDetailState = useSelectedThreadDetailState();
+  const routeEnvironmentShellState = useEnvironmentShellReadiness(environmentId);
+  // The route's own detail: the selected chat once its shell is known, and the
+  // hydration signal before then.
+  const selectedThreadDetailState = useThreadDetail({
+    environmentId,
+    threadId: threadIdRaw === null ? null : ThreadId.make(threadIdRaw),
+  });
 
   if (environmentId === null || threadIdRaw === null) {
     return <OpeningThreadLoadingScreen />;
@@ -125,10 +148,17 @@ export function ThreadRouteScreen(props: ThreadRouteScreenProps) {
     return <ThreadRouteContent {...props} selectedThreadDetailState={selectedThreadDetailState} />;
   }
 
-  const stillHydrating =
-    workspaceState.isLoadingConnections ||
-    routeConnectionState === "connecting" ||
-    routeConnectionState === "reconnecting";
+  // A chat missing from the list may only be waiting for the environment's
+  // shell or its own detail to synchronize (a notification or deep link on a
+  // cold start); "unavailable" waits for an actual outcome.
+  const stillHydrating = threadRouteIsHydrating({
+    isLoadingConnections: workspaceState.isLoadingConnections,
+    connectionState: routeConnectionState,
+    shellStatus: routeEnvironmentShellState.status,
+    shellHasError: routeEnvironmentShellState.hasError,
+    detailStatus: selectedThreadDetailState.status,
+    detailHasError: Option.isSome(selectedThreadDetailState.error),
+  });
 
   if (stillHydrating) {
     return <OpeningThreadLoadingScreen />;
@@ -139,7 +169,7 @@ export function ThreadRouteScreen(props: ThreadRouteScreenProps) {
 
 function ThreadRouteContent(
   props: ThreadRouteScreenProps & {
-    readonly selectedThreadDetailState: ReturnType<typeof useSelectedThreadDetailState>;
+    readonly selectedThreadDetailState: ReturnType<typeof useThreadDetail>;
   },
 ) {
   const { t } = useMobileI18n();
@@ -239,15 +269,37 @@ function ThreadRouteContent(
         candidate.instanceId ===
         (selectedThread?.session?.providerInstanceId ?? selectedThread?.modelSelection.instanceId),
     )?.driver ?? null;
-  const headerIdentity = selectedThread
-    ? resolveThreadIdentity({
-        thread: selectedThread,
-        bots: environmentBots,
-        groups: environmentGroups,
-        providerDriver: headerProviderDriver,
-        providerName: providerBotName,
-      })
-    : null;
+  const identityThreadId = selectedThread?.id ?? null;
+  const identityThreadTitle = selectedThread?.title ?? "";
+  const identityBotId = selectedThread?.botId ?? null;
+  const identityGroupId = selectedThread?.groupId ?? null;
+  // Memoized on the chat's identity fields so the header pill keeps a stable config.
+  const headerIdentity = useMemo(
+    () =>
+      identityThreadId === null
+        ? null
+        : resolveThreadIdentity({
+            thread: {
+              id: identityThreadId,
+              title: identityThreadTitle,
+              botId: identityBotId,
+              groupId: identityGroupId,
+            },
+            bots: environmentBots,
+            groups: environmentGroups,
+            providerDriver: headerProviderDriver,
+            providerName: providerBotName,
+          }),
+    [
+      environmentBots,
+      environmentGroups,
+      headerProviderDriver,
+      identityBotId,
+      identityGroupId,
+      identityThreadId,
+      identityThreadTitle,
+    ],
+  );
   const headerBotName = headerIdentity?.title ?? "Bot";
   // A group keeps its name in the title; its chat title stays in the subtitle.
   const headerTitle =
@@ -258,12 +310,21 @@ function ThreadRouteContent(
       ? selectedThread.title
       : headerBotName;
   const headerAvatarSeed = headerIdentity?.avatarSeed ?? headerProviderDriver ?? headerBotName;
+  const { environments: workspaceEnvironments } = useWorkspaceState();
+  const isTeammateChat =
+    selectedThread !== null && (selectedThread.botId != null || selectedThread.groupId != null);
   const headerSubtitle = [
-    selectedThread !== null && selectedThread.title !== PLACEHOLDER_THREAD_TITLE
+    selectedThread !== null &&
+    selectedThread.title !== PLACEHOLDER_THREAD_TITLE &&
+    selectedThread.title !== headerBotName
       ? selectedThread.title
       : null,
-    selectedThreadProject?.title ?? null,
-    selectedEnvironmentConnection?.environmentLabel ?? null,
+    // A bot or group is the chat's identity; its project and computer only help in coding chats,
+    // or when more than one computer is connected.
+    isTeammateChat ? null : (selectedThreadProject?.title ?? null),
+    !isTeammateChat || workspaceEnvironments.length > 1
+      ? (selectedEnvironmentConnection?.environmentLabel ?? null)
+      : null,
   ]
     .filter(Boolean)
     .join(" · ");
@@ -328,7 +389,8 @@ function ThreadRouteContent(
         accessibilityLabel: t("New chat"),
         icon: { name: "square.and.pencil", type: "sfSymbol" as const },
         identifier: "thread-left-new-task",
-        onPress: () => navigation.navigate("NewTaskSheet", { screen: "NewTask" }),
+        // Bot-first, like the Home "+".
+        onPress: () => navigation.navigate("MessageBotSheet", {}),
         type: "button" as const,
       }),
     ],
@@ -352,13 +414,155 @@ function ThreadRouteContent(
     [navigation, t],
   );
 
+  // Bot and group chats open their details from the header's info button.
+  // Keyed on ids so a streaming chat does not re-render the open sheet.
+  const targetEnvironmentId = selectedThread?.environmentId ?? null;
+  const targetThreadId = selectedThread?.id ?? null;
+  const targetGroupId = selectedThread?.groupId ?? null;
+  const targetBotId = selectedThread?.botId ?? null;
+  const targetGroupExists = environmentGroups.some((group) => group.id === targetGroupId);
+  const targetBotExists = targetBotId !== null && botsById.has(targetBotId);
+  // The chat's bot or group was deleted, here or on another device: its chat
+  // stays in history, but the person lands back on the chat list.
+  const ownerExists = targetGroupId !== null ? targetGroupExists : targetBotExists;
+  const ownerExisted = useRef({ threadId: targetThreadId, exists: ownerExists });
+  useEffect(() => {
+    const previous = ownerExisted.current;
+    ownerExisted.current = { threadId: targetThreadId, exists: ownerExists };
+    // Only a disappearance within the same chat counts, not a switch to another chat.
+    if (previous.threadId !== targetThreadId || !previous.exists || ownerExists) return;
+    if (navigation.canGoBack()) navigation.goBack();
+    else navigation.dispatch(StackActions.replace("Home"));
+  }, [navigation, ownerExists, targetThreadId]);
+  const chatDetailsTarget = useMemo<ChatDetailsTarget | null>(() => {
+    if (targetEnvironmentId === null || targetThreadId === null) return null;
+    const ids = { environmentId: targetEnvironmentId, threadId: targetThreadId };
+    if (targetGroupId !== null) {
+      return targetGroupExists ? { kind: "group", ...ids, groupId: targetGroupId } : null;
+    }
+    return targetBotId !== null && targetBotExists
+      ? { kind: "bot", ...ids, botId: targetBotId }
+      : null;
+  }, [
+    targetBotExists,
+    targetBotId,
+    targetEnvironmentId,
+    targetGroupExists,
+    targetGroupId,
+    targetThreadId,
+  ]);
+  const chatDetailsKey = chatDetailsTarget
+    ? scopedThreadKey(chatDetailsTarget.environmentId, chatDetailsTarget.threadId)
+    : null;
+  // Keyed by chat so an open sheet never carries over to another chat.
+  const [openDetailsKey, setOpenDetailsKey] = useState<string | null>(null);
+  const closeChatDetails = useCallback(() => setOpenDetailsKey(null), []);
+  // The Library in the details sheet opens a message in its chat, often this one.
+  const openMessageFromDetails = useCallback(
+    (message: { readonly threadId: ThreadId; readonly messageId: MessageId }) => {
+      setOpenDetailsKey(null);
+      if (environmentId === null) return;
+      navigation.navigate("Thread", {
+        environmentId,
+        threadId: message.threadId,
+        messageId: message.messageId,
+      });
+    },
+    [environmentId, navigation],
+  );
+  const focusMessageId = firstRouteParam(params.messageId);
+  const settleMessageFocus = useCallback(
+    () => navigation.setParams({ messageId: undefined }),
+    [navigation],
+  );
+  const openChatDetails = useCallback(() => setOpenDetailsKey(chatDetailsKey), [chatDetailsKey]);
+  const mutedBotKeys = useMutedBotKeys();
+  const setBotMuted = useSetBotNotificationsMuted();
+  const botNotificationsMuted =
+    chatDetailsTarget?.kind === "bot" &&
+    mutedBotKeys.has(botNotificationKey(chatDetailsTarget.environmentId, chatDetailsTarget.botId));
+  // Grok-style "…" menu: the chat's details, and for a bot its notification switch.
+  const chatDetailsHeaderItems = useMemo<NativeHeaderItems>(
+    () =>
+      NATIVE_CHAT_DETAILS && chatDetailsTarget !== null
+        ? [
+            withNativeGlassHeaderItem({
+              accessibilityLabel: t("More"),
+              icon: { name: "ellipsis", type: "sfSymbol" as const },
+              identifier: "thread-right-more",
+              label: "",
+              menu: {
+                items: [
+                  {
+                    type: "action" as const,
+                    label:
+                      chatDetailsTarget.kind === "group" ? t("Group details") : t("Bot details"),
+                    icon: { name: "info.circle", type: "sfSymbol" as const },
+                    onPress: openChatDetails,
+                  },
+                  ...(chatDetailsTarget.kind === "bot"
+                    ? [
+                        {
+                          type: "action" as const,
+                          label: botNotificationsMuted
+                            ? t("Turn on notifications")
+                            : t("Mute notifications"),
+                          icon: {
+                            name: botNotificationsMuted ? "bell" : "bell.slash",
+                            type: "sfSymbol" as const,
+                          },
+                          onPress: () =>
+                            setBotMuted(
+                              chatDetailsTarget.environmentId,
+                              chatDetailsTarget.botId,
+                              !botNotificationsMuted,
+                            ),
+                        },
+                      ]
+                    : []),
+                ],
+              },
+              type: "menu" as const,
+            }),
+          ]
+        : [],
+    [botNotificationsMuted, chatDetailsTarget, openChatDetails, setBotMuted, t],
+  );
+  // Teammate chats show who they are with as a centered glass pill, like Grok.
+  const renderHeaderPill = useMemo(
+    () =>
+      Platform.OS === "ios" && isTeammateChat && !layout.usesSplitView
+        ? () => (
+            <ThreadHeaderPill
+              accessibilityHint={t("Opens chat details")}
+              avatarSeed={headerAvatarSeed}
+              identity={headerIdentity}
+              name={headerBotName}
+              onPress={NATIVE_CHAT_DETAILS && chatDetailsTarget !== null ? openChatDetails : null}
+            />
+          )
+        : null,
+    [
+      chatDetailsTarget,
+      headerAvatarSeed,
+      headerBotName,
+      headerIdentity,
+      isTeammateChat,
+      layout.usesSplitView,
+      openChatDetails,
+      t,
+    ],
+  );
+
   // Memoized so a composer keystroke does not re-sign the whole header config.
   const stackScreenOptions = useMemo<AppNativeStackNavigationOptions>(
     () => ({
       // Android draws its own in-flow header (AndroidScreenHeader below);
       // the native stack header stays iOS-only.
       headerShown: Platform.OS !== "android",
-      headerTitle,
+      headerTitle: renderHeaderPill ?? headerTitle,
+      // The default "editor" style leads the title; the pill sits centered like Grok's.
+      ...(renderHeaderPill ? { unstable_navigationItemStyle: "navigator" } : {}),
       headerTitleStyle: usesNativeHeaderGlass
         ? {
             fontSize: 17,
@@ -379,14 +583,19 @@ function ThreadRouteContent(
               : () => compactHomeHeaderItems
           : undefined,
 
-      unstable_headerSubtitle: usesNativeHeaderGlass ? headerSubtitle : undefined,
+      unstable_headerRightItems: Platform.OS === "ios" ? () => chatDetailsHeaderItems : undefined,
+
+      unstable_headerSubtitle:
+        usesNativeHeaderGlass && renderHeaderPill === null ? headerSubtitle : undefined,
     }),
     [
       canGoBack,
+      chatDetailsHeaderItems,
       compactHomeHeaderItems,
       headerTitle,
       headerSubtitle,
       layout.usesSplitView,
+      renderHeaderPill,
       splitLeftHeaderItems,
       usesNativeHeaderGlass,
     ],
@@ -411,6 +620,13 @@ function ThreadRouteContent(
   return (
     <>
       <NativeStackScreenOptions options={stackScreenOptions} />
+      <ChatDetailsSheet
+        target={
+          openDetailsKey !== null && openDetailsKey === chatDetailsKey ? chatDetailsTarget : null
+        }
+        onClose={closeChatDetails}
+        onOpenMessage={openMessageFromDetails}
+      />
 
       {Platform.OS === "android" ? (
         <ThreadBotHeader
@@ -431,58 +647,74 @@ function ThreadRouteContent(
       ) : null}
 
       <View className="flex-1 bg-screen">
-        <ThreadDetailScreen
-          selectedThread={selectedThreadWithDraftSettings ?? selectedThread}
-          contentPresentation={contentPresentation}
-          screenTone={connectionTone(routeConnectionState)}
-          connectionError={routeConnectionError}
-          environmentLabel={selectedEnvironmentConnection?.environmentLabel ?? null}
-          selectedThreadFeed={composer.selectedThreadFeed}
-          botsById={botsById}
-          waitingOnChildren={composer.selectedThreadWaitingOnChildren}
-          activeWorkStartedAt={composer.activeWorkStartedAt}
-          silentRun={silentRun}
-          activePendingApproval={requests.activePendingApproval}
-          respondingApprovalId={requests.respondingApprovalId}
-          activePendingUserInput={requests.activePendingUserInput}
-          activePendingUserInputDrafts={requests.activePendingUserInputDrafts}
-          activePendingUserInputAnswers={requests.activePendingUserInputAnswers}
-          respondingUserInputId={requests.respondingUserInputId}
-          connectionStateLabel={routeConnectionState}
-          threadSyncStatus={selectedThreadDetailState.status}
-          loadEarlier={loadEarlierTurns}
+        <ThreadVoiceChatHost
           environmentId={selectedThread.environmentId}
-          projectWorkspaceRoot={selectedThreadProject?.workspaceRoot ?? null}
-          threadCwd={selectedThreadCwd}
-          selectedThreadQueueCount={composer.selectedThreadQueueCount}
-          layoutVariant={layout.variant}
-          usesAutomaticContentInsets={usesNativeHeaderGlass}
-          onOpenConnectionEditor={handleOpenConnectionEditor}
-          onChangeDraftMessage={composer.onChangeDraftMessage}
-          onPickDraftImages={composer.onPickDraftImages}
-          onNativePasteImages={composer.onNativePasteImages}
-          onRemoveDraftImage={composer.onRemoveDraftImage}
-          serverConfig={serverConfig}
-          onStopThread={handleStopThread}
-          onResumeThread={handleResumeThread}
-          canResumeThread={
-            selectedThread.session?.status === "error" &&
-            (selectedThread.latestTurn?.state === "error" ||
-              selectedThread.latestTurn?.state === "interrupted" ||
-              (selectedThread.latestTurn === null &&
-                selectedThreadDetail?.messages.at(-1)?.role === "user"))
-          }
-          resumeFailureUnavailability={resumeFailureUnavailability}
-          resumingThread={resumingThread}
-          onSendMessage={composer.onSendMessage}
-          onReconnectEnvironment={handleReconnectEnvironment}
-          onUpdateThreadModelSelection={composer.onUpdateModelSelection}
-          onUpdateThreadRuntimeMode={composer.onUpdateRuntimeMode}
-          onRespondToApproval={requests.onRespondToApproval}
-          onSelectUserInputOption={requests.onSelectUserInputOption}
-          onChangeUserInputCustomAnswer={requests.onChangeUserInputCustomAnswer}
-          onSubmitUserInput={requests.onSubmitUserInput}
-        />
+          threadId={selectedThread.id}
+          connected={routeConnectionState === "connected"}
+          bot={targetBotId === null ? null : (botsById.get(targetBotId) ?? null)}
+          group={environmentGroups.find((group) => group.id === targetGroupId) ?? null}
+          modelSelection={(selectedThreadWithDraftSettings ?? selectedThread).modelSelection}
+          runtimeMode={(selectedThreadWithDraftSettings ?? selectedThread).runtimeMode}
+          latestTurn={selectedThreadDetail?.latestTurn ?? selectedThread.latestTurn}
+          messages={selectedThreadDetail?.messages ?? NO_MESSAGES}
+        >
+          <ThreadDetailScreen
+            selectedThread={selectedThreadWithDraftSettings ?? selectedThread}
+            contentPresentation={contentPresentation}
+            screenTone={connectionTone(routeConnectionState)}
+            connectionError={routeConnectionError}
+            environmentLabel={selectedEnvironmentConnection?.environmentLabel ?? null}
+            selectedThreadFeed={composer.selectedThreadFeed}
+            botsById={botsById}
+            waitingOnChildren={composer.selectedThreadWaitingOnChildren}
+            activeWorkStartedAt={composer.activeWorkStartedAt}
+            silentRun={silentRun}
+            activePendingApproval={requests.activePendingApproval}
+            respondingApprovalId={requests.respondingApprovalId}
+            activePendingUserInput={requests.activePendingUserInput}
+            activePendingUserInputDrafts={requests.activePendingUserInputDrafts}
+            activePendingUserInputAnswers={requests.activePendingUserInputAnswers}
+            respondingUserInputId={requests.respondingUserInputId}
+            connectionStateLabel={routeConnectionState}
+            threadSyncStatus={selectedThreadDetailState.status}
+            loadEarlier={loadEarlierTurns}
+            focusMessageId={focusMessageId}
+            onMessageFocusSettled={settleMessageFocus}
+            environmentId={selectedThread.environmentId}
+            projectWorkspaceRoot={selectedThreadProject?.workspaceRoot ?? null}
+            threadCwd={selectedThreadCwd}
+            selectedThreadQueueCount={composer.selectedThreadQueueCount}
+            layoutVariant={layout.variant}
+            usesAutomaticContentInsets={usesNativeHeaderGlass}
+            onOpenConnectionEditor={handleOpenConnectionEditor}
+            onChangeDraftMessage={composer.onChangeDraftMessage}
+            onPickDraftImages={composer.onPickDraftImages}
+            onTakeDraftPhoto={composer.onTakeDraftPhoto}
+            onNativePasteImages={composer.onNativePasteImages}
+            onRemoveDraftImage={composer.onRemoveDraftImage}
+            serverConfig={serverConfig}
+            onStopThread={handleStopThread}
+            onResumeThread={handleResumeThread}
+            canResumeThread={
+              selectedThread.session?.status === "error" &&
+              (selectedThread.latestTurn?.state === "error" ||
+                selectedThread.latestTurn?.state === "interrupted" ||
+                (selectedThread.latestTurn === null &&
+                  selectedThreadDetail?.messages.at(-1)?.role === "user"))
+            }
+            resumeFailureUnavailability={resumeFailureUnavailability}
+            resumingThread={resumingThread}
+            onSendMessage={composer.onSendMessage}
+            onReconnectEnvironment={handleReconnectEnvironment}
+            onUpdateThreadModelSelection={composer.onUpdateModelSelection}
+            onUpdateThreadRuntimeMode={composer.onUpdateRuntimeMode}
+            onRespondToApproval={requests.onRespondToApproval}
+            onSelectUserInputOption={requests.onSelectUserInputOption}
+            onChangeUserInputCustomAnswer={requests.onChangeUserInputCustomAnswer}
+            onSubmitUserInput={requests.onSubmitUserInput}
+          />
+        </ThreadVoiceChatHost>
+        {renderHeaderPill ? <ThreadHeaderFade /> : null}
       </View>
     </>
   );

@@ -1,9 +1,15 @@
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import {
+  type ChatCardValues,
+  chatCardActionNotifiesBot,
   type ClientOrchestrationCommand,
+  isChatCardFieldEditable,
+  type MessageId,
+  type ThreadId,
   type IsoDateTime,
   type OrchestrationCommand,
   OrchestrationDispatchCommandError,
@@ -19,6 +25,7 @@ import {
   resolveAttachmentPath,
 } from "../attachmentStore.ts";
 import { ServerConfig } from "../config.ts";
+import { ProjectionThreadMessageRepository } from "../persistence/Services/ProjectionThreadMessages.ts";
 import { parseBase64DataUrl } from "../imageMime.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 
@@ -74,6 +81,80 @@ const removeClaimedAttachmentPaths = Effect.fn("Normalizer.removeClaimedAttachme
     );
   },
 );
+
+/**
+ * Loads the card a client is answering and checks the answer against it. The
+ * command read model starts without messages after a restart, so the card is
+ * read from the projection here and handed to the decider with the command.
+ */
+const resolveCardAnswer = Effect.fn("Normalizer.resolveCardAnswer")(function* (input: {
+  readonly threadId: ThreadId;
+  readonly messageId: MessageId;
+  readonly actionId: string;
+  readonly values: ChatCardValues;
+  readonly wakesBot: boolean;
+}) {
+  const fail = (message: string) => new OrchestrationDispatchCommandError({ message });
+  const messages = yield* Effect.serviceOption(ProjectionThreadMessageRepository);
+  if (Option.isNone(messages)) {
+    return yield* fail("Cards are not available on this server.");
+  }
+  const row = yield* messages.value
+    .getByMessageId({ messageId: input.messageId })
+    .pipe(Effect.mapError(() => fail("This card could not be loaded. Try again.")));
+  const message = Option.getOrUndefined(row);
+  const card = message?.card ?? undefined;
+  if (!message || message.threadId !== input.threadId || !card) {
+    return yield* fail("This card is no longer in the chat.");
+  }
+  if (message.cardResponse) {
+    return yield* fail("This card was already answered.");
+  }
+  // Credential values travel only over credential.submit, so the chat never holds them.
+  if (card.kind === "credential" && (input.wakesBot || Object.keys(input.values).length > 0)) {
+    return yield* fail("Save this card with its Save button so its details stay out of the chat.");
+  }
+  const action = card.actions.find((entry) => entry.id === input.actionId);
+  if (!action) {
+    return yield* fail("That card action no longer exists.");
+  }
+  if (chatCardActionNotifiesBot(action) !== input.wakesBot) {
+    return yield* fail(
+      input.wakesBot
+        ? `“${action.label}” does not message the bot.`
+        : `“${action.label}” must be sent to the bot.`,
+    );
+  }
+  for (const fieldId of Object.keys(input.values)) {
+    const field = card.fields.find((entry) => entry.id === fieldId);
+    if (!field || !isChatCardFieldEditable(card, field)) {
+      return yield* fail(`The card field '${fieldId}' cannot be changed.`);
+    }
+  }
+  return { card, action };
+});
+
+/** A reaction targets a message in its own thread, read from the projection. */
+const requireThreadMessage = Effect.fn("Normalizer.requireThreadMessage")(function* (input: {
+  readonly threadId: ThreadId;
+  readonly messageId: MessageId;
+}) {
+  const messages = yield* Effect.serviceOption(ProjectionThreadMessageRepository);
+  if (Option.isNone(messages)) return;
+  const row = yield* messages.value
+    .getByMessageId({ messageId: input.messageId })
+    .pipe(
+      Effect.mapError(
+        () =>
+          new OrchestrationDispatchCommandError({ message: "This message could not be loaded." }),
+      ),
+    );
+  if (Option.isNone(row) || row.value.threadId !== input.threadId) {
+    return yield* new OrchestrationDispatchCommandError({
+      message: "This message is no longer in the chat.",
+    });
+  }
+});
 
 export const normalizeDispatchCommand = (command: ClientOrchestrationCommand) =>
   Effect.gen(function* () {
@@ -132,9 +213,32 @@ export const normalizeDispatchCommand = (command: ClientOrchestrationCommand) =>
       } satisfies OrchestrationCommand;
     }
 
+    if (canonicalCommand.type === "thread.message.reaction.set") {
+      yield* requireThreadMessage(canonicalCommand);
+      return canonicalCommand satisfies OrchestrationCommand;
+    }
+
+    if (canonicalCommand.type === "thread.card.respond") {
+      yield* resolveCardAnswer({ ...canonicalCommand, wakesBot: false });
+      return canonicalCommand satisfies OrchestrationCommand;
+    }
+
     if (canonicalCommand.type !== "thread.turn.start") {
       return canonicalCommand as OrchestrationCommand;
     }
+
+    const clientCardReply = canonicalCommand.message.cardReply;
+    const cardReply =
+      clientCardReply === undefined
+        ? undefined
+        : {
+            ...clientCardReply,
+            card: (yield* resolveCardAnswer({
+              threadId: canonicalCommand.threadId,
+              ...clientCardReply,
+              wakesBot: true,
+            })).card,
+          };
 
     const claimedAttachmentPaths: string[] = [];
     const normalizedAttachments = yield* Effect.forEach(
@@ -280,11 +384,13 @@ export const normalizeDispatchCommand = (command: ClientOrchestrationCommand) =>
       { concurrency: 1 },
     ).pipe(Effect.tapError(() => removeClaimedAttachmentPaths(claimedAttachmentPaths)));
 
+    const { cardReply: _clientCardReply, ...message } = canonicalCommand.message;
     return {
       ...canonicalCommand,
       message: {
-        ...canonicalCommand.message,
+        ...message,
         attachments: normalizedAttachments,
+        ...(cardReply !== undefined ? { cardReply } : {}),
       },
     } satisfies OrchestrationCommand;
   });

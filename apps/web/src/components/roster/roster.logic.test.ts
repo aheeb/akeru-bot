@@ -15,6 +15,7 @@ import {
   formatRosterTimestamp,
   isRecordableChatPath,
   orderRosterBotsForShortcuts,
+  rosterShortcutBots,
   parseChatPath,
   randomBotAvatar,
   resolveBlobRendering,
@@ -23,6 +24,7 @@ import {
   resolveBlobOutline,
   resolveBotPresence,
   flattenMarkdownPreview,
+  resolveLatestGroupRosterMessage,
   resolveLatestRosterMessage,
   resolveRosterBotId,
   resolveRosterIndicator,
@@ -361,6 +363,30 @@ describe("roster bot shortcuts", () => {
     ]);
   });
 
+  it("follows the roster's stored order, so Move up and Move down renumber shortcuts", () => {
+    const bots = [
+      bot({ id: "a", name: "A" }),
+      bot({ id: "b", name: "B" }),
+      bot({ id: "c", name: "C" }),
+      bot({ id: "pinned", name: "Pinned" }),
+      bot({ id: "new", name: "New" }),
+    ];
+
+    const ordered = rosterShortcutBots({
+      bots,
+      pinnedItems: [{ kind: "bot", id: "pinned" }],
+      // "c" was moved up twice; a group sits between bots; "new" is not stored yet.
+      unassignedItems: [
+        { kind: "bot", id: "c" },
+        { kind: "group", id: "group-a" },
+        { kind: "bot", id: "a" },
+        { kind: "bot", id: "b" },
+      ],
+    });
+
+    expect(ordered.map((entry) => entry.id)).toEqual(["pinned", "c", "a", "b", "new"]);
+  });
+
   it("maps jump commands to the matching bot and ignores empty slots", () => {
     const ordered = Array.from({ length: 9 }, (_, index) =>
       bot({ id: `bot-${index + 1}`, name: `Bot ${index + 1}` }),
@@ -487,6 +513,70 @@ describe("flattenMarkdownPreview with raw HTML", () => {
     expect(flattenMarkdownPreview("<div>\nBlock\n</div>\n\nAfter <!-- note -->")).toBe(
       "Block After",
     );
+  });
+});
+
+describe("resolveLatestGroupRosterMessage", () => {
+  it("names who said the newest loaded message", () => {
+    const messages = [
+      { role: "user" as const, text: "Plan lunch", createdAt: "2026-10-16T10:00:00.000Z" },
+      {
+        role: "assistant" as const,
+        text: "**Sushi** it is",
+        createdAt: "2026-10-16T10:01:00.000Z",
+        respondingBotId: "ava",
+      },
+    ];
+    expect(resolveLatestGroupRosterMessage(messages, null)).toEqual({
+      text: "Sushi it is",
+      at: "2026-10-16T10:01:00.000Z",
+      speaker: { kind: "bot", botId: "ava" },
+    });
+    expect(resolveLatestGroupRosterMessage(messages.slice(0, 1), null)?.speaker).toEqual({
+      kind: "you",
+    });
+  });
+
+  it("falls back to the chat's shell preview when messages are not loaded", () => {
+    const shell = {
+      latestMessagePreview: { role: "assistant" as const, text: "Done." },
+      respondingBotId: BotId.make("max"),
+      latestUserMessageAt: "2026-10-16T09:00:00.000Z",
+      latestTurn: null,
+      updatedAt: "2026-10-16T09:05:00.000Z",
+    };
+    expect(resolveLatestGroupRosterMessage([], shell)).toEqual({
+      text: "Done.",
+      at: "2026-10-16T09:05:00.000Z",
+      speaker: { kind: "bot", botId: "max" },
+    });
+    expect(
+      resolveLatestGroupRosterMessage([], {
+        ...shell,
+        latestMessagePreview: { role: "user", text: "Hi" },
+      }),
+    ).toMatchObject({ at: "2026-10-16T09:00:00.000Z", speaker: { kind: "you" } });
+    expect(
+      resolveLatestGroupRosterMessage([], { ...shell, latestMessagePreview: null }),
+    ).toBeNull();
+  });
+
+  it("dates the shell preview by its own time, so a check-in message shows when it came", () => {
+    const shell = {
+      latestMessagePreview: {
+        role: "assistant" as const,
+        text: "CI is green.",
+        createdAt: "2026-10-16T11:00:00.000Z",
+      },
+      respondingBotId: BotId.make("max"),
+      latestUserMessageAt: "2026-10-16T09:00:00.000Z",
+      latestTurn: null,
+      updatedAt: "2026-10-16T09:05:00.000Z",
+    };
+    expect(resolveLatestGroupRosterMessage([], shell)).toMatchObject({
+      text: "CI is green.",
+      at: "2026-10-16T11:00:00.000Z",
+    });
   });
 });
 

@@ -1,3 +1,4 @@
+import * as NodeCrypto from "node:crypto";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Schedule from "effect/Schedule";
@@ -10,7 +11,10 @@ import {
   type BotMemoryStore,
   formatBotMemoryPrompt,
 } from "../memory/BotMemory.ts";
-import { formatAutomaticBotMemoryReview } from "../memory/BotMemoryReview.ts";
+import {
+  AKERU_MEMORY_REVIEW_INPUT_MAX_CHARS,
+  formatAutomaticBotMemoryReview,
+} from "../memory/BotMemoryReview.ts";
 import type { AkeruMemoryToolHandler } from "../memory/BotMemoryToolHandlers.ts";
 
 export type AkeruMemoryReviewMode = "foreground" | "deferred";
@@ -24,6 +28,11 @@ export interface AkeruMemoryTurnAdmission {
    * are unaffected.
    */
   readonly privateBotMemory?: boolean;
+  /**
+   * When false the turn reads memory but neither counts toward nor runs the
+   * automatic memory review, as for a quiet run's hidden prompt.
+   */
+  readonly reviewCadence?: boolean;
 }
 
 /**
@@ -49,6 +58,7 @@ export class AkeruMemoryTurn {
   private reviewSettled = false;
   private readonly semaphore = Effect.runPromise(Semaphore.make(1));
   private readonly scope: Scope.Scope;
+  private readonly countsTowardReview: boolean;
   private scopeClosed = false;
 
   constructor(
@@ -57,6 +67,7 @@ export class AkeruMemoryTurn {
     reservation: BotMemoryReviewReservation,
     context: string,
     scope: Scope.Scope,
+    countsTowardReview = true,
   ) {
     this.store = store;
     this.access = access;
@@ -64,6 +75,7 @@ export class AkeruMemoryTurn {
     this.context = context;
     this.reviewIncluded = reservation.memoryReviewIncluded;
     this.scope = scope;
+    this.countsTowardReview = countsTowardReview;
   }
 
   wrapMemoryHandler(handler: AkeruMemoryToolHandler): AkeruMemoryToolHandler {
@@ -84,7 +96,7 @@ export class AkeruMemoryTurn {
     return this.exclusive(async () => {
       if (this.foregroundState === "pending") {
         if (succeeded) {
-          await this.store.recordSuccessfulPrompt(this.reservation);
+          if (this.countsTowardReview) await this.store.recordSuccessfulPrompt(this.reservation);
           this.foregroundState = "succeeded";
         } else {
           this.foregroundState = "failed";
@@ -162,12 +174,41 @@ export class AkeruMemoryTurnHarness {
     this.store = store;
   }
 
+  /**
+   * Counts a message the bot read inside a turn that was already admitted, as
+   * when the user steers a running turn, so review cadence and the next
+   * automatic review see it like any other prompt.
+   */
+  async recordReadInput(access: BotMemoryAccess, input: BotMemoryReviewInput): Promise<void> {
+    await this.store.recordSuccessfulPrompt({
+      id: NodeCrypto.randomUUID(),
+      botId: access.botId,
+      groupId: input.groupId ?? null,
+      memoryReviewIncluded: false,
+      reviewInputs: [],
+      pendingInput: {
+        ...input,
+        id: input.id ?? NodeCrypto.randomUUID(),
+        text: input.text.slice(0, AKERU_MEMORY_REVIEW_INPUT_MAX_CHARS),
+      },
+    });
+  }
+
   async admit({
     access,
     input,
     privateBotMemory,
+    reviewCadence = true,
   }: AkeruMemoryTurnAdmission): Promise<AkeruMemoryTurn> {
-    const reservation = await this.store.reserveReviewCadence(access.botId, input);
+    const reservation: BotMemoryReviewReservation = reviewCadence
+      ? await this.store.reserveReviewCadence(access.botId, input)
+      : {
+          id: NodeCrypto.randomUUID(),
+          botId: access.botId,
+          groupId: input.groupId ?? null,
+          memoryReviewIncluded: false,
+          reviewInputs: [],
+        };
     const scope = await Effect.runPromise(Scope.make());
     try {
       const promptSnapshot = await this.store.readPromptSnapshot(access);
@@ -185,6 +226,7 @@ export class AkeruMemoryTurnHarness {
         reservation,
         [snapshot, review].filter(Boolean).join("\n\n"),
         scope,
+        reviewCadence,
       );
       const store = this.store;
       await Effect.runPromise(

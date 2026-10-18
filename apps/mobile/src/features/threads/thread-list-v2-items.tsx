@@ -1,15 +1,21 @@
 import { useMobileI18n } from "../../lib/i18n";
+import {
+  botNotificationKey,
+  useMutedBotKeys,
+  useSetBotNotificationsMuted,
+} from "../../state/bot-notification-prefs";
 import type { EnvironmentProject, EnvironmentThreadShell } from "@akeru/client-runtime/state/shell";
 import type { EnvironmentThreadSearchMatch } from "@akeru/client-runtime/state/thread-search";
-import { canSnooze, resolveSnoozePresets } from "@akeru/client-runtime/state/thread-settled";
+import { threadActivityAt, threadLastMessageAt } from "@akeru/client-runtime/state/thread-unread";
+import { PLACEHOLDER_THREAD_TITLE } from "@akeru/contracts";
 import type { MenuAction } from "@react-native-menu/menu";
-import { memo, useCallback, useEffect, useMemo, useState, type ComponentProps } from "react";
-import { Alert, Platform, Pressable, useWindowDimensions, View } from "react-native";
+import { memo, useCallback, useMemo, type ComponentProps } from "react";
+import { Platform, Pressable, useWindowDimensions, View } from "react-native";
 import type { SwipeableMethods } from "react-native-gesture-handler/ReanimatedSwipeable";
 
 import { useAtomValue } from "@effect/atom-react";
 
-import { SymbolView } from "../../components/AppSymbol";
+import { messagePreviewLine } from "@akeru/shared/messagePreview";
 import { BotAvatarView, seededBlobAvatar } from "../../components/BotAvatarView";
 import { GroupAvatarStack } from "../../components/GroupAvatarStack";
 import { AppText as Text } from "../../components/AppText";
@@ -18,25 +24,21 @@ import { cn } from "../../lib/cn";
 import { relativeTime } from "../../lib/time";
 import { useThemeColor } from "../../lib/useThemeColor";
 import { environmentBotsAtom, environmentGroupsAtom } from "../../state/bots";
+import { useFavoriteBotKeys, useSetBotFavorite } from "../../state/favorite-bots";
 import type { PendingNewTask } from "../../state/use-pending-new-tasks";
+import { markThreadRead, markThreadUnread, useThreadUnread } from "../../state/use-thread-visits";
+import { favoriteBotKey } from "../home/favorite-bots";
 import { ThreadSwipeable } from "../home/thread-swipe-actions";
+import { prefetchThreadDetail } from "../../state/thread-prefetch";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
-import { buildThreadTitleRegenerationMenuItems } from "./thread-title-regeneration-menu";
-import {
-  resolveThreadListV2SnoozeMenuSelection,
-  resolveThreadListV2SnoozeGateExpiryMs,
-  resolveThreadListV2Status,
-  resolveThreadListV2SwipeActions,
-  type ThreadListV2Status,
-} from "./threadListV2";
+import { isTeammateChat, resolveThreadListV2Status, type ThreadListV2Status } from "./threadListV2";
 import { resolveThreadIdentity } from "./threadIdentity";
 import { ThreadSearchMatchExcerpt } from "./thread-search-match";
 
 /**
- * Thread List v2 renders one flat native list: rich edge-to-edge rows for
- * active work and a receded settled tail, all with native swipe and
- * long-press actions. State reads through colored status labels and text
- * hierarchy rather than card fills.
+ * Thread List v2 renders one flat native list of chats, newest first, with
+ * Messages-style swipe and long-press actions. State reads through colored
+ * status labels and text hierarchy rather than card fills.
  */
 
 /** Bot-style display name for rows whose thread has no configured bot. */
@@ -68,42 +70,38 @@ const MONO_FONT = Platform.select({
 // Status hues follow the system-wide convention set by sidebar v1 and the
 // Live Activity/widgets (amber approval, indigo input, sky working) so a
 // thread reads the same color everywhere it surfaces.
-const STATUS_LABEL_BY_STATUS: Partial<
-  Record<ThreadListV2Status, { label: string; className: string }>
-> = {
-  approval: { label: "Approval", className: "text-amber-700 dark:text-amber-300" },
-  input: { label: "Input", className: "text-indigo-600 dark:text-indigo-300" },
-  working: { label: "Working", className: "text-sky-600 dark:text-sky-400" },
-  failed: { label: "Failed", className: "text-red-700 dark:text-red-300" },
+const STATUS_LABEL_CLASS_BY_STATUS: Partial<Record<ThreadListV2Status, string>> = {
+  approval: "text-amber-700 dark:text-amber-300",
+  input: "text-indigo-600 dark:text-indigo-300",
+  working: "text-sky-600 dark:text-sky-400",
+  failed: "text-red-700 dark:text-red-300",
 };
+
+type Translate = ReturnType<typeof useMobileI18n>["t"];
+
+function statusLabelText(status: ThreadListV2Status, t: Translate): string | null {
+  switch (status) {
+    case "approval":
+      return t("Needs your OK");
+    case "input":
+      return t("Has a question");
+    case "working":
+      return t("Working");
+    case "failed":
+      return t("Failed");
+    default:
+      return null;
+  }
+}
+
+/** iOS system blue, as the Messages unread dot. */
+const UNREAD_DOT_LIGHT = "#007AFF";
+const UNREAD_DOT_DARK = "#0A84FF";
 
 /** Relative time shown on a v2 row. Parents compute it on their minute tick. */
 export function threadListV2TimeLabel(thread: EnvironmentThreadShell): string {
-  return relativeTime(thread.latestUserMessageAt ?? thread.updatedAt ?? thread.createdAt);
+  return relativeTime(threadLastMessageAt(thread) ?? thread.updatedAt ?? thread.createdAt);
 }
-
-// Menus keep lifecycle and title regeneration together. Archive keeps its
-// own surface (thread screen / settings) rather than crowding v2 rows.
-const CARD_MENU_ACTIONS: MenuAction[] = [
-  { id: "settle", title: "Settle", image: "checkmark" },
-  { id: "delete", title: "Delete", image: "trash", attributes: { destructive: true } },
-];
-
-const SLIM_MENU_ACTIONS: MenuAction[] = [
-  { id: "unsettle", title: "Un-settle", image: "arrow.uturn.backward" },
-  { id: "delete", title: "Delete", image: "trash", attributes: { destructive: true } },
-];
-
-const SNOOZED_MENU_ACTIONS: MenuAction[] = [
-  { id: "unsnooze", title: "Wake chat", image: "clock" },
-  { id: "delete", title: "Delete", image: "trash", attributes: { destructive: true } },
-];
-
-// Pre-settlement servers: no lifecycle items, archive fills the gap.
-const LEGACY_MENU_ACTIONS: MenuAction[] = [
-  { id: "archive", title: "Archive", image: "archivebox" },
-  { id: "delete", title: "Delete", image: "trash", attributes: { destructive: true } },
-];
 
 /** Rounded-row radius shared with the v1 sidebar rows. */
 const SIDEBAR_V2_ROW_RADIUS = 12;
@@ -127,93 +125,6 @@ export const ThreadListV2SectionDivider = memo(function ThreadListV2SectionDivid
   );
 });
 
-const SNOOZE_ACCENT_LIGHT = "#2563eb";
-const SNOOZE_ACCENT_DARK = "#60a5fa";
-
-export const ThreadListV2SnoozedShelfHeader = memo(function ThreadListV2SnoozedShelfHeader(props: {
-  readonly count: number;
-  readonly disabled?: boolean;
-  readonly expanded: boolean;
-  readonly onToggle: () => void;
-  readonly pane?: "screen" | "sidebar";
-}) {
-  const { t } = useMobileI18n();
-  const { themeAppearance: colorScheme } = useAppearancePreferences();
-  return (
-    <Pressable
-      accessibilityHint={
-        props.expanded ? "Collapses the snoozed chats." : "Expands the snoozed chats."
-      }
-      accessibilityLabel={props.count === 1 ? "1 snoozed chat" : `${props.count} snoozed chats`}
-      accessibilityRole="button"
-      accessibilityState={{ disabled: props.disabled, expanded: props.expanded }}
-      className={cn(
-        "mb-1.5 mt-4 flex-row items-center gap-2.5",
-        props.pane === "sidebar" ? "px-3" : "px-5",
-      )}
-      disabled={props.disabled}
-      onPress={props.onToggle}
-      style={({ pressed }) => ({ opacity: pressed ? 0.6 : 1 })}
-    >
-      <Text className="text-xs font-t3-medium text-blue-600 dark:text-blue-400">
-        {props.expanded ? t("Snoozed") : `${t("Snoozed")} (${props.count})`}
-      </Text>
-      <View className="h-px flex-1 bg-blue-500/20 dark:bg-blue-400/15" />
-      <SymbolView
-        name="chevron.down"
-        size={10}
-        tintColor={colorScheme === "dark" ? SNOOZE_ACCENT_DARK : SNOOZE_ACCENT_LIGHT}
-        type="monochrome"
-        style={{ transform: [{ rotate: props.expanded ? "180deg" : "0deg" }] }}
-      />
-    </Pressable>
-  );
-});
-
-export const ThreadListV2SettledShelfHeader = memo(function ThreadListV2SettledShelfHeader(props: {
-  readonly count: number;
-  readonly disabled?: boolean;
-  readonly expanded: boolean;
-  readonly onToggle: () => void;
-  readonly pane?: "screen" | "sidebar";
-}) {
-  const { t } = useMobileI18n();
-  const mutedColor = useThemeColor("--color-foreground-muted");
-  return (
-    <Pressable
-      accessibilityHint={
-        props.expanded ? "Collapses the settled chats." : "Expands the settled chats."
-      }
-      accessibilityLabel={props.count === 1 ? "1 settled chat" : `${props.count} settled chats`}
-      accessibilityRole="button"
-      accessibilityState={{ disabled: props.disabled, expanded: props.expanded }}
-      className={cn(
-        "mb-1.5 mt-4 flex-row items-center gap-2.5",
-        props.pane === "sidebar" ? "px-3" : "px-5",
-      )}
-      disabled={props.disabled}
-      onPress={props.onToggle}
-      style={({ pressed }) => ({ opacity: pressed ? 0.6 : 1 })}
-    >
-      <Text className="text-xs font-t3-medium text-foreground-tertiary">
-        {props.expanded ? t("Settled") : `${t("Settled")} (${props.count})`}
-      </Text>
-      <View className="h-px flex-1 bg-border" />
-      <SymbolView
-        name="chevron.down"
-        size={10}
-        tintColor={mutedColor}
-        type="monochrome"
-        style={{ transform: [{ rotate: props.expanded ? "180deg" : "0deg" }] }}
-      />
-    </Pressable>
-  );
-});
-
-const PENDING_TASK_MENU_ACTIONS: MenuAction[] = [
-  { id: "delete", title: "Delete", image: "trash", attributes: { destructive: true } },
-];
-
 /**
  * A queued new task, in the same idiom as an active v2 row: it is work the
  * user wrote, so it reads like the threads it will become. "Queued" takes
@@ -229,8 +140,6 @@ export const ThreadListV2PendingRow = memo(function ThreadListV2PendingRow(props
   readonly pane?: "screen" | "sidebar";
   /** Draws the "Pending" divider above the first queued row. */
   readonly showPendingDivider: boolean;
-  /** Keeps row hairlines inside a section; section headers draw their own rule. */
-  readonly showTrailingDivider?: boolean;
   readonly onSelectPendingTask: (pendingTask: PendingNewTask) => void;
   readonly onDeletePendingTask: (pendingTask: PendingNewTask) => void;
 }) {
@@ -242,6 +151,10 @@ export const ThreadListV2PendingRow = memo(function ThreadListV2PendingRow(props
   const projectTitle =
     props.projectTitle ?? props.project?.title ?? pendingTask.creation.projectTitle ?? "";
   const branch = pendingTask.creation.branch;
+  const pendingTaskMenuActions = useMemo<MenuAction[]>(
+    () => [{ id: "delete", title: t("Delete"), image: "trash", attributes: { destructive: true } }],
+    [t],
+  );
 
   const handleMenuAction = useCallback(
     ({ nativeEvent }: { readonly nativeEvent: { readonly event: string } }) => {
@@ -256,7 +169,7 @@ export const ThreadListV2PendingRow = memo(function ThreadListV2PendingRow(props
         {pendingTask.title}
       </Text>
       <Text className="mt-1 text-[13px] text-foreground-muted" numberOfLines={1}>
-        Queued
+        {t("Queued")}
         {projectTitle ? `  ·  ${projectTitle}` : ""}
         {branch ? (
           <Text className="text-[13px] text-foreground-muted" style={{ fontFamily: MONO_FONT }}>
@@ -278,7 +191,7 @@ export const ThreadListV2PendingRow = memo(function ThreadListV2PendingRow(props
         <ThreadListV2SectionDivider label={t("Pending")} pane={props.pane} />
       ) : null}
       <ControlPillMenu
-        actions={PENDING_TASK_MENU_ACTIONS}
+        actions={pendingTaskMenuActions}
         onPressAction={handleMenuAction}
         shouldOpenOnLongPress
       >
@@ -313,21 +226,9 @@ export const ThreadListV2PendingRow = memo(function ThreadListV2PendingRow(props
 
 export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   readonly thread: EnvironmentThreadShell;
-  readonly variant: "card" | "slim";
-  /** Snoozed-shelf row: shows its wake time and offers Wake. */
-  readonly snoozed?: boolean;
-  /** Pinned-block row: shows the pin glyph and offers Unpin. */
-  readonly pinned?: boolean;
-  /** Preformatted against the parent minute tick so this memoized row's
-      countdown keeps moving. */
-  readonly snoozeWakeLabelText?: string;
   /** Relative time from threadListV2TimeLabel, formatted by the parent on its
       minute tick. Rows whose label text is unchanged skip that re-render. */
   readonly timeLabel: string;
-  /** Parent minute tick so this memoized row refreshes its native snooze menu
-      while mounted. Null for rows that can never offer snooze presets (already
-      snoozed, or the server lacks snooze), which then ignore the tick. */
-  readonly snoozePresetMinute: string | null;
   readonly project: EnvironmentProject | null;
   readonly projectTitle?: string;
   readonly providerDriver: string | null;
@@ -342,8 +243,6 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       into the drawer surface, selection filled with the accent color —
       matching the v1 sidebar rows. */
   readonly pane?: "screen" | "sidebar";
-  /** Keeps row hairlines inside a section; section headers draw their own rule. */
-  readonly showTrailingDivider?: boolean;
   /** Highlights the thread open in the detail pane (iPad split view). The
       compact Home list never sets it — phones navigate away on select. */
   readonly selected?: boolean;
@@ -351,34 +250,9 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   readonly fullSwipeWidth?: number;
   readonly onSelectThread: (thread: EnvironmentThreadShell) => void;
   readonly onDeleteThread: (thread: EnvironmentThreadShell) => void;
-  readonly onRegenerateThreadTitle: (thread: EnvironmentThreadShell) => void;
-  readonly onSettleThread: (thread: EnvironmentThreadShell) => void;
-  readonly onSnoozeThread: (thread: EnvironmentThreadShell, snoozedUntil: string) => void;
-  readonly onUnsnoozeThread: (thread: EnvironmentThreadShell) => void;
-  readonly onUnsettleThread: (thread: EnvironmentThreadShell) => void;
   readonly onArchiveThread: (thread: EnvironmentThreadShell) => void;
-  readonly onPinThread: (thread: EnvironmentThreadShell) => void;
-  readonly onUnpinThread: (thread: EnvironmentThreadShell) => void;
-  /** False on environments whose server predates thread.settle/unsettle:
-      swipe + menu fall back to Archive instead of failing on use. */
-  readonly settlementSupported: boolean;
-  /** False on servers that predate thread.snooze/unsnooze. */
-  readonly snoozeSupported: boolean;
-  /** False on servers that predate thread.pin/unpin. */
-  readonly pinningSupported: boolean;
-  /** False on servers that predate thread title regeneration. */
-  readonly titleRegenerationSupported: boolean;
-  /** False on servers that predate thread.pin.reorder. Gates the pinned
-      Move up / Move down menu items. */
-  readonly pinReorderSupported?: boolean;
-  readonly onMovePinnedThread?: (thread: EnvironmentThreadShell, direction: "up" | "down") => void;
-  /** Position flags for the pinned block so the menu disables the move that
-      would fall off the end of the list. */
-  readonly canMovePinnedUp?: boolean;
-  readonly canMovePinnedDown?: boolean;
   readonly onSwipeableWillOpen: (methods: SwipeableMethods) => void;
   readonly onSwipeableClose: (methods: SwipeableMethods) => void;
-  readonly projectCwd?: string | null;
   readonly searchMatch?: EnvironmentThreadSearchMatch;
   readonly searchQuery?: string;
   readonly simultaneousSwipeGesture?: ComponentProps<
@@ -387,23 +261,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
 }) {
   const { t } = useMobileI18n();
   const { width: windowWidth } = useWindowDimensions();
-  const {
-    thread,
-    variant,
-    onSelectThread,
-    onDeleteThread,
-    onRegenerateThreadTitle,
-    onSettleThread,
-    onSnoozeThread,
-    onUnsnoozeThread,
-    onUnsettleThread,
-    onArchiveThread,
-    onPinThread,
-    onUnpinThread,
-    onMovePinnedThread,
-  } = props;
-  const snoozedRow = props.snoozed === true;
-  const pinnedRow = props.pinned === true;
+  const { thread, onSelectThread, onDeleteThread, onArchiveThread } = props;
 
   const environmentBots = useAtomValue(environmentBotsAtom(thread.environmentId));
   const environmentGroups = useAtomValue(environmentGroupsAtom(thread.environmentId));
@@ -411,266 +269,10 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   const drawerColor = useThemeColor("--color-drawer");
   const pressedBackgroundColor = useThemeColor("--color-subtle");
   const selectedBackgroundColor = useThemeColor("--color-user-bubble");
-  const pinTintColor = useThemeColor("--color-foreground-muted");
   const sidebarPane = props.pane === "sidebar";
   const selected = props.selected === true;
 
-  const status = resolveThreadListV2Status(thread);
-  const statusLabel = STATUS_LABEL_BY_STATUS[status];
-  const timeLabel = props.timeLabel;
-
-  const handleDelete = useCallback(() => onDeleteThread(thread), [onDeleteThread, thread]);
-  const handleRegenerateTitle = useCallback(
-    () => onRegenerateThreadTitle(thread),
-    [onRegenerateThreadTitle, thread],
-  );
-  const handleSettle = useCallback(() => onSettleThread(thread), [onSettleThread, thread]);
-  const handleSnooze = useCallback(
-    (snoozedUntil: string) => onSnoozeThread(thread, snoozedUntil),
-    [onSnoozeThread, thread],
-  );
-  const handleUnsnooze = useCallback(() => onUnsnoozeThread(thread), [onUnsnoozeThread, thread]);
-  const handleUnsettle = useCallback(() => onUnsettleThread(thread), [onUnsettleThread, thread]);
-  const handlePin = useCallback(() => onPinThread(thread), [onPinThread, thread]);
-  const handleUnpin = useCallback(() => onUnpinThread(thread), [onUnpinThread, thread]);
-  const handleMovePinnedUp = useCallback(
-    () => onMovePinnedThread?.(thread, "up"),
-    [onMovePinnedThread, thread],
-  );
-  const handleMovePinnedDown = useCallback(
-    () => onMovePinnedThread?.(thread, "down"),
-    [onMovePinnedThread, thread],
-  );
-  const handleArchive = useCallback(() => onArchiveThread(thread), [onArchiveThread, thread]);
-
-  // Swipe uses the primary lifecycle transition for the row.
-  const canUnsettle = variant === "slim";
-  const [snoozeGateTick, bumpSnoozeGateTick] = useState(0);
-  const snoozeGateExpiryMs = props.snoozeSupported
-    ? resolveThreadListV2SnoozeGateExpiryMs(thread, { now: new Date().toISOString() })
-    : null;
-  useEffect(() => {
-    if (snoozeGateExpiryMs === null) return;
-    const delayMs = Math.min(Math.max(0, snoozeGateExpiryMs - Date.now()) + 50, 2_147_483_647);
-    const id = setTimeout(() => bumpSnoozeGateTick((tick) => tick + 1), delayMs);
-    return () => clearTimeout(id);
-  }, [snoozeGateExpiryMs, snoozeGateTick]);
-  const swipeActions = resolveThreadListV2SwipeActions({
-    variant,
-    settlementSupported: props.settlementSupported,
-    snoozeSupported: props.snoozeSupported,
-    snoozable: canSnooze(thread, { now: new Date().toISOString() }),
-    snoozed: snoozedRow,
-  });
-  const snoozePresets = useMemo(
-    () => (swipeActions.secondary === "snooze" ? resolveSnoozePresets(new Date()) : ([] as const)),
-    [props.snoozePresetMinute, swipeActions.secondary],
-  );
-  const snoozePresetActions = useMemo<MenuAction[]>(
-    () =>
-      snoozePresets.map((preset) => ({
-        id: `snooze:${preset.id}`,
-        title: preset.label,
-        subtitle: preset.whenLabel,
-      })),
-    [snoozePresets],
-  );
-  // Pinned cards keep the full lifecycle menu; only the pin item flips to
-  // Unpin. (Settling a pinned thread clears the pin server-side; snoozing
-  // hides the card until wake with the pin intact.)
-  const pinMenuItem = useMemo<MenuAction[]>(
-    () =>
-      props.pinningSupported
-        ? [
-            ...(pinnedRow && props.pinReorderSupported === true
-              ? [
-                  {
-                    id: "move-pin-up",
-                    title: "Move up",
-                    image: "arrow.up",
-                    attributes: { disabled: props.canMovePinnedUp !== true },
-                  } satisfies MenuAction,
-                  {
-                    id: "move-pin-down",
-                    title: "Move down",
-                    image: "arrow.down",
-                    attributes: { disabled: props.canMovePinnedDown !== true },
-                  } satisfies MenuAction,
-                ]
-              : []),
-            thread.pinnedAt != null
-              ? { id: "unpin", title: "Unpin", image: "pin.slash" }
-              : { id: "pin", title: "Pin", image: "pin" },
-          ]
-        : [],
-    [
-      pinnedRow,
-      props.canMovePinnedDown,
-      props.canMovePinnedUp,
-      props.pinReorderSupported,
-      props.pinningSupported,
-      thread.pinnedAt,
-    ],
-  );
-  const titleRegenerationMenuItems = useMemo<MenuAction[]>(
-    () =>
-      buildThreadTitleRegenerationMenuItems({
-        supported: props.titleRegenerationSupported,
-        isRegenerating: thread.titleRegeneration != null,
-      }),
-    [props.titleRegenerationSupported, thread.titleRegeneration],
-  );
-  const snoozableCardMenuActions = useMemo<MenuAction[]>(
-    () => [
-      { id: "settle", title: "Settle", image: "checkmark" },
-      {
-        id: "snooze",
-        title: "Snooze",
-        image: "clock",
-        subactions: snoozePresetActions,
-      },
-      ...pinMenuItem,
-      ...titleRegenerationMenuItems,
-      { id: "delete", title: "Delete", image: "trash", attributes: { destructive: true } },
-    ],
-    [pinMenuItem, snoozePresetActions, titleRegenerationMenuItems],
-  );
-  const cardMenuActions = useMemo<MenuAction[]>(
-    () => [
-      CARD_MENU_ACTIONS[0]!,
-      ...pinMenuItem,
-      ...titleRegenerationMenuItems,
-      ...CARD_MENU_ACTIONS.slice(1),
-    ],
-    [pinMenuItem, titleRegenerationMenuItems],
-  );
-  const slimMenuActions = useMemo<MenuAction[]>(
-    () => [
-      SLIM_MENU_ACTIONS[0]!,
-      ...(thread.pinnedAt != null ? pinMenuItem : []),
-      ...titleRegenerationMenuItems,
-      SLIM_MENU_ACTIONS[1]!,
-    ],
-    [pinMenuItem, thread.pinnedAt, titleRegenerationMenuItems],
-  );
-  const snoozedMenuActions = useMemo<MenuAction[]>(
-    () => [SNOOZED_MENU_ACTIONS[0]!, ...titleRegenerationMenuItems, SNOOZED_MENU_ACTIONS[1]!],
-    [titleRegenerationMenuItems],
-  );
-  const legacyMenuActions = useMemo<MenuAction[]>(
-    () => [LEGACY_MENU_ACTIONS[0]!, ...titleRegenerationMenuItems, LEGACY_MENU_ACTIONS[1]!],
-    [titleRegenerationMenuItems],
-  );
-  const handleMenuAction = useCallback(
-    ({ nativeEvent }: { readonly nativeEvent: { readonly event: string } }) => {
-      if (nativeEvent.event === "settle") handleSettle();
-      if (nativeEvent.event === "unsettle") handleUnsettle();
-      if (nativeEvent.event === "unsnooze") handleUnsnooze();
-      if (nativeEvent.event === "pin") handlePin();
-      if (nativeEvent.event === "unpin") handleUnpin();
-      if (nativeEvent.event === "move-pin-up") handleMovePinnedUp();
-      if (nativeEvent.event === "move-pin-down") handleMovePinnedDown();
-      if (nativeEvent.event === "archive") handleArchive();
-      if (nativeEvent.event === "regenerate-title") handleRegenerateTitle();
-      if (nativeEvent.event === "delete") handleDelete();
-      const snoozeSelection = resolveThreadListV2SnoozeMenuSelection({
-        event: nativeEvent.event,
-        displayedPresets: snoozePresets,
-        now: new Date(),
-      });
-      if (snoozeSelection._tag === "selected") {
-        handleSnooze(snoozeSelection.preset.snoozedUntil);
-      } else if (snoozeSelection._tag === "expired") {
-        Alert.alert(
-          t("Could not snooze chat"),
-          t("That snooze time has passed. Choose another time."),
-        );
-      }
-    },
-    [
-      handleArchive,
-      handleDelete,
-      handleRegenerateTitle,
-      handleMovePinnedDown,
-      handleMovePinnedUp,
-      handlePin,
-      handleSettle,
-      handleSnooze,
-      handleUnpin,
-      handleUnsettle,
-      handleUnsnooze,
-      snoozePresets,
-      t,
-    ],
-  );
-  const primaryAction = useMemo(() => {
-    // Pre-settlement server: archive is the swipe action, as in v1. (Slim
-    // rows cannot occur here — unsupported environments never classify as
-    // settled.)
-    if (swipeActions.primary === "archive") {
-      return {
-        accessibilityLabel: `Archive ${thread.title}`,
-        icon: "archivebox" as const,
-        label: "Archive",
-        onPress: handleArchive,
-      };
-    }
-    if (swipeActions.primary === "unsnooze") {
-      return {
-        accessibilityLabel: `Wake ${thread.title} now`,
-        icon: "clock" as const,
-        label: "Wake",
-        onPress: handleUnsnooze,
-      };
-    }
-    return swipeActions.primary === "unsettle"
-      ? {
-          accessibilityLabel: `Un-settle ${thread.title}`,
-          icon: "arrow.uturn.backward" as const,
-          label: "Un-settle",
-          onPress: handleUnsettle,
-        }
-      : {
-          accessibilityLabel: `Settle ${thread.title}`,
-          icon: "checkmark" as const,
-          label: "Settle",
-          onPress: handleSettle,
-        };
-  }, [
-    handleArchive,
-    handleSettle,
-    handleUnsettle,
-    handleUnsnooze,
-    swipeActions.primary,
-    thread.title,
-  ]);
-  const secondaryAction = useMemo(
-    () =>
-      swipeActions.secondary === "snooze"
-        ? {
-            accessibilityLabel: `Choose when to snooze ${thread.title}`,
-            icon: "clock" as const,
-            label: "Snooze",
-            menu: {
-              actions: snoozePresetActions,
-              onPressAction: handleMenuAction,
-              title: "Snooze until",
-            },
-            onPress: () => undefined,
-          }
-        : null,
-    [handleMenuAction, snoozePresetActions, swipeActions.secondary, thread.title],
-  );
-  const displayThreadTitle = thread.title;
-  const swipeAccessibilityHint =
-    secondaryAction === null
-      ? `Opens the chat. Swipe left to ${primaryAction.label.toLowerCase()}.`
-      : `Opens the chat. Swipe left for ${primaryAction.label.toLowerCase()} and snooze actions.`;
-
-  // The sidebar pane fills selected rows with the theme's message surface, so
-  // every piece of row text must use that surface's paired foreground.
-  const projectTitleText = props.projectTitle ?? props.project?.title ?? "";
-  const metaMutedClass = selected ? "text-user-bubble-foreground-muted" : "text-foreground-muted";
+  const { themeAppearance: colorScheme } = useAppearancePreferences();
   const identity = resolveThreadIdentity({
     thread,
     bots: environmentBots,
@@ -678,7 +280,129 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     providerDriver: props.providerDriver,
     providerName: providerBotName,
   });
+  // A one-bot chat can pin its bot to the Home favorites; groups and plain
+  // provider chats have no single bot to favorite.
+  const chatBot = identity.isGroup ? null : (identity.bots[0] ?? null);
+  const mutedBotKeys = useMutedBotKeys();
+  const setBotMuted = useSetBotNotificationsMuted();
+  const chatBotMuted =
+    chatBot !== null && mutedBotKeys.has(botNotificationKey(thread.environmentId, chatBot.id));
+  const favoriteKeys = useFavoriteBotKeys();
+  const setBotFavorite = useSetBotFavorite();
+  const botIsFavorite =
+    chatBot !== null && favoriteKeys.includes(favoriteBotKey(thread.environmentId, chatBot.id));
+  const status = resolveThreadListV2Status(thread);
+  const statusLabelClassName = STATUS_LABEL_CLASS_BY_STATUS[status];
+  const statusLabel = statusLabelText(status, t);
+  const timeLabel = props.timeLabel;
+  const unread = useThreadUnread(thread);
+  const canMarkUnread = !unread && threadActivityAt(thread) !== null;
+  // Archiving waits while a session starts or runs a reply.
+  const canArchive = thread.session?.status !== "starting" && thread.session?.status !== "running";
+
+  const handleDelete = useCallback(() => onDeleteThread(thread), [onDeleteThread, thread]);
+  const handleArchive = useCallback(() => onArchiveThread(thread), [onArchiveThread, thread]);
+
+  // Messages-style menu: read state, favorite, alerts, then Archive and Delete.
+  const menuActions = useMemo<MenuAction[]>(() => {
+    const readItems: MenuAction[] = unread
+      ? [{ id: "mark-read", title: t("Mark as Read"), image: "message" }]
+      : canMarkUnread
+        ? [{ id: "mark-unread", title: t("Mark as Unread"), image: "message.badge" }]
+        : [];
+    const favoriteItems: MenuAction[] =
+      chatBot === null
+        ? []
+        : botIsFavorite
+          ? [{ id: "unfavorite", title: t("Remove from Favorites"), image: "star.slash" }]
+          : [{ id: "favorite", title: t("Add to Favorites"), image: "star" }];
+    const alertItems: MenuAction[] =
+      chatBot === null
+        ? []
+        : chatBotMuted
+          ? [{ id: "show-alerts", title: t("Show Alerts"), image: "bell" }]
+          : [{ id: "hide-alerts", title: t("Hide Alerts"), image: "bell.slash" }];
+    return [
+      ...readItems,
+      ...favoriteItems,
+      ...alertItems,
+      {
+        id: "archive",
+        title: t("Archive"),
+        image: "archivebox",
+        ...(canArchive ? {} : { attributes: { disabled: true } }),
+      },
+      { id: "delete", title: t("Delete"), image: "trash", attributes: { destructive: true } },
+    ];
+  }, [botIsFavorite, canArchive, canMarkUnread, chatBot, chatBotMuted, t, unread]);
+  const handleMenuAction = useCallback(
+    ({ nativeEvent }: { readonly nativeEvent: { readonly event: string } }) => {
+      if (nativeEvent.event === "mark-read") markThreadRead(thread);
+      if (nativeEvent.event === "mark-unread") markThreadUnread(thread);
+      if (chatBot !== null && nativeEvent.event === "favorite") {
+        setBotFavorite(thread.environmentId, chatBot.id, true);
+      }
+      if (chatBot !== null && nativeEvent.event === "unfavorite") {
+        setBotFavorite(thread.environmentId, chatBot.id, false);
+      }
+      if (chatBot !== null && nativeEvent.event === "hide-alerts") {
+        setBotMuted(thread.environmentId, chatBot.id, true);
+      }
+      if (chatBot !== null && nativeEvent.event === "show-alerts") {
+        setBotMuted(thread.environmentId, chatBot.id, false);
+      }
+      if (nativeEvent.event === "archive") handleArchive();
+      if (nativeEvent.event === "delete") handleDelete();
+    },
+    [chatBot, handleArchive, handleDelete, setBotFavorite, setBotMuted, thread],
+  );
+  // Swipe left for Archive and Delete (a full swipe deletes, after asking);
+  // swipe right to flip the read state, as in Messages.
+  const archiveAction = useMemo(
+    () => ({
+      accessibilityLabel: t("Archive {title}", { title: thread.title }),
+      icon: "archivebox" as const,
+      label: t("Archive"),
+      onPress: handleArchive,
+    }),
+    [handleArchive, t, thread.title],
+  );
+  const readAction = useMemo(
+    () =>
+      unread
+        ? {
+            accessibilityLabel: t("Mark as Read"),
+            icon: "message" as const,
+            label: t("Read"),
+            onPress: () => markThreadRead(thread),
+          }
+        : canMarkUnread
+          ? {
+              accessibilityLabel: t("Mark as Unread"),
+              icon: "message.badge" as const,
+              label: t("Unread"),
+              onPress: () => markThreadUnread(thread),
+            }
+          : undefined,
+    [canMarkUnread, t, thread, unread],
+  );
+  const displayThreadTitle = thread.title;
+
+  // The sidebar pane fills selected rows with the theme's message surface, so
+  // every piece of row text must use that surface's paired foreground.
+  // A bot chat never names its project; only a plain project chat does.
+  const projectTitleText = isTeammateChat(thread)
+    ? ""
+    : (props.projectTitle ?? props.project?.title ?? "");
+  const metaMutedClass = selected ? "text-user-bubble-foreground-muted" : "text-foreground-muted";
   const botName = identity.title;
+  // Bot and group chats read as the teammate alone, as in a messenger; only a
+  // plain provider chat keeps its title, the one thing telling it apart.
+  const showsThreadTitle =
+    !identity.isGroup &&
+    identity.bots.length === 0 &&
+    displayThreadTitle !== botName &&
+    displayThreadTitle !== PLACEHOLDER_THREAD_TITLE;
   const botAvatar = identity.isGroup
     ? null
     : (identity.bots[0]?.avatar ?? seededBlobAvatar(identity.avatarSeed));
@@ -689,31 +413,56 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         ? "needs-you"
         : "idle";
   const online = status === "working" || status === "approval" || status === "input";
-  // Preview line: live state first, then where the work lives.
+  // Preview line: a failure or live state first, then the latest message,
+  // then where the work lives for chats that have no messages yet.
+  const latestPreview = thread.latestMessagePreview
+    ? messagePreviewLine(thread.latestMessagePreview.text)
+    : "";
+  // In a group, a reply preview names the bot that said it, as Messages does.
+  const groupSpeakerName =
+    identity.isGroup && thread.respondingBotId
+      ? identity.bots.find((bot) => bot.id === thread.respondingBotId)?.name
+      : undefined;
+  // A failed chat reads "Couldn't finish"; the raw error stays inside the chat.
   const previewText =
-    status === "failed" && thread.session?.lastError
-      ? thread.session.lastError
-      : [
-          statusLabel?.label ? `${statusLabel.label}…` : null,
-          projectTitleText || null,
-          props.environmentLabel,
-        ]
-          .filter(Boolean)
-          .join("  ·  ");
-  // Roster row, matching the web bot roster: blob avatar with presence dot,
-  // bot name, the chat title as a task chip, timestamp, and a preview line.
+    status === "failed"
+      ? t("Couldn't finish")
+      : statusLabel
+        ? `${statusLabel}…`
+        : latestPreview
+          ? thread.latestMessagePreview?.role === "user"
+            ? t("You: {text}", { text: latestPreview })
+            : groupSpeakerName
+              ? t("{name}: {text}", { name: groupSpeakerName, text: latestPreview })
+              : latestPreview
+          : [projectTitleText || null, props.environmentLabel].filter(Boolean).join("  ·  ");
+  // Roster row in the Grok messenger idiom: blob avatar with presence dot, the
+  // bot or group name, timestamp, and a preview line.
+  const unreadDotColor = colorScheme === "dark" ? UNREAD_DOT_DARK : UNREAD_DOT_LIGHT;
+  const avatarSize = sidebarPane ? 46 : 48;
   const cardContent = (
     <View className="flex-row items-center gap-3">
       <View>
+        {/* Messages-style unread dot in the gutter left of the avatar. */}
+        {unread ? (
+          <View
+            className="absolute size-2.5 rounded-full"
+            style={{
+              backgroundColor: unreadDotColor,
+              left: sidebarPane ? -11 : -15,
+              top: (avatarSize - 10) / 2,
+            }}
+          />
+        ) : null}
         {identity.isGroup ? (
           <GroupAvatarStack
             bots={identity.bots}
             seed={identity.avatarSeed}
-            size={46}
+            size={avatarSize}
             state={avatarState}
           />
         ) : (
-          <BotAvatarView avatar={botAvatar} size={46} state={avatarState} />
+          <BotAvatarView avatar={botAvatar} size={avatarSize} state={avatarState} />
         )}
         {online ? (
           <View className="absolute -bottom-0.5 -right-0.5 size-3.5 rounded-full border-2 border-screen bg-green-500" />
@@ -723,45 +472,44 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         <View className="flex-row items-center gap-2">
           <Text
             className={cn(
-              "shrink text-[17px] font-t3-bold leading-snug",
+              // The name wins over a plain chat's title chip; only very long names truncate.
+              "max-w-[70%] shrink-0 text-[17px] font-t3-bold leading-snug",
               selected ? "text-user-bubble-foreground" : "text-foreground",
             )}
             numberOfLines={1}
           >
             {botName}
           </Text>
-          {/* A title-derived identity already shows the title; skip the duplicate chip. */}
-          {displayThreadTitle !== botName ? (
-            <View className="min-w-0 shrink-[2] rounded-lg bg-subtle px-2 py-[3px]">
+          {showsThreadTitle ? (
+            <View className="min-w-0 shrink rounded-lg bg-subtle px-2 py-[3px]">
               <Text className={cn("text-[13px] font-t3-medium", metaMutedClass)} numberOfLines={1}>
                 {displayThreadTitle}
               </Text>
             </View>
           ) : null}
           <View className="flex-1" />
-          {pinnedRow ? (
-            <SymbolView name="pin" size={11} tintColor={pinTintColor} type="monochrome" />
-          ) : null}
           <Text
             className={cn(
               "text-[13px] tabular-nums",
               selected
                 ? "text-user-bubble-foreground-muted"
-                : (statusLabel?.className ?? "text-foreground-tertiary"),
+                : (statusLabelClassName ?? "text-foreground-tertiary"),
             )}
           >
-            {statusLabel?.label ?? timeLabel}
+            {statusLabel ?? timeLabel}
           </Text>
         </View>
         {previewText ? (
           <Text
             className={cn(
               "mt-0.5 text-[14px]",
-              status === "failed" && thread.session?.lastError
+              status === "failed"
                 ? selected
                   ? "text-user-bubble-foreground-muted"
                   : "text-red-600/80 dark:text-red-400/80"
-                : metaMutedClass,
+                : unread && !selected
+                  ? "font-t3-medium text-foreground"
+                  : metaMutedClass,
             )}
             numberOfLines={1}
           >
@@ -774,6 +522,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
               match={props.searchMatch}
               query={props.searchQuery ?? ""}
               selected={selected}
+              botName={botName}
             />
           </View>
         ) : null}
@@ -781,154 +530,80 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     </View>
   );
 
-  const rowContent = (close: () => void) =>
-    variant === "card" ? (
-      <Pressable
-        accessibilityHint={swipeAccessibilityHint}
-        accessibilityLabel={thread.title}
-        accessibilityRole="button"
-        accessibilityState={{ selected }}
-        onPress={() => {
-          close();
-          onSelectThread(thread);
-        }}
-        style={
-          sidebarPane
-            ? ({ pressed }) => ({
-                backgroundColor: selected
-                  ? selectedBackgroundColor
-                  : pressed
-                    ? pressedBackgroundColor
-                    : drawerColor,
-                borderRadius: SIDEBAR_V2_ROW_RADIUS,
-                paddingHorizontal: 12,
-                paddingVertical: 10,
-              })
-            : ({ pressed }) => ({ opacity: pressed ? 0.7 : 1 })
-        }
-      >
-        {sidebarPane ? (
-          cardContent
-        ) : (
-          /* Flat native list rows: no tonal containers — colored status
-             labels and text hierarchy carry state, an inset hairline
-             separates rows. The opaque screen background stays so swipe
-             actions reveal behind the row. */
-          <View className="bg-screen">
-            <View className="px-5 py-3">{cardContent}</View>
-          </View>
-        )}
-      </Pressable>
-    ) : (
-      <Pressable
-        accessibilityHint={swipeAccessibilityHint}
-        accessibilityLabel={thread.title}
-        accessibilityRole="button"
-        accessibilityState={{ selected }}
-        className={sidebarPane ? undefined : "bg-screen"}
-        onPress={() => {
-          close();
-          onSelectThread(thread);
-        }}
-        style={
-          sidebarPane
-            ? ({ pressed }) => ({
-                backgroundColor: selected
-                  ? selectedBackgroundColor
-                  : pressed
-                    ? pressedBackgroundColor
-                    : drawerColor,
-                borderRadius: SIDEBAR_V2_ROW_RADIUS,
-              })
-            : ({ pressed }) => ({ opacity: pressed ? 0.7 : 1 })
-        }
-      >
-        {/* Settled history recedes: muted title. */}
-        <View
-          className={cn(
-            "min-h-[44px] flex-row items-center gap-2.5 py-2",
-            sidebarPane ? "px-3" : "px-5",
-          )}
-        >
-          <View className="min-w-0 flex-1">
-            <Text
-              className={cn(
-                "text-base",
-                selected ? "text-user-bubble-foreground" : "text-foreground-muted",
-              )}
-              numberOfLines={1}
-            >
-              {displayThreadTitle}
-            </Text>
-            {props.searchMatch ? (
-              <ThreadSearchMatchExcerpt
-                match={props.searchMatch}
-                query={props.searchQuery ?? ""}
-                selected={selected}
-              />
-            ) : null}
-          </View>
-          <Text
-            className={cn(
-              "text-sm tabular-nums",
-              selected
-                ? "text-user-bubble-foreground-muted"
-                : snoozedRow
-                  ? "text-blue-600 dark:text-blue-400"
-                  : "text-foreground-tertiary",
-            )}
-            style={{ fontFamily: MONO_FONT }}
-          >
-            {snoozedRow && props.snoozeWakeLabelText !== undefined
-              ? props.snoozeWakeLabelText
-              : timeLabel}
-          </Text>
-        </View>
-      </Pressable>
-    );
+  // Read the row the way it looks: who, which chat, the latest line, and when.
+  const rowAccessibilityLabel = [
+    unread ? t("Unread") : null,
+    botName,
+    showsThreadTitle ? displayThreadTitle : null,
+    previewText,
+    statusLabel ?? timeLabel,
+  ]
+    .filter((part): part is string => typeof part === "string" && part.length > 0)
+    .join(", ");
 
   return (
-    <>
-      <ThreadSwipeable
-        backgroundColor={sidebarPane ? drawerColor : screenColor}
-        compactActions={variant === "slim"}
-        containerStyle={
-          sidebarPane ? { borderRadius: SIDEBAR_V2_ROW_RADIUS, overflow: "hidden" } : undefined
-        }
-        enableTrackpadSwipe
-        // Full swipe commits the advertised lifecycle action (Settle /
-        // Un-settle), never the secondary snooze action.
-        fullSwipeAction="primary"
-        fullSwipeWidth={props.fullSwipeWidth ?? windowWidth - 32}
-        onDelete={handleDelete}
-        onSwipeableClose={props.onSwipeableClose}
-        onSwipeableWillOpen={props.onSwipeableWillOpen}
-        primaryAction={primaryAction}
-        secondaryAction={secondaryAction}
-        resetKey={`${thread.environmentId}:${thread.id}`}
-        simultaneousWithExternalGesture={props.simultaneousSwipeGesture}
-        threadTitle={thread.title}
-      >
-        {(close) => (
-          <ControlPillMenu
-            actions={
-              snoozedRow
-                ? snoozedMenuActions
-                : !props.settlementSupported
-                  ? legacyMenuActions
-                  : canUnsettle
-                    ? slimMenuActions
-                    : swipeActions.secondary === "snooze"
-                      ? snoozableCardMenuActions
-                      : cardMenuActions
+    <ThreadSwipeable
+      backgroundColor={sidebarPane ? drawerColor : screenColor}
+      containerStyle={
+        sidebarPane ? { borderRadius: SIDEBAR_V2_ROW_RADIUS, overflow: "hidden" } : undefined
+      }
+      enableTrackpadSwipe
+      fullSwipeWidth={props.fullSwipeWidth ?? windowWidth - 32}
+      {...(readAction ? { leadingAction: readAction } : {})}
+      onDelete={handleDelete}
+      onSwipeableClose={props.onSwipeableClose}
+      onSwipeableWillOpen={props.onSwipeableWillOpen}
+      primaryAction={archiveAction}
+      resetKey={`${thread.environmentId}:${thread.id}`}
+      simultaneousWithExternalGesture={props.simultaneousSwipeGesture}
+      threadTitle={thread.title}
+    >
+      {(close) => (
+        <ControlPillMenu
+          actions={menuActions}
+          onPressAction={handleMenuAction}
+          shouldOpenOnLongPress
+        >
+          <Pressable
+            accessibilityHint={t(
+              "Opens the chat. Swipe left to archive or delete it, or right to mark it read or unread.",
+            )}
+            accessibilityLabel={rowAccessibilityLabel}
+            accessibilityRole="button"
+            accessibilityState={{ selected }}
+            onPressIn={() => prefetchThreadDetail(thread)}
+            onPress={() => {
+              close();
+              onSelectThread(thread);
+            }}
+            style={
+              sidebarPane
+                ? ({ pressed }) => ({
+                    backgroundColor: selected
+                      ? selectedBackgroundColor
+                      : pressed
+                        ? pressedBackgroundColor
+                        : drawerColor,
+                    borderRadius: SIDEBAR_V2_ROW_RADIUS,
+                    paddingHorizontal: 12,
+                    paddingVertical: 10,
+                  })
+                : ({ pressed }) => ({ opacity: pressed ? 0.7 : 1 })
             }
-            onPressAction={handleMenuAction}
-            shouldOpenOnLongPress
           >
-            {rowContent(close)}
-          </ControlPillMenu>
-        )}
-      </ThreadSwipeable>
-    </>
+            {sidebarPane ? (
+              cardContent
+            ) : (
+              /* Flat native list rows: no tonal containers — colored status
+                 labels and text hierarchy carry state. The opaque screen
+                 background stays so swipe actions reveal behind the row. */
+              <View className="bg-screen">
+                <View className="px-5 py-3">{cardContent}</View>
+              </View>
+            )}
+          </Pressable>
+        </ControlPillMenu>
+      )}
+    </ThreadSwipeable>
   );
 });

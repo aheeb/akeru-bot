@@ -8,12 +8,20 @@ import {
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
+/**
+ * What a pending approval is about. `tool` is any other tool call, such as
+ * sending a message or changing a connected app; clients title it by `action`.
+ */
+export type PendingApprovalKind = ProviderRequestKind | "tool";
+
 export interface PendingApproval {
   readonly requestId: ApprovalRequestId;
-  readonly requestKind: ProviderRequestKind;
+  readonly requestKind: PendingApprovalKind;
   readonly createdAt: string;
   readonly detail?: string;
   readonly appName?: string;
+  /** The protected action the server classified, such as `send` or `delete`. */
+  readonly action?: string;
   readonly options?: ReadonlyArray<ProviderApprovalOption>;
   readonly toolName?: string;
   readonly args?: unknown;
@@ -29,13 +37,17 @@ const isRequestId = Schema.is(ApprovalRequestId);
 const isProviderRequestKind = Schema.is(ProviderRequestKind);
 const isProviderApprovalOption = Schema.is(ProviderApprovalOption);
 
-/** Older activities use native request types instead of a request kind. */
-export function requestKindFromRequestType(requestType: unknown): ProviderRequestKind | null {
+/**
+ * Older activities use native request types instead of a request kind. A
+ * dynamic tool call is never a command: it is an app, a message, or a setting.
+ */
+export function requestKindFromRequestType(requestType: unknown): PendingApprovalKind | null {
   switch (requestType) {
     case "command_execution_approval":
     case "exec_command_approval":
-    case "dynamic_tool_call":
       return "command";
+    case "dynamic_tool_call":
+      return "tool";
     case "file_read_approval":
       return "file-read";
     case "file_change_approval":
@@ -161,12 +173,13 @@ export function derivePendingRequests(activities: ReadonlyArray<OrchestrationThr
       const args = payload.args ?? toolArgsByCallId.get(requestId);
       approvals.set(requestId, {
         requestId,
-        requestKind: requestKind ?? "command",
+        requestKind: requestKind ?? "tool",
         createdAt: activity.createdAt,
         ...(typeof payload.detail === "string" && payload.detail ? { detail: payload.detail } : {}),
         ...(typeof payload.appName === "string" && payload.appName
           ? { appName: payload.appName }
           : {}),
+        ...(typeof payload.action === "string" && payload.action ? { action: payload.action } : {}),
         ...(typeof payload.toolName === "string" && payload.toolName
           ? { toolName: payload.toolName }
           : {}),

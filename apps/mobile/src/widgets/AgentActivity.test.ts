@@ -34,9 +34,7 @@ function makeRow(overrides: Partial<AgentActivityRowProps>): AgentActivityRowPro
   return {
     environmentId: "env-1",
     threadId: "thread-1",
-    projectTitle: "Project",
     threadTitle: "Thread",
-    modelTitle: "gpt-5.4",
     phase: "running",
     status: "Working",
     updatedAt: "2026-05-25T13:07:00.000Z",

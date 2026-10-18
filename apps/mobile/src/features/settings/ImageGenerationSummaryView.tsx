@@ -23,7 +23,7 @@ import { SettingsSection } from "./components/SettingsSection";
 
 const HEALTH_TEXT_CLASS = {
   success: "text-success",
-  error: "text-danger",
+  error: "text-danger-foreground",
   warning: "text-warning",
   secondary: "text-foreground-muted",
 } as const;
@@ -60,7 +60,7 @@ export function ImageGenerationSummaryView({
       <SettingsSection title="Image generation" card>
         {loadFailed ? (
           <View className="items-start gap-3 p-4">
-            <Text className="text-sm text-danger">
+            <Text className="text-sm text-danger-foreground">
               Could not load image providers: {query.error}
             </Text>
             <Pressable
@@ -113,7 +113,7 @@ export function ImageGenerationSummaryView({
                     {imageProviderHealthTestLabel(status, ago)}
                   </Text>
                   {status.lastFailure ? (
-                    <Text className="text-sm text-danger">
+                    <Text className="text-sm text-danger-foreground">
                       Last failure {ago(status.lastFailure.at)}: {status.lastFailure.message}
                     </Text>
                   ) : null}

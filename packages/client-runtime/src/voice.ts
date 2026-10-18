@@ -1,4 +1,11 @@
-import type { OrchestrationLatestTurn, OrchestrationMessage } from "@akeru/contracts";
+import type {
+  OrchestrationLatestTurn,
+  OrchestrationMessage,
+  VoiceSynthesizeInput,
+  VoiceTranscribeInput,
+} from "@akeru/contracts";
+
+import { squashAtomCommandFailure, type AtomCommandResult } from "./state/runtime.ts";
 
 export interface VoiceAudio {
   readonly audioBase64: string;
@@ -360,4 +367,92 @@ export function handleVoiceChannelMessage(
   if (type === "error") {
     handlers.sessionFailed("The voice session failed. Start a new call to continue.");
   }
+}
+
+export interface ComposedVoiceTurnState {
+  readonly latestTurn: OrchestrationLatestTurn | null;
+  readonly messages: ReadonlyArray<OrchestrationMessage>;
+}
+
+/**
+ * Client and RPC seams for one composed call. With `callId`, every request is bound to the
+ * environment's call; without it, requests use the standalone transcription and speech path.
+ */
+export interface ComposedVoiceCallDependencies {
+  readonly callId?: string;
+  readonly capture: ComposedVoiceAdapters["capture"];
+  readonly play: ComposedVoiceAdapters["play"];
+  readonly transcribe: (
+    input: VoiceTranscribeInput,
+  ) => Promise<AtomCommandResult<{ readonly text: string }, unknown>>;
+  readonly synthesize: (
+    input: VoiceSynthesizeInput,
+  ) => Promise<AtomCommandResult<VoiceAudio, unknown>>;
+  readonly cancel: (operationId: string) => Promise<unknown>;
+  /** Starts a chat turn and returns its user message id, or null when the chat refused it. */
+  readonly sendMessage: (text: string) => Promise<string | null>;
+  readonly readTurn: () => ComposedVoiceTurnState;
+  readonly subscribeTurn: (changed: () => void) => () => void;
+  readonly newOperationId: () => string;
+}
+
+function commandValue<A>(result: AtomCommandResult<A, unknown>, fallback: string): A {
+  if (result._tag === "Success") return result.value;
+  const error = squashAtomCommandFailure(result);
+  throw error instanceof Error ? error : new Error(fallback);
+}
+
+/** Adapts the environment's voice RPCs and the bot's chat turn to the shared composed loop. */
+export function composedVoiceAdapters(deps: ComposedVoiceCallDependencies): ComposedVoiceAdapters {
+  const call = deps.callId === undefined ? {} : { callId: deps.callId };
+  return {
+    capture: deps.capture,
+    play: deps.play,
+    transcribe: (audio, signal) =>
+      runVoiceOperation(
+        signal,
+        async (operationId) =>
+          commandValue(
+            await deps.transcribe({
+              operationId,
+              ...call,
+              audioBase64: audio.audioBase64,
+              mimeType: audio.mimeType,
+            }),
+            "Could not transcribe what you said.",
+          ).text,
+        deps.cancel,
+        deps.newOperationId(),
+      ),
+    synthesize: (text, signal) =>
+      runVoiceOperation(
+        signal,
+        async (operationId) =>
+          commandValue(
+            await deps.synthesize({ operationId, ...call, text }),
+            "Could not speak the reply.",
+          ),
+        deps.cancel,
+        deps.newOperationId(),
+      ),
+    sendAndWait: async (text, signal) => {
+      const messageId = await deps.sendMessage(text);
+      signal.throwIfAborted();
+      if (messageId === null) {
+        throw new Error("The chat did not accept the message. Continue in chat.");
+      }
+      let observedTurnId: OrchestrationLatestTurn["turnId"] | null = null;
+      return waitForVoiceReply(
+        signal,
+        () => {
+          const turn = deps.readTurn();
+          if (turn.latestTurn?.requestMessageId === messageId) {
+            observedTurnId = turn.latestTurn.turnId;
+          }
+          return correlatedVoiceReply(messageId, turn.latestTurn, turn.messages, observedTurnId);
+        },
+        deps.subscribeTurn,
+      );
+    },
+  };
 }

@@ -10,9 +10,13 @@ const INLINE_ATTACHMENT_PREFIX = "\uFFFC\u00A0";
 const SKILL_ICON_PLACEHOLDER = "\uFFFC";
 const PARAGRAPH_STYLE_ENCODING_OFFSET = 1000;
 
+/**
+ * A run's identity is its styling, not its text, so a streamed append updates
+ * the trailing run in place. Style stays in the key because the native view
+ * rebuilds attributes only on layout, and a style-only change must remount.
+ */
 function runKeySignature(run: NativeMarkdownTextRun): string {
   return [
-    run.text,
     run.bold,
     run.italic,
     run.strikethrough,

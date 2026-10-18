@@ -4,8 +4,8 @@ import { useI18n } from "../../i18n";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 
 /**
- * Required project picker for channel attach and repair. Channel turns run in the chosen project,
- * so callers keep their action disabled while `value` is null.
+ * Required project picker for channel attach and repair, shown to users as a folder. Channel
+ * turns run in the chosen project, so callers keep their action disabled while `value` is null.
  */
 export function ChannelProjectSelect({
   projects,
@@ -26,14 +26,14 @@ export function ChannelProjectSelect({
   if (projects.length === 0) {
     return (
       <p role="status" className="text-xs text-muted-foreground">
-        {t("Add a project before connecting a channel.")}
+        {t("Finish setting up Akeru Bot on your computer before connecting a channel.")}
       </p>
     );
   }
   const selected = projects.find((project) => project.id === value);
   return (
     <div className="flex w-full min-w-0 flex-col gap-1 sm:w-auto">
-      <span className="text-xs font-medium text-muted-foreground">{t("Project")}</span>
+      <span className="text-xs font-medium text-muted-foreground">{t("Folder")}</span>
       <Select
         value={selected?.id ?? null}
         onValueChange={(next) => {
@@ -47,7 +47,7 @@ export function ChannelProjectSelect({
           disabled={disabled}
           {...(size ? { size } : {})}
         >
-          <SelectValue>{selected?.title ?? t("Choose a project")}</SelectValue>
+          <SelectValue>{selected?.title ?? t("Choose a folder")}</SelectValue>
         </SelectTrigger>
         <SelectPopup>
           {projects.map((project) => (

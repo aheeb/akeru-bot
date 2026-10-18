@@ -8,20 +8,14 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useNavigation } from "@react-navigation/native";
 
 import { AndroidScreenHeader } from "../../components/AndroidScreenHeader";
+import { useMobileI18n } from "../../lib/i18n";
 import { AppText as Text } from "../../components/AppText";
 import { NativeStackScreenOptions } from "../../native/StackHeader";
 import { environmentBotsAtom } from "../../state/bots";
 import { useUsage, type EnvironmentUsageStatus } from "../../state/usage";
 import { SettingsRow } from "../settings/components/SettingsRow";
 import { SettingsSection } from "../settings/components/SettingsSection";
-
-const PLAN_LABELS = {
-  "openai-codex": "ChatGPT",
-  anthropic: "Claude",
-  xai: "Grok",
-  "kimi-for-coding": "Kimi For Coding",
-  "opencode-go": "OpenCode Go",
-} as const;
+import { formatReset, planTitle, remainingPercent } from "./usagePlanPresentation";
 
 export function UsageRouteScreen() {
   const navigation = useNavigation();
@@ -89,10 +83,7 @@ export function UsageRouteScreen() {
 }
 
 function PlanCard(props: { readonly limits: UsageProviderPlanLimits }) {
-  const title =
-    props.limits.plan === null
-      ? PLAN_LABELS[props.limits.provider]
-      : `${PLAN_LABELS[props.limits.provider]} · ${props.limits.plan}`;
+  const title = planTitle(props.limits);
 
   return (
     <SettingsSection title={title} card>
@@ -112,7 +103,8 @@ function PlanCard(props: { readonly limits: UsageProviderPlanLimits }) {
 }
 
 function PlanWindowRow(props: { readonly window: UsagePlanWindow; readonly first: boolean }) {
-  const remaining = Math.min(100, Math.max(0, 100 - props.window.usedPercent));
+  const { t } = useMobileI18n();
+  const remaining = remainingPercent(props.window.usedPercent);
   return (
     <View className={props.first ? "gap-2 p-4" : "gap-2 border-t border-border-subtle p-4"}>
       <View className="flex-row items-baseline justify-between gap-3">
@@ -122,18 +114,9 @@ function PlanWindowRow(props: { readonly window: UsagePlanWindow; readonly first
       <View className="h-1.5 overflow-hidden rounded-full bg-subtle">
         <View className="h-full bg-foreground" style={{ width: `${remaining}%` }} />
       </View>
-      <Text className="text-sm text-foreground-muted">{formatReset(props.window.resetsAt)}</Text>
+      <Text className="text-sm text-foreground-muted">{formatReset(props.window.resetsAt, t)}</Text>
     </View>
   );
-}
-
-function formatReset(resetsAt: string | null): string {
-  if (resetsAt === null) return "Reset time unknown";
-  const deltaMs = Date.parse(resetsAt) - Date.now();
-  if (Number.isNaN(deltaMs) || deltaMs <= 0) return "Resets soon";
-  const hours = Math.round(deltaMs / (60 * 60 * 1000));
-  if (hours < 48) return `Resets in ${hours}h`;
-  return `Resets in ${Math.round(hours / 24)}d`;
 }
 
 function UsageCoverageNotice(props: {

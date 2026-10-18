@@ -12,7 +12,11 @@ import { SymbolView, type AppSymbolName } from "../../components/AppSymbol";
 import { AppText as Text } from "../../components/AppText";
 import { GlassSurface } from "../../components/GlassSurface";
 import { PierreEntryIcon } from "../../components/PierreEntryIcon";
+import { useMobileI18n } from "../../lib/i18n";
 import { useThemeColor } from "../../lib/useThemeColor";
+
+type Translate = ReturnType<typeof useMobileI18n>["t"];
+
 export type ComposerCommandItem =
   | {
       readonly id: string;
@@ -100,6 +104,8 @@ const SKILL_SOURCE_SYMBOL_BY_KIND: Record<ProviderSkillSourceKind, AppSymbolName
 function itemIcon(item: ComposerCommandItem): AppSymbolName | null {
   switch (item.type) {
     case "slash-command":
+      // The app's own commands (only /model) change chat settings.
+      return "slider.horizontal.3";
     case "provider-slash-command":
       return "terminal";
     case "skill":
@@ -118,32 +124,37 @@ function itemIcon(item: ComposerCommandItem): AppSymbolName | null {
 function groupLabel(
   triggerKind: ComposerTriggerKind | null,
   items: ReadonlyArray<ComposerCommandItem>,
+  t: Translate,
 ): string | null {
   switch (triggerKind) {
     case "slash-command":
-      return "Commands";
+      return t("Commands");
     case "skill":
-      return "Skills";
+      return t("Skills");
     case "path":
-      return items.some((item) => item.type !== "path") ? "Mentions" : "Files";
+      return items.some((item) => item.type !== "path") ? t("Mentions") : t("Files");
     default:
       return null;
   }
 }
 
-function emptyText(triggerKind: ComposerTriggerKind | null, isLoading: boolean): string {
+function emptyText(
+  triggerKind: ComposerTriggerKind | null,
+  isLoading: boolean,
+  t: Translate,
+): string {
   if (isLoading) {
-    return triggerKind === "path" ? "Searching…" : "Loading…";
+    return triggerKind === "path" ? t("Searching…") : t("Loading…");
   }
   switch (triggerKind) {
     case "path":
-      return "No matching chats, files, or folders.";
+      return t("No matching chats, files, or folders.");
     case "skill":
-      return "No skills found.";
+      return t("No skills found.");
     case "slash-command":
-      return "No matching commands.";
+      return t("No matching commands.");
     default:
-      return "No results.";
+      return t("No results.");
   }
 }
 
@@ -214,7 +225,8 @@ const CommandRow = memo(function CommandRow(props: {
 export const ComposerCommandPopover = memo(function ComposerCommandPopover(
   props: ComposerCommandPopoverProps,
 ) {
-  const label = groupLabel(props.triggerKind, props.items);
+  const { t } = useMobileI18n();
+  const label = groupLabel(props.triggerKind, props.items, t);
 
   return (
     <PopoverSurface>
@@ -244,7 +256,7 @@ export const ComposerCommandPopover = memo(function ComposerCommandPopover(
       ) : (
         <View className="px-3.5 py-2.5">
           <Text className="text-xs text-foreground-tertiary">
-            {props.emptyText ?? emptyText(props.triggerKind, props.isLoading)}
+            {props.emptyText ?? emptyText(props.triggerKind, props.isLoading, t)}
           </Text>
         </View>
       )}

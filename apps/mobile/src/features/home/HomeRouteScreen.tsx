@@ -1,12 +1,21 @@
 import { useMobileI18n } from "../../lib/i18n";
 import * as Arr from "effect/Array";
 import * as Order from "effect/Order";
+import type { EnvironmentId } from "@akeru/contracts";
+import { useAtomValue } from "@effect/atom-react";
 import { useNavigation } from "@react-navigation/native";
-import { useEffect, useMemo, useState } from "react";
-import { Platform } from "react-native";
+import { useMemo, useState } from "react";
+import { Alert, Platform } from "react-native";
 
 import { NativeHeaderToolbar, NativeStackScreenOptions } from "../../native/StackHeader";
 import { useProjects, useThreadShells } from "../../state/entities";
+import { environmentBotsAtom } from "../../state/bots";
+import {
+  type CreateChatResult,
+  useCreateBot,
+  useCreateGroup,
+  useStartBotChat,
+} from "../../state/use-create-bot";
 import { usePendingNewTasks } from "../../state/use-pending-new-tasks";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { environmentShell } from "../../state/shell";
@@ -16,14 +25,17 @@ import { useAdaptiveWorkspaceLayout } from "../layout/AdaptiveWorkspaceLayout";
 import { WorkspaceEmptyDetail } from "../layout/WorkspaceEmptyDetail";
 import { WorkspaceSidebarToolbar } from "../layout/workspace-sidebar-toolbar";
 import { useConnectionController } from "../connection/useConnectionController";
-import { checkForAppUpdateOnLaunch, startAppUpdateForegroundRecheck } from "../updates/app-updates";
 import { HomeScreen } from "./HomeScreen";
+import { NATIVE_NEW_BOT, NewBotSheet } from "./NewBotSheet";
+import { NATIVE_NEW_GROUP, NewGroupSheet } from "./NewGroupSheet";
 import { HomeHeader } from "./HomeHeader";
+import type { FavoriteBotHero } from "./favorite-bots";
 import { environmentsToRetry } from "./home-empty-state";
 import { useHomeListOptions } from "./home-list-options";
-import { buildHomeProjectScopes } from "./homeThreadList";
 import { usePendingTaskListActions } from "./usePendingTaskListActions";
+import { useOpenProjectChat } from "./useOpenProjectChat";
 import { useThreadListActions } from "./useThreadListActions";
+import { pressHaptic } from "../../components/PressableScale";
 
 /* ─── Route screen ───────────────────────────────────────────────────── */
 
@@ -38,23 +50,7 @@ export function HomeRouteScreen() {
   const [searchQuery, setSearchQuery] = useState("");
   const { retryEnvironment } = useConnectionController();
 
-  useEffect(() => {
-    void checkForAppUpdateOnLaunch();
-    startAppUpdateForegroundRecheck();
-  }, []);
-
-  const {
-    archiveThread,
-    confirmDeleteThread,
-    settleThread,
-    snoozeThread,
-    unsnoozeThread,
-    pinThread,
-    unpinThread,
-    movePinnedThread,
-    regenerateThreadTitle,
-    unsettleThread,
-  } = useThreadListActions();
+  const { archiveThread, confirmDeleteThread } = useThreadListActions();
   const pendingTasks = usePendingNewTasks();
   const { openPendingTask, confirmDeletePendingTask } = usePendingTaskListActions();
   const environments = useMemo(() => {
@@ -80,30 +76,155 @@ export function HomeRouteScreen() {
   const { options: listOptions, setSelectedEnvironmentId } =
     useHomeListOptions(availableEnvironmentIds);
   const selectedEnvironmentId = listOptions.selectedEnvironmentId;
-  const [selectedProjectKey, setSelectedProjectKey] = useState<string | null>(null);
-  const projectFilterOptions = useMemo(
-    () =>
-      buildHomeProjectScopes({
-        projects,
-        environmentId: selectedEnvironmentId,
-        projectGroupingMode: listOptions.projectGroupingMode,
-      }).map((scope) => ({
-        key: scope.key,
-        label: scope.title,
-      })),
-    [listOptions.projectGroupingMode, projects, selectedEnvironmentId],
-  );
-  useEffect(() => {
-    if (
-      selectedProjectKey !== null &&
-      !projectFilterOptions.some((project) => project.key === selectedProjectKey)
-    ) {
-      setSelectedProjectKey(null);
+  const createBot = useCreateBot();
+  const openProjectChat = useOpenProjectChat();
+  // iPhone starts chats bot-first; Android keeps the project flow.
+  const startChat = () =>
+    Platform.OS === "ios" ? navigation.navigate("MessageBotSheet", {}) : openProjectChat();
+  const createGroup = useCreateGroup();
+  const startBotChat = useStartBotChat();
+  /** A favorite opens its latest chat; one without a chat yet gets a fresh one. */
+  const openFavoriteBot = (hero: FavoriteBotHero): void => {
+    pressHaptic("light");
+    if (hero.chat) {
+      navigation.navigate("Thread", { environmentId: hero.environmentId, threadId: hero.chat.id });
+      return;
     }
-  }, [projectFilterOptions, selectedProjectKey]);
-
+    void startBotChat({
+      environmentId: hero.environmentId,
+      owner: { botId: hero.bot.id },
+      runtimeMode: hero.bot.runtimeMode,
+    }).then((result) => {
+      if (result.ok) {
+        navigation.navigate("Thread", {
+          environmentId: result.environmentId,
+          threadId: result.threadId,
+        });
+        return;
+      }
+      Alert.alert(
+        t("Could not open chat"),
+        result.reason === "no-project"
+          ? t("Finish setting up Akeru Bot on your computer first.")
+          : result.reason === "no-model"
+            ? t("Connect a model provider in Settings first.")
+            : t("Check the connection and try again."),
+      );
+    });
+  };
+  const [newGroupOpen, setNewGroupOpen] = useState(false);
+  const newChatEnvironmentId = () =>
+    selectedEnvironmentId ??
+    workspaceEnvironments.find((entry) => entry.connectionState === "connected")?.environmentId;
+  const groupBots = useAtomValue(
+    environmentBotsAtom(newChatEnvironmentId() ?? ("" as EnvironmentId)),
+  );
+  const groupCandidates = useMemo(
+    () => groupBots.filter((bot) => bot.archivedAt === null),
+    [groupBots],
+  );
+  /** Opens a new bot's or group's chat, or explains why it could not open. */
+  const openCreatedChat = (result: CreateChatResult, failureTitle: string): void => {
+    if (result.ok) {
+      navigation.navigate("Thread", {
+        environmentId: result.environmentId,
+        threadId: result.threadId,
+      });
+      return;
+    }
+    if (result.reason === "chat") {
+      // The bot or group already exists; retrying opens only its chat, so nothing is duplicated.
+      Alert.alert(
+        t("Created, but its chat didn't open"),
+        t("Check the connection and try again."),
+        [
+          { text: t("Cancel"), style: "cancel" },
+          {
+            text: t("Try again"),
+            isPreferred: true,
+            onPress: () => void result.retry().then((next) => openCreatedChat(next, failureTitle)),
+          },
+        ],
+      );
+      return;
+    }
+    Alert.alert(
+      failureTitle,
+      result.reason === "no-project"
+        ? t("Finish setting up Akeru Bot on your computer first.")
+        : result.reason === "no-model"
+          ? t("Connect a model provider in Settings first.")
+          : undefined,
+    );
+  };
+  // Grok-style setup: name the bot here, then tell it its job in the chat that opens.
+  const [newBotOpen, setNewBotOpen] = useState(false);
+  const promptNewBot = () => {
+    const environmentId = newChatEnvironmentId();
+    if (!environmentId) {
+      Alert.alert(t("Connect to your computer first"));
+      return;
+    }
+    if (NATIVE_NEW_BOT) {
+      setNewBotOpen(true);
+      return;
+    }
+    Alert.prompt(
+      t("New bot"),
+      t("Name your bot. You can tell it its job in the chat that opens."),
+      [
+        { text: t("Cancel"), style: "cancel" },
+        {
+          text: t("Create"),
+          isPreferred: true,
+          onPress: (value?: string) => {
+            const name = value?.trim() ?? "";
+            if (name.length === 0) return;
+            void createBot({ environmentId, name }).then((result) =>
+              openCreatedChat(result, t("Could not create bot")),
+            );
+          },
+        },
+      ],
+      "plain-text",
+    );
+  };
   // In split layouts the persistent sidebar IS the thread list — Home becomes
   // an empty detail pane so selecting a thread never transitions layouts.
+  // Shared by the phone and iPad layouts.
+  const newBotSheet = (
+    <NewBotSheet
+      visible={newBotOpen}
+      onClose={() => setNewBotOpen(false)}
+      onCreate={async ({ name, avatar }) => {
+        const environmentId = newChatEnvironmentId();
+        if (!environmentId) return;
+        const result = await createBot({ environmentId, name, avatar });
+        if (result.ok || result.reason === "chat") setNewBotOpen(false);
+        openCreatedChat(result, t("Could not create bot"));
+      }}
+    />
+  );
+  const newGroupSheet = (
+    <NewGroupSheet
+      visible={newGroupOpen}
+      bots={groupCandidates}
+      onClose={() => setNewGroupOpen(false)}
+      onCreate={async ({ name, botIds }) => {
+        const environmentId = newChatEnvironmentId();
+        if (!environmentId) return;
+        const result = await createGroup({
+          environmentId,
+          name,
+          botIds,
+          leadRuntimeMode: groupCandidates.find((bot) => bot.id === botIds[0])?.runtimeMode,
+        });
+        if (result.ok || result.reason === "chat") setNewGroupOpen(false);
+        openCreatedChat(result, t("Could not create group"));
+      }}
+    />
+  );
+
   if (layout.usesSplitView) {
     return (
       <>
@@ -116,16 +237,42 @@ export function HomeRouteScreen() {
         />
         <WorkspaceSidebarToolbar
           afterSidebarButton={
-            <NativeHeaderToolbar.Button
-              accessibilityLabel={t("New chat")}
-              icon="square.and.pencil"
-              onPress={() => navigation.navigate("NewTaskSheet", { screen: "NewTask" })}
-            />
+            Platform.OS === "ios" ? (
+              // The same choices as the phone's "+".
+              <NativeHeaderToolbar.Menu accessibilityLabel={t("New chat")} icon="square.and.pencil">
+                <NativeHeaderToolbar.MenuAction
+                  icon="bubble.left.and.text.bubble.right"
+                  onPress={() => navigation.navigate("MessageBotSheet", {})}
+                >
+                  {t("Message a bot…")}
+                </NativeHeaderToolbar.MenuAction>
+                <NativeHeaderToolbar.MenuAction
+                  icon="person.crop.circle.badge.plus"
+                  onPress={promptNewBot}
+                >
+                  {t("New bot")}
+                </NativeHeaderToolbar.MenuAction>
+                {NATIVE_NEW_GROUP ? (
+                  <NativeHeaderToolbar.MenuAction
+                    icon="person.3"
+                    onPress={() => setNewGroupOpen(true)}
+                  >
+                    {t("New group")}
+                  </NativeHeaderToolbar.MenuAction>
+                ) : null}
+              </NativeHeaderToolbar.Menu>
+            ) : (
+              <NativeHeaderToolbar.Button
+                accessibilityLabel={t("New chat")}
+                icon="square.and.pencil"
+                onPress={() => openProjectChat()}
+              />
+            )
           }
         />
-        <WorkspaceEmptyDetail
-          onStartNewTask={() => navigation.navigate("NewTaskSheet", { screen: "NewTask" })}
-        />
+        <WorkspaceEmptyDetail onStartNewTask={startChat} />
+        {newGroupSheet}
+        {newBotSheet}
       </>
     );
   }
@@ -137,12 +284,9 @@ export function HomeRouteScreen() {
             returns in split view. */}
         <HomeHeader
           environments={environments}
-          projects={projectFilterOptions}
           searchQuery={searchQuery}
           selectedEnvironmentId={selectedEnvironmentId}
-          selectedProjectKey={selectedProjectKey}
           onEnvironmentChange={setSelectedEnvironmentId}
-          onProjectChange={setSelectedProjectKey}
           onSearchQueryChange={setSearchQuery}
           onOpenEnvironments={() =>
             navigation.navigate("SettingsSheet", {
@@ -165,8 +309,17 @@ export function HomeRouteScreen() {
               },
             })
           }
-          onStartNewTask={() => navigation.navigate("NewTaskSheet", { screen: "NewTask" })}
+          onStartNewTask={() => openProjectChat()}
+          {...(Platform.OS === "ios"
+            ? {
+                onCreateBot: promptNewBot,
+                onMessageBot: () => navigation.navigate("MessageBotSheet", {}),
+              }
+            : {})}
+          {...(NATIVE_NEW_GROUP ? { onCreateGroup: () => setNewGroupOpen(true) } : {})}
         />
+        {newGroupSheet}
+        {newBotSheet}
 
         <HomeScreen
           catalogState={catalogState}
@@ -187,16 +340,7 @@ export function HomeRouteScreen() {
           }}
           onArchiveThread={archiveThread}
           onDeleteThread={confirmDeleteThread}
-          onSettleThread={settleThread}
-          onSnoozeThread={snoozeThread}
-          onUnsnoozeThread={unsnoozeThread}
-          onUnsettleThread={unsettleThread}
-          onPinThread={pinThread}
-          onUnpinThread={unpinThread}
-          onMovePinnedThread={movePinnedThread}
-          onRegenerateThreadTitle={regenerateThreadTitle}
           onEnvironmentChange={setSelectedEnvironmentId}
-          onProjectChange={setSelectedProjectKey}
           onOpenSettings={() =>
             navigation.navigate("SettingsSheet", {
               screen: "SettingsContent",
@@ -208,23 +352,21 @@ export function HomeRouteScreen() {
           }
           onSearchQueryChange={setSearchQuery}
           onSelectThread={(thread) => {
-            // Settled threads are live shells: opening one is plain
-            // navigation, and sending a message un-settles server-side.
+            pressHaptic("light");
             navigation.navigate("Thread", {
               environmentId: thread.environmentId,
               threadId: thread.id,
             });
           }}
+          onOpenFavoriteBot={openFavoriteBot}
           onSelectPendingTask={openPendingTask}
           onDeletePendingTask={confirmDeletePendingTask}
-          onStartNewTask={() => navigation.navigate("NewTaskSheet", { screen: "NewTask" })}
+          onStartNewTask={startChat}
           pendingTasks={pendingTasks}
-          projectGroupingMode={listOptions.projectGroupingMode}
           projects={projects}
           savedConnectionsById={savedConnectionsById}
           searchQuery={searchQuery}
           selectedEnvironmentId={selectedEnvironmentId}
-          selectedProjectKey={selectedProjectKey}
           threads={threads}
         />
       </>

@@ -5,6 +5,7 @@ import {
 } from "../composerModelPickerRegistry";
 import { activeChatPaletteActions, registerChatPaletteActions } from "../chatActionsRegistry";
 import {
+  buildBotCommandPaletteItems,
   buildChatCommandPaletteItems,
   buildChatSearchCommandPaletteItems,
   buildEnvironmentOwnerNames,
@@ -198,6 +199,45 @@ describe("buildEnvironmentOwnerNames", () => {
   });
 });
 
+describe("chat palette icons and previews", () => {
+  it("gives each chat action its own icon when one is known", () => {
+    const items = buildChatCommandPaletteItems({
+      actions: [
+        { id: "pin", title: "Pin chat", searchTerms: [], run: () => undefined },
+        { id: "custom", title: "Custom", searchTerms: [], run: () => undefined },
+      ],
+      icon: "default",
+      iconFor: (id) => (id === "pin" ? "pin-icon" : null),
+    });
+    expect(items.map((item) => item.icon)).toEqual(["pin-icon", "default"]);
+  });
+
+  it("shows the newest message instead of repeating a bot's name as the subtitle", () => {
+    const base = {
+      environmentId: "env-a",
+      updatedAt: "2026-10-16T10:00:00.000Z",
+      unavailableIn: null,
+    };
+    const items = buildChatSearchCommandPaletteItems({
+      query: "ava",
+      chats: [
+        { ...base, threadId: "a", title: "Ava", ownerName: "Ava", preview: "Lunch is booked" },
+        { ...base, threadId: "b", title: "Ava trip plan", ownerName: "Ava", preview: "Hi" },
+      ],
+      matches: [],
+      untitledLabel: "Untitled chat",
+      unavailableLabel: (environment) => environment,
+      icon: "default",
+      iconFor: (chat) => (chat.threadId === "a" ? "avatar" : null),
+      openChat: async () => undefined,
+    });
+    expect(items.map((item) => [item.title, item.description, item.icon])).toEqual([
+      ["Ava", "Lunch is booked", "avatar"],
+      ["Ava trip plan", "Ava", "default"],
+    ]);
+  });
+});
+
 describe("buildChatSearchCommandPaletteItems", () => {
   const chat = (
     threadId: string,
@@ -332,5 +372,62 @@ describe("buildChatSearchCommandPaletteItems", () => {
         openChat: async () => undefined,
       }),
     ).toHaveLength(8);
+  });
+});
+
+describe("buildBotCommandPaletteItems", () => {
+  const bots = [
+    {
+      id: "bot-max",
+      name: "Max",
+      label: "Coach",
+      description: "Keeps you moving.\n\nSends stretch reminders.",
+    },
+    { id: "bot-ava", name: "Ava", label: "Assistant", description: null },
+    { id: "bot-opus", name: "Opus", label: null, description: "  " },
+  ];
+
+  it("lists each bot with its description on one line, or its label without one", () => {
+    const items = buildBotCommandPaletteItems({
+      bots,
+      iconFor: () => null,
+      openBot: async () => undefined,
+    });
+
+    expect(items.map((item) => [item.value, item.title, item.description ?? null])).toEqual([
+      ["bot:bot-max", "Max", "Keeps you moving. Sends stretch reminders."],
+      ["bot:bot-ava", "Ava", "Assistant"],
+      ["bot:bot-opus", "Opus", null],
+    ]);
+    expect(items.every((item) => item.avatar === true)).toBe(true);
+  });
+
+  it("matches the name ahead of the description and opens the chosen bot", async () => {
+    const openBot = vi.fn(async () => undefined);
+    const items = buildBotCommandPaletteItems({ bots, iconFor: () => null, openBot });
+    const [group] = filterCommandPaletteGroups({
+      groups: [{ value: "bots", label: "Bots", labelHidden: true, items }],
+      query: "stretch",
+    });
+
+    expect(group?.labelHidden).toBe(true);
+    expect(group?.items.map((item) => item.value)).toEqual(["bot:bot-max"]);
+    await group?.items[0]?.run();
+    expect(openBot).toHaveBeenCalledWith("bot-max");
+  });
+
+  it("carries the roster's jump shortcut for the first bots", () => {
+    const items = buildBotCommandPaletteItems({
+      bots,
+      iconFor: () => null,
+      shortcutCommandFor: (index) => (index === 0 ? "thread.jump.1" : null),
+      openBot: async () => undefined,
+    });
+
+    expect(items.map((item) => item.shortcutCommand ?? null)).toEqual([
+      "thread.jump.1",
+      null,
+      null,
+    ]);
   });
 });

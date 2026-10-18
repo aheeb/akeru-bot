@@ -42,6 +42,8 @@ export interface AgentControllerEngineSelection extends AgentControllerAvailable
   readonly mode: ProviderInteractionMode;
 }
 
+import type { CardSendGrant } from "../cardSendGrant.ts";
+
 export type AgentControllerSendTurnInput = ProviderSendTurnInput & {
   readonly botUsage?: {
     readonly botId: BotId;
@@ -52,6 +54,17 @@ export type AgentControllerSendTurnInput = ProviderSendTurnInput & {
    * provider path adds it to this turn only; it is never queued as a message.
    */
   readonly delegationResults?: string;
+  /** Set when the user selected Send on an email or message card; see cardSendGrant.ts. */
+  readonly cardSendGrant?: CardSendGrant;
+};
+
+export type AgentControllerTurnStartResult = ProviderTurnStartResult & {
+  /**
+   * True when the message joined the bot's running turn instead of starting a
+   * new one. `turnId` is then the running turn, which already holds the usage
+   * reservation for its work.
+   */
+  readonly steered?: true;
 };
 
 export interface AgentControllerShape {
@@ -123,10 +136,16 @@ export interface AgentControllerShape {
 
   readonly sendTurn: (
     input: AgentControllerSendTurnInput,
-  ) => Effect.Effect<ProviderTurnStartResult, AgentControllerError>;
+  ) => Effect.Effect<AgentControllerTurnStartResult, AgentControllerError>;
 
   readonly interruptTurn: (
-    input: ProviderInterruptTurnInput,
+    input: ProviderInterruptTurnInput & {
+      /**
+       * Set for the user's Stop: messages the user sent that the bot has not read
+       * yet run next. Other interrupts (cancelled work, session cleanup) drop them.
+       */
+      readonly runUnreadMessages?: boolean;
+    },
   ) => Effect.Effect<void, AgentControllerError>;
 
   readonly respondToRequest: (

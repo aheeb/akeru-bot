@@ -57,6 +57,7 @@ export function applyAuthenticatedCommandActor(
         },
       };
     case "group.leave":
+    case "thread.card.respond":
       return { ...command, personId: actor.personId };
     case "thread.turn.start":
       return {

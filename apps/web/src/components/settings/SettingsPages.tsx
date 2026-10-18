@@ -2,6 +2,7 @@ import { BrowserSettingsSection } from "./BrowserSettings";
 import { InboxSection } from "./InboxPanel";
 import { ProvidersListSection } from "./ProviderDetailPage";
 import { SandboxSettingsPanel } from "./SandboxSettingsPanel";
+import { AutoReviewRulesSection } from "./AutoReviewRulesSettings";
 import { AdvancedSettingsSections, BotWorkspaceSettingsSection } from "./SettingsPanels";
 import { SettingsPageContainer } from "./settingsLayout";
 import { VoiceSettingsSection } from "./VoiceSettings";
@@ -22,6 +23,7 @@ export function SandboxSettingsPage() {
   return (
     <SettingsPageContainer>
       <BotWorkspaceSettingsSection />
+      <AutoReviewRulesSection />
       <SandboxSettingsPanel />
     </SettingsPageContainer>
   );

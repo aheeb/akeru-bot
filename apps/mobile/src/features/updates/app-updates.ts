@@ -37,9 +37,9 @@ export interface AppUpdateEnvironment {
   /** Asks the user to install the waiting update now; `false` keeps it deferred. */
   readonly confirmInstallNow: () => Promise<boolean>;
   /**
-   * Lands persisted state (drafts, outbox) before the restart. Rejects when a
-   * write failed, so a silent restart can hold off instead of dropping the
-   * unsaved in-memory state.
+   * Lands persisted state (drafts, outbox, the open chat) before the restart.
+   * Rejects when a write failed, so a silent restart can hold off instead of
+   * dropping the unsaved in-memory state.
    */
   readonly flushPendingWrites: () => Promise<void>;
   /**
@@ -469,6 +469,7 @@ async function defaultFlushPendingWrites(): Promise<void> {
   const results = await Promise.allSettled([
     import("../../state/use-composer-drafts").then((drafts) => drafts.flushComposerDrafts()),
     import("../../state/thread-outbox").then((outbox) => outbox.flushThreadOutbox()),
+    import("./resume-after-update").then((resume) => resume.saveResumePathForRestart()),
   ]);
   const failed = results.find(
     (result): result is PromiseRejectedResult => result.status === "rejected",

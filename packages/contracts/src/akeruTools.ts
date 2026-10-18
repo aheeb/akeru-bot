@@ -24,6 +24,17 @@ import {
 import { McpServerId, McpServerInstructions, McpServerUrl } from "./mcpServer.ts";
 import { ImageGenerationRequest } from "./imageGeneration.ts";
 import { BotSandbox, RuntimeMode } from "./orchestration.ts";
+import {
+  type ApprovalRule,
+  approvalRuleActionForClass,
+  approvalRuleOverride,
+} from "./approvalRules.ts";
+import {
+  AKERU_SETTINGS_TOOL_DESCRIPTIONS,
+  AkeruSettingsToolInputSchemas,
+  akeruSettingsToolApprovalClass,
+  isAkeruSettingsToolId,
+} from "./akeruSettingsTools.ts";
 
 export const AKERU_COMMAND_MAX_CHARS = 32_000;
 export const AKERU_PATH_MAX_CHARS = 512;
@@ -152,6 +163,13 @@ export const AkeruToolId = Schema.Literals([
   "CheckSubagent",
   "MessageSubagent",
   "StopSubagent",
+  "ManageBots",
+  "ManageGroups",
+  "ManageRoutines",
+  "ManageChannels",
+  "ConnectApp",
+  "ManageSettings",
+  "ManageChat",
 ]);
 export type AkeruToolId = typeof AkeruToolId.Type;
 
@@ -265,6 +283,7 @@ export const AkeruToolInputSchemas = {
   CheckSubagent: AkeruWorkerCheckInput,
   MessageSubagent: AkeruWorkerMessageInput,
   StopSubagent: AkeruWorkerStopInput,
+  ...AkeruSettingsToolInputSchemas,
 } as const satisfies Record<AkeruToolId, Schema.Top>;
 
 export const AkeruMessageReactionResult = Schema.Union([
@@ -408,26 +427,18 @@ export const AKERU_TOOL_CATALOG = [
     "MessageAgent",
     "bot-workspace",
     "Send bounded work to a durable named bot. Returns a handle at once; the result arrives in your next turn.",
-    {
-      approval: "send",
-    },
   ),
-  define("StopAgent", "bot-workspace", "Cancel a durable bot's delegated work.", {
-    approval: "delete",
-  }),
+  // Bot-to-bot work stays inside Akeru: the other bot asks for its own risky steps.
+  define("StopAgent", "bot-workspace", "Cancel a durable bot's delegated work."),
   define(
     "SendToAgent",
     "bot-workspace",
     "Delegate a task to another bot. Returns a handle at once; the result arrives in your next turn.",
-    {
-      approval: "send",
-    },
   ),
   define("CreateChannel", "bot-workspace", "Create a bot channel."),
   define("UpdateChannel", "bot-workspace", "Rename a bot channel."),
-  define("SendToUser", "bot-workspace", "Send a message into the current Akeru thread.", {
-    approval: "send",
-  }),
+  // Messaging the person in their own chat is the bot talking to them, never a send to others.
+  define("SendToUser", "bot-workspace", "Send a message into the current Akeru thread."),
   define(
     "SearchPlugins",
     "bot-workspace",
@@ -442,7 +453,6 @@ export const AKERU_TOOL_CATALOG = [
     "ReactToMessage",
     "bot-workspace",
     "Add or remove an emoji reaction on a visible message.",
-    { approval: "send" },
   ),
   define("InstallPlugin", "bot-workspace", "Install a curated plugin after inspecting it.", {
     approval: "production",
@@ -451,12 +461,8 @@ export const AKERU_TOOL_CATALOG = [
     approval: "delete",
   }),
   define("GetMcpServerStatus", "bot-workspace", "Inspect an MCP server connection."),
-  define("TestMcpServer", "bot-workspace", "Run a real MCP server connection test.", {
-    approval: "production",
-  }),
-  define("ReconnectMcpServer", "bot-workspace", "Reconnect one MCP server.", {
-    approval: "production",
-  }),
+  define("TestMcpServer", "bot-workspace", "Run a real MCP server connection test."),
+  define("ReconnectMcpServer", "bot-workspace", "Reconnect one MCP server."),
   define("UpdateBotProfile", "bot-workspace", "Update this bot's public profile."),
   define("AuthenticateMcpServer", "bot-workspace", "Authenticate an MCP server.", {
     approval: "secrets",
@@ -474,15 +480,12 @@ export const AKERU_TOOL_CATALOG = [
       "(attachment ids from this chat; defaults to the images on the latest user message). " +
       "Finished images appear in the chat automatically; do not repeat or describe the file data. " +
       'If the result status is "needs-consent", ask the user before retrying with allowProvider.',
-    { approval: "production" },
   ),
   define("AddMcpServer", "bot-workspace", "Add an MCP server account.", { approval: "secrets" }),
   define("UninstallMcpServer", "bot-workspace", "Remove an MCP server.", { approval: "delete" }),
   define("RemoveMcpAccount", "bot-workspace", "Remove an MCP account.", { approval: "delete" }),
-  define("RenameMcpAccount", "bot-workspace", "Rename an MCP account.", { approval: "secrets" }),
-  define("SetMcpInstructions", "bot-workspace", "Set MCP account instructions.", {
-    approval: "secrets",
-  }),
+  define("RenameMcpAccount", "bot-workspace", "Rename an MCP account."),
+  define("SetMcpInstructions", "bot-workspace", "Set MCP account instructions."),
   define(
     "Task",
     "bot-workspace",
@@ -499,13 +502,22 @@ export const AKERU_TOOL_CATALOG = [
     "Send a follow-up instruction to a running temporary worker.",
   ),
   define("StopSubagent", "bot-workspace", "Cancel a temporary worker. It ends as Canceled."),
+  // Approval for these depends on the action; see akeruSettingsToolApprovalClass.
+  define("ManageBots", "bot-workspace", AKERU_SETTINGS_TOOL_DESCRIPTIONS.ManageBots),
+  define("ManageGroups", "bot-workspace", AKERU_SETTINGS_TOOL_DESCRIPTIONS.ManageGroups),
+  define("ManageRoutines", "bot-workspace", AKERU_SETTINGS_TOOL_DESCRIPTIONS.ManageRoutines),
+  define("ManageChannels", "bot-workspace", AKERU_SETTINGS_TOOL_DESCRIPTIONS.ManageChannels),
+  define("ConnectApp", "bot-workspace", AKERU_SETTINGS_TOOL_DESCRIPTIONS.ConnectApp),
+  define("ManageSettings", "bot-workspace", AKERU_SETTINGS_TOOL_DESCRIPTIONS.ManageSettings),
+  define("ManageChat", "bot-workspace", AKERU_SETTINGS_TOOL_DESCRIPTIONS.ManageChat),
 ] satisfies ReadonlyArray<AkeruToolDefinition>;
 
 export interface AkeruToolAvailabilityContext {
   readonly capabilities: ReadonlySet<AkeruToolCapability>;
   readonly workspaceType: AkeruToolWorkspaceType;
   readonly hasUserComputer: boolean;
-  readonly localFullAccess: boolean;
+  /** Auto and Full access run routine user-computer actions without asking. */
+  readonly trustsUserComputer: boolean;
   readonly implementedTools: ReadonlySet<string>;
   readonly delegationDepth?: number;
   readonly activeDelegations?: number;
@@ -567,14 +579,9 @@ export function akeruToolApprovalForInput(
   context?: { readonly workspaceType?: AkeruToolWorkspaceType },
 ): AkeruToolApprovalClass {
   if (typeof input !== "object" || input === null) return tool.approval;
-  if (
-    (tool.id === "Shell" || tool.id === "ExternalShell") &&
-    "command" in input &&
-    typeof input.command === "string"
-  ) {
-    const protectedClass = classifyAkeruExternalCommand(input.command);
-    if (protectedClass) return protectedClass;
-  }
+  if (isAkeruSettingsToolId(tool.id)) return akeruSettingsToolApprovalClass(tool.id, input);
+  // Terminal commands are judged as a whole, not by the words they contain: a
+  // `grep -e mail` is a read. They follow the "Use my computer" rule.
   if (tool.id === "ExternalRead" && "path" in input && typeof input.path === "string") {
     return classifyAkeruSensitivePath(input.path) ?? tool.approval;
   }
@@ -588,17 +595,38 @@ export function akeruToolApprovalForInput(
   return tool.approval;
 }
 
+/** Modes in which routine actions on the user's computer run without a prompt. */
+export function runtimeModeTrustsUserComputer(mode: RuntimeMode): boolean {
+  return mode === "auto" || mode === "full-access";
+}
+
+/**
+ * Whether one Akeru tool call must wait for the user. Auto-review rules apply
+ * once the input is known: an "ask" rule always prompts, and an "allow" rule
+ * skips the prompt in Auto and Full access. A local Shell call still goes
+ * through the controller's review, which applies the same rules.
+ */
 export function akeruToolRequiresApproval(
   tool: AkeruToolDefinition,
-  context: Pick<AkeruToolAvailabilityContext, "localFullAccess"> & {
+  context: Pick<AkeruToolAvailabilityContext, "trustsUserComputer"> & {
     readonly workspaceType?: AkeruToolWorkspaceType;
+    readonly approvalRules?: ReadonlyArray<ApprovalRule>;
   },
   input?: unknown,
 ): boolean {
   const approval = akeruToolApprovalForInput(tool, input, context);
-  if (tool.id === "Shell" && context.workspaceType === "local") return true;
+  const rule =
+    input === undefined
+      ? undefined
+      : approvalRuleOverride(
+          context.approvalRules,
+          approvalRuleActionForClass(approval),
+          context.trustsUserComputer,
+        );
+  if (rule === "ask") return true;
+  if (rule === "allow") return false;
   if (AKERU_PROTECTED_APPROVAL_CLASSES.has(approval as AkeruProtectedApprovalClass)) return true;
-  return approval === "user-computer" && !(context.localFullAccess && input !== undefined);
+  return approval === "user-computer" && !(context.trustsUserComputer && input !== undefined);
 }
 
 export function copyDirectionForTool(toolId: AkeruToolId): AkeruCopyDirection | undefined {

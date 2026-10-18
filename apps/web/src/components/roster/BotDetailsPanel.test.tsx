@@ -45,10 +45,9 @@ describe("BotDetailsPanel", () => {
     expect(markup).toContain("Open bot settings");
     expect(markup).toContain("Personality");
     expect(markup).toContain("Balanced");
-    // No providers are loaded in this render, so the panel says so plainly.
-    expect(markup).toContain("No provider ready");
-    expect(markup).not.toContain("App default");
-    expect(markup).toContain("Sandbox");
+    // Model and sandbox live in bot settings, not the sidebar overview.
+    expect(markup).not.toContain("No provider ready");
+    expect(markup).not.toContain("Sandbox");
     expect(markup).not.toContain('aria-label="Bot name"');
     expect(markup).not.toContain('aria-label="Bot description"');
     expect(markup).not.toContain("Token hard stop");
@@ -60,14 +59,14 @@ describe("BotDetailsPanel", () => {
     expect(markup).not.toContain("border-b border-border");
   });
 
-  it("keeps an unavailable model on the overview without a second warning", () => {
+  it("leaves the model to bot settings, even when it is unavailable", () => {
     const markup = renderToStaticMarkup(
       <BotOverview
         bot={{ ...bot, engine: { provider: "claudeAgent", model: "claude-fable-5" } }}
         routinePanelRef={createRef<HTMLDivElement>()}
       />,
     );
-    expect(markup).toContain("claude-fable-5");
+    expect(markup).not.toContain("claude-fable-5");
     expect(markup).not.toContain("Unavailable");
   });
 

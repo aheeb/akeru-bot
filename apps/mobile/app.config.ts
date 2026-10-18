@@ -1,6 +1,5 @@
 import type { ExpoConfig } from "expo/config";
 
-import { BRAND_ASSET_PATHS } from "../../scripts/lib/brand-assets.ts";
 import { loadRepoEnv } from "../../scripts/lib/public-config.ts";
 
 type AppVariant = "development" | "production";
@@ -13,6 +12,11 @@ const isIosPersonalTeamBuild = repoEnv.T3CODE_IOS_PERSONAL_TEAM === "1";
 const appleTeamId = repoEnv.AKERU_APPLE_TEAM_ID?.trim();
 const expoProjectId = repoEnv.AKERU_EXPO_PROJECT_ID?.trim();
 const expoOwner = repoEnv.AKERU_EXPO_OWNER?.trim();
+// Self-hosted update channel (scripts/mobile-ota) for builds without an Expo account.
+const selfHostedUpdatesUrl = repoEnv.AKERU_UPDATES_URL?.trim();
+// A fixed runtime version replaces the fingerprint so the building Mac and the
+// publishing Mac agree on it. Bump it with every native change.
+const pinnedRuntimeVersion = repoEnv.AKERU_RUNTIME_VERSION?.trim();
 
 const personalTeamBundleIdentifier = repoEnv.T3CODE_IOS_PERSONAL_TEAM_BUNDLE_ID?.trim();
 // Lets a fork or self-builder sign the full-capability app under their own team.
@@ -22,6 +26,8 @@ const APPLE_TEAM_ID_PATTERN = /^[A-Z0-9]{10}$/;
 const EXPO_PROJECT_ID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const EXPO_OWNER_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
+const UPDATES_URL_PATTERN = /^https?:\/\/[^\s/?#]+(?:\/[^\s?#]*)?$/;
+const RUNTIME_VERSION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 const fromRepoRoot = (relativePath: string) => `../../${relativePath}`;
 
@@ -56,26 +62,44 @@ if (expoOwner && !EXPO_OWNER_PATTERN.test(expoOwner)) {
   throw new Error("AKERU_EXPO_OWNER must be an Expo account name.");
 }
 
+if (selfHostedUpdatesUrl && !UPDATES_URL_PATTERN.test(selfHostedUpdatesUrl)) {
+  throw new Error(
+    "AKERU_UPDATES_URL must be an http(s) URL such as http://my-mac.tailnet.ts.net:47920/manifest.",
+  );
+}
+
+if (pinnedRuntimeVersion && !RUNTIME_VERSION_PATTERN.test(pinnedRuntimeVersion)) {
+  throw new Error(
+    "AKERU_RUNTIME_VERSION must be 1-64 letters, digits, dots, dashes, or underscores, such as 1.0.4-1.",
+  );
+}
+
+// EAS wins when both are configured; the self-hosted URL serves Expo-account-free builds.
+const updatesUrl = expoProjectId ? `https://u.expo.dev/${expoProjectId}` : selfHostedUpdatesUrl;
+
+// The iPhone app has its own mascot icon; desktop and web keep the brand mark.
+const MOBILE_APP_ICON = "./assets/app-icon.png";
+
 const DEVELOPMENT_ASSETS = {
-  appIcon: fromRepoRoot(BRAND_ASSET_PATHS.productionIosIconPng),
-  iosIcon: fromRepoRoot(BRAND_ASSET_PATHS.productionIosIconPng),
-  splashIcon: fromRepoRoot(BRAND_ASSET_PATHS.productionIosIconPng),
-  androidAdaptiveForeground: fromRepoRoot(BRAND_ASSET_PATHS.productionIosIconPng),
-  androidAdaptiveBackgroundColor: "#F4F1EA",
+  appIcon: MOBILE_APP_ICON,
+  iosIcon: MOBILE_APP_ICON,
+  splashIcon: MOBILE_APP_ICON,
+  androidAdaptiveForeground: MOBILE_APP_ICON,
+  androidAdaptiveBackgroundColor: "#131215",
   androidMonochromeIcon: "./assets/android-akeru-monochrome.png",
   androidNotificationIcon: "./assets/android-akeru-monochrome.png",
   androidNotificationColor: "#F4F1EA",
 } as const;
 
 const RELEASE_ASSETS = {
-  appIcon: fromRepoRoot(BRAND_ASSET_PATHS.productionIosIconPng),
+  appIcon: MOBILE_APP_ICON,
   iosIcon: {
-    light: fromRepoRoot(BRAND_ASSET_PATHS.productionIosIconPng),
-    dark: fromRepoRoot(BRAND_ASSET_PATHS.productionIosIconPng),
+    light: MOBILE_APP_ICON,
+    dark: MOBILE_APP_ICON,
   },
-  splashIcon: fromRepoRoot(BRAND_ASSET_PATHS.productionIosIconPng),
-  androidAdaptiveForeground: fromRepoRoot(BRAND_ASSET_PATHS.productionIosIconPng),
-  androidAdaptiveBackgroundColor: "#F4F1EA",
+  splashIcon: MOBILE_APP_ICON,
+  androidAdaptiveForeground: MOBILE_APP_ICON,
+  androidAdaptiveBackgroundColor: "#131215",
   androidMonochromeIcon: "./assets/android-akeru-monochrome.png",
   androidNotificationIcon: "./assets/android-akeru-monochrome.png",
   androidNotificationColor: "#F4F1EA",
@@ -167,7 +191,8 @@ const sharingPlugin: NonNullable<ExpoConfig["plugins"]>[number] = [
 // names on Android so React Native and the native composer use one set of
 // family names without waiting for runtime font loading.
 
-const MICROPHONE_PERMISSION = "Allow Akeru Bot to use your microphone to dictate messages.";
+const MICROPHONE_PERMISSION =
+  "Allow Akeru Bot to use your microphone to dictate messages and talk with bots in voice chat.";
 
 const config: ExpoConfig = {
   name: variant.appName,
@@ -175,7 +200,7 @@ const config: ExpoConfig = {
   platforms: ["ios", "android"],
   scheme: variant.scheme === "akeru" ? ["akeru"] : [variant.scheme, "akeru"],
   version: "1.0.4",
-  runtimeVersion: {
+  runtimeVersion: pinnedRuntimeVersion || {
     // Fingerprint (not appVersion) so an OTA only reaches binaries whose native
     // project — native deps, config plugins, AND patches/ — matches the update.
     // With appVersion, every 0.1.0 build shares a runtime version, so a JS update
@@ -185,10 +210,10 @@ const config: ExpoConfig = {
   orientation: "portrait",
   icon: variant.assets.appIcon,
   userInterfaceStyle: "automatic",
-  updates: expoProjectId
+  updates: updatesUrl
     ? {
         enabled: true,
-        url: `https://u.expo.dev/${expoProjectId}`,
+        url: updatesUrl,
         checkAutomatically: "ON_LOAD",
         fallbackToCacheTimeout: 0,
       }
@@ -312,7 +337,8 @@ const config: ExpoConfig = {
     [
       "expo-camera",
       {
-        cameraPermission: "Allow Akeru Bot to access your camera so you can scan pairing QR codes.",
+        cameraPermission:
+          "Allow Akeru Bot to use your camera to scan pairing QR codes and take photos for your bots.",
         microphonePermission: MICROPHONE_PERMISSION,
         barcodeScannerEnabled: true,
         recordAudioAndroid: false,
@@ -324,12 +350,9 @@ const config: ExpoConfig = {
       {
         image: variant.assets.splashIcon,
         resizeMode: "contain",
-        backgroundColor: "#ffffff",
+        // Matches the icon's background so the mascot floats on a seamless splash.
+        backgroundColor: "#131215",
         imageWidth: 220,
-        dark: {
-          image: variant.assets.splashIcon,
-          backgroundColor: "#0a0a0a",
-        },
       },
     ],
     [

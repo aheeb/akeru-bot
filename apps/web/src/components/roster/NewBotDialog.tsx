@@ -42,9 +42,13 @@ export function NewBotDialog({
   // here; the bot is still created and can reply once a provider connects.
   const defaultEngine = useBotEngineAvailability(null);
   const [name, setName] = useState("");
+  // The empty-name error waits until the person leaves the field or tries to
+  // create, so a fresh dialog does not open on a red warning.
+  const [nameTouched, setNameTouched] = useState(false);
   const [blobAvatar, setBlobAvatar] = useState(() => randomBotAvatar());
   const [avatar, setAvatar] = useState<BotAvatar>(() => blobAvatar);
   const trimmedName = name.trim();
+  const showNameError = nameTouched && trimmedName.length === 0;
 
   const updateBlobAvatar = (next: typeof blobAvatar) => {
     setBlobAvatar(next);
@@ -73,6 +77,7 @@ export function NewBotDialog({
           className="flex min-h-0 flex-1 flex-col"
           onSubmit={(event) => {
             event.preventDefault();
+            setNameTouched(true);
             if (submitting || trimmedName.length === 0) return;
             onCreate({ name: trimmedName, avatar });
           }}
@@ -112,16 +117,18 @@ export function NewBotDialog({
                   required
                   aria-describedby="new-bot-name-help"
                   value={name}
+                  aria-invalid={showNameError || undefined}
                   onChange={(event) => setName(event.target.value)}
+                  onBlur={() => setNameTouched(true)}
                 />
                 <span
                   id="new-bot-name-help"
                   className={cn(
                     "text-xs font-normal",
-                    trimmedName.length === 0 ? "text-destructive" : "text-muted-foreground",
+                    showNameError ? "text-destructive" : "text-muted-foreground",
                   )}
                 >
-                  {trimmedName.length === 0
+                  {showNameError
                     ? t("Enter a name to create this bot.")
                     : t("This is how the bot appears in your roster.")}
                 </span>
@@ -192,7 +199,6 @@ export function NewBotDialog({
             <Button
               type="submit"
               aria-describedby={trimmedName.length === 0 ? "new-bot-name-help" : undefined}
-              className="disabled:border-border disabled:bg-muted disabled:text-muted-foreground disabled:opacity-100"
               disabled={submitting || trimmedName.length === 0}
             >
               {submitting ? t("Creating") : t("Create bot")}

@@ -5,6 +5,7 @@ import {
   type VoiceApiProvider,
   type VoiceProvider,
   type VoiceSettings,
+  type VoiceSynthesisProvider,
   type VoiceTranscriptionProvider,
 } from "@akeru/contracts";
 
@@ -28,6 +29,8 @@ export const VOICE_API_PROVIDER_LABELS: Readonly<Record<VoiceApiProvider, string
   elevenlabs: "ElevenLabs",
   cartesia: "Cartesia",
   fish: "Fish Audio",
+  xai: "Grok",
+  openrouter: "OpenRouter",
 };
 
 /** The API product each key belongs to. Key labels read "{api} key", so "OpenAI API" never doubles up. */
@@ -36,6 +39,8 @@ export const VOICE_API_NAMES: Readonly<Record<VoiceApiProvider, string>> = {
   elevenlabs: "ElevenLabs API",
   cartesia: "Cartesia API",
   fish: "Fish Audio API",
+  xai: "xAI API",
+  openrouter: "OpenRouter API",
 };
 
 export const VOICE_TRANSCRIPTION_PROVIDERS = VOICE_API_PROVIDERS.filter(
@@ -43,8 +48,27 @@ export const VOICE_TRANSCRIPTION_PROVIDERS = VOICE_API_PROVIDERS.filter(
     VOICE_PROVIDER_CAPABILITIES[provider].transcription,
 );
 export const VOICE_SYNTHESIS_PROVIDERS = VOICE_API_PROVIDERS.filter(
-  (provider) => VOICE_PROVIDER_CAPABILITIES[provider].synthesis,
+  (provider): provider is VoiceSynthesisProvider => VOICE_PROVIDER_CAPABILITIES[provider].synthesis,
 );
+
+/**
+ * Providers a voice request can use: those with a saved key, plus Grok when the environment
+ * has a Grok login. Null while provider status is loading.
+ */
+export function usableVoiceProviders(
+  statuses:
+    | ReadonlyArray<{
+        readonly provider: VoiceApiProvider;
+        readonly connected: boolean;
+        readonly signedIn?: boolean;
+      }>
+    | undefined,
+): ReadonlyArray<VoiceApiProvider> | null {
+  if (!statuses) return null;
+  return statuses
+    .filter((status) => status.connected || status.signedIn === true)
+    .map((status) => status.provider);
+}
 
 /** Plain-language list of what a provider can do in Akeru voice calls. */
 export function voiceCapabilityLabel(provider: VoiceApiProvider): string {

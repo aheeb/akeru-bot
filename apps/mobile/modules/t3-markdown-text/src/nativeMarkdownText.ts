@@ -701,10 +701,12 @@ export function nativeMarkdownDocumentChunks(
       return;
     }
     const first = selectableNodes[0];
-    const last = selectableNodes.at(-1);
+    // Keyed by where the chunk starts, never where it ends: a streamed append
+    // moves the end on every token, and a changing key would destroy and
+    // recreate the chunk's native text view instead of updating it.
     chunks.push({
       kind: "selectable",
-      key: `selectable:${first?.beg ?? "start"}:${last?.end ?? "end"}`,
+      key: `selectable:${first?.beg ?? `#${chunks.length}`}`,
       node: {
         type: "document",
         children: selectableNodes,
@@ -722,7 +724,7 @@ export function nativeMarkdownDocumentChunks(
     flushSelectable();
     chunks.push({
       kind: "rich",
-      key: `rich:${child.type}:${child.beg ?? index}:${child.end ?? index}`,
+      key: `rich:${child.type}:${child.beg ?? index}`,
       node: child,
     });
   }

@@ -364,8 +364,8 @@ export function describeDurableFactFailure(cause: unknown): {
  */
 export const SHARED_PROJECT_MEMORY_SETTING: Readonly<Record<"label" | "description", MessageKey>> =
   {
-    label: "Save shared project memory automatically",
-    description: "When off, facts shared with a project wait for your approval.",
+    label: "Save shared memory automatically",
+    description: "When off, facts a bot shares with your other bots wait for your approval.",
   };
 
 export const sharedProjectMemoryAutoSaves = (mode: SharedProjectMemorySaveMode) => mode === "auto";

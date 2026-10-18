@@ -10,10 +10,10 @@ import { restrictToFirstScrollableAncestor } from "@dnd-kit/modifiers";
 import { SortableContext, useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { useAtomValue } from "@effect/atom-react";
-import { PencilEdit02Icon, Search01Icon } from "@hugeicons/core-free-icons";
+import { MoreHorizontalIcon, PencilEdit02Icon, Search01Icon } from "@hugeicons/core-free-icons";
 import { scopeThreadRef } from "@akeru/client-runtime/environment";
 import { squashAtomCommandFailure } from "@akeru/client-runtime/state/runtime";
-import { BotId, GroupId, PLACEHOLDER_THREAD_TITLE, type ScopedThreadRef } from "@akeru/contracts";
+import { BotId, PLACEHOLDER_THREAD_TITLE, type ScopedThreadRef } from "@akeru/contracts";
 import { Link, useLocation, useNavigate } from "@tanstack/react-router";
 import {
   ArchiveIcon,
@@ -22,10 +22,11 @@ import {
   ArrowUpIcon,
   BotIcon,
   ChevronDownIcon,
-  PinIcon,
   PlusIcon,
   SearchIcon,
   SettingsIcon,
+  StarIcon,
+  StarOffIcon,
   UsersIcon,
 } from "lucide-react";
 import {
@@ -40,16 +41,18 @@ import {
 } from "react";
 import { useShallow } from "zustand/react/shallow";
 
+import { openCommandPaletteSearch } from "../../commandPaletteStore";
+import { openRosterCreate } from "../../rosterCreateStore";
 import { isElectron } from "../../env";
 import { useClientSettings } from "../../hooks/useSettings";
 import { useI18n } from "../../i18n";
 import { resolveShortcutCommand } from "../../keybindings";
 import { isPreviewFocused } from "../../lib/previewFocus";
-import { cn, randomUUID } from "../../lib/utils";
+import { cn } from "../../lib/utils";
 import { isModelPickerOpen } from "../../modelPickerVisibility";
 import { selectActiveRightPanel, useRightPanelStore } from "../../rightPanelStore";
 import { botEnvironment } from "../../state/bots";
-import { useLatestGroupThreadId, useThreadMessages } from "../../state/entities";
+import { useLatestGroupThreadId, useThreadMessages, useThreadShell } from "../../state/entities";
 import { usePrimaryEnvironmentId } from "../../state/environments";
 import { primaryServerKeybindingsAtom } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -71,12 +74,9 @@ import { SidebarContent, SidebarGroup, SidebarHeader, SidebarTrigger } from "../
 import { toastManager } from "../ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { BotAvatarView } from "./BotAvatarView";
-import { DEFAULT_BOT_RUNTIME_MODE } from "./botSandbox";
 import { visibleBotChatMessages } from "./botConversationPresentation";
 import { useBotPresence } from "./botPresence";
 import { useBotRosterUnread, useChatUnread } from "../chat/useChatUnread";
-import { NewBotDialog } from "./NewBotDialog";
-import { NewGroupDialog, type NewGroupInput } from "./NewGroupDialog";
 import { GroupMemberStack } from "./GroupMemberStack";
 import {
   archivedRosterBots,
@@ -86,6 +86,7 @@ import {
   formatRosterTimestamp,
   isRecordableChatPath,
   planRosterDrop,
+  resolveLatestGroupRosterMessage,
   resolveLatestRosterMessage,
   resolveRosterDropTarget,
   resolveRosterIndicator,
@@ -95,9 +96,10 @@ import {
   rosterListItemId,
   rosterMarkerId,
   rosterZoneHeading,
-  orderRosterBotsForShortcuts,
+  rosterShortcutBots,
   resolveAdjacentRosterBot,
   resolveRosterShortcutBot,
+  type GroupRosterLastMessage,
   type RosterItemRef,
   type RosterLastMessage,
   type RosterListMarker,
@@ -117,7 +119,7 @@ import { useRosterStore } from "./rosterStore";
 import { resolveRosterListState } from "./rosterRouteSelection";
 import { RosterLoadStatus } from "./RosterLoadStatus";
 import { useRosterLoadState } from "./useServerRoster";
-import type { Bot, BotAvatar, Group } from "./types";
+import type { Bot, Group } from "./types";
 import { useBotChatTarget, useBotThreadCandidate, useBotThreadRef } from "./useBotThreadRef";
 
 /** Avatar with a warning needs-you light and an accent working light. */
@@ -126,11 +128,14 @@ function RosterAvatar({
   presence,
   className,
   dotClassName,
+  favorite = false,
 }: {
   bot: Bot;
   presence: RosterPresence;
   className: string;
   dotClassName?: string;
+  /** A favorite tile wears the star badge, so its presence light moves to the top. */
+  favorite?: boolean;
 }) {
   const indicator = resolveRosterIndicator(presence);
   return (
@@ -141,12 +146,27 @@ function RosterAvatar({
           data-testid="bot-presence-dot"
           data-status={indicator}
           className={cn(
-            "absolute -bottom-px -right-px rounded-full ring-1 ring-sidebar",
+            "absolute -right-px rounded-full ring-1 ring-sidebar",
+            favorite ? "-top-px" : "-bottom-px",
             indicator === "working" ? "bg-primary" : "bg-warning",
             dotClassName ?? "size-2",
           )}
         />
       ) : null}
+      {favorite ? <FavoriteStarBadge /> : null}
+    </span>
+  );
+}
+
+/** The star on a favorite's tile, as Grok marks its pinned bot. */
+function FavoriteStarBadge() {
+  return (
+    <span
+      aria-hidden="true"
+      data-testid="roster-favorite-star"
+      className="absolute -right-1 -bottom-1 z-20 flex size-5 items-center justify-center rounded-full bg-amber-500 ring-2 ring-sidebar"
+    >
+      <StarIcon className="size-2.5 fill-white text-white" strokeWidth={2.5} />
     </span>
   );
 }
@@ -379,26 +399,6 @@ export function focusTargetAfterRosterArchive(
   return rowKeys[index + 1] ?? rowKeys[index - 1] ?? null;
 }
 
-/**
- * Runs one create-bot submission at a time. `NewBotDialog` stays mounted while
- * the command is awaited, so a second submit would dispatch a second create and
- * leave the pending-selection id on whichever request happened to settle last.
- * The latch is a ref rather than state because both submits land before React
- * has re-rendered the dialog with `submitting`.
- */
-export async function runCreateBotOnce(
-  inFlight: { current: boolean },
-  create: () => Promise<void>,
-): Promise<void> {
-  if (inFlight.current) return;
-  inFlight.current = true;
-  try {
-    await create();
-  } finally {
-    inFlight.current = false;
-  }
-}
-
 const rosterFullTimestampFormatter = new Intl.DateTimeFormat(undefined, {
   dateStyle: "medium",
   timeStyle: "short",
@@ -417,6 +417,27 @@ function useGroupChatRef(groupId: string): ScopedThreadRef | null {
   return useMemo(
     () => (environmentId && threadId ? scopeThreadRef(environmentId, threadId) : null),
     [environmentId, threadId],
+  );
+}
+
+/**
+ * Row actions stay out of sight until keyboard focus reaches them; right-click
+ * opens the same menu. Focused, the trigger takes the place of the row's timestamp,
+ * which hides itself (`ROSTER_TIME_CLASS_NAME`) so the two never overlap.
+ */
+const ROSTER_ACTIONS_TRIGGER_CLASS_NAME =
+  "absolute top-0.5 right-1.5 flex size-px items-center justify-center overflow-hidden rounded-md text-sidebar-foreground opacity-0 outline-none focus-visible:size-7 focus-visible:bg-sidebar-row-hover focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring";
+const ROSTER_TIME_CLASS_NAME =
+  "shrink-0 text-xs tabular-nums text-sidebar-muted-foreground group-has-[[data-roster-actions]:focus-visible]/roster-row:invisible";
+
+/** The group chat's newest message, from loaded messages or the chat's shell preview. */
+function useLatestGroupMessage(chatRef: ScopedThreadRef | null): GroupRosterLastMessage | null {
+  const shell = useThreadShell(chatRef);
+  const messages = useThreadMessages(chatRef);
+  const visibleMessages = useMemo(() => visibleBotChatMessages(messages), [messages]);
+  return useMemo(
+    () => resolveLatestGroupRosterMessage(visibleMessages, shell),
+    [visibleMessages, shell],
   );
 }
 
@@ -493,7 +514,7 @@ const BotRosterRow = memo(function BotRosterRow({
           menuTriggerRef.current?.click();
         }}
         className={cn(
-          "relative flex w-full items-center outline-none select-none",
+          "group/roster-row relative flex w-full items-center outline-none select-none",
           pinned ? "rounded-xl" : "rounded-lg",
           sortable.isDragging
             ? "bg-[linear-gradient(var(--sidebar-row-active),var(--sidebar-row-active)),linear-gradient(var(--sidebar),var(--sidebar))] text-sidebar-foreground shadow-lg"
@@ -510,13 +531,18 @@ const BotRosterRow = memo(function BotRosterRow({
           aria-current={isActive || undefined}
           onClick={() => onSelect(bot)}
           className={cn(
-            "flex min-w-0 flex-1 cursor-grab outline-none focus-visible:ring-2 focus-visible:ring-ring active:cursor-grabbing",
+            "flex min-w-0 flex-1 outline-none focus-visible:ring-2 focus-visible:ring-ring",
             pinned
               ? "min-h-20 flex-col items-center justify-center gap-1.5 rounded-xl px-2 py-2 text-center"
               : "items-center gap-2.5 rounded-lg px-2 py-1.5 text-left",
           )}
         >
-          <RosterAvatar bot={bot} presence={presence} className={pinned ? "size-12" : "size-10"} />
+          <RosterAvatar
+            bot={bot}
+            presence={presence}
+            className={pinned ? "size-12" : "size-10"}
+            favorite={pinned}
+          />
           {pinned ? (
             <span className="flex max-w-full items-center gap-1">
               {unread ? <UnreadDot /> : null}
@@ -539,7 +565,7 @@ const BotRosterRow = memo(function BotRosterRow({
                     aria-label={t("Last message {time}", {
                       time: formatRosterFullTimestamp(latestMessage.at),
                     })}
-                    className="shrink-0 text-xs tabular-nums text-sidebar-muted-foreground"
+                    className={ROSTER_TIME_CLASS_NAME}
                   >
                     {formatRosterTimestamp(
                       latestMessage.at,
@@ -568,8 +594,11 @@ const BotRosterRow = memo(function BotRosterRow({
                 ref={menuTriggerRef}
                 type="button"
                 aria-label={t("Actions for {name}", { name: bot.name })}
-                className="absolute right-2 top-1/2 size-px -translate-y-1/2 overflow-hidden opacity-0 outline-none focus-visible:size-7 focus-visible:overflow-visible focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring"
-              />
+                data-roster-actions
+                className={ROSTER_ACTIONS_TRIGGER_CLASS_NAME}
+              >
+                <AppIcon icon={MoreHorizontalIcon} className="size-4" />
+              </button>
             }
           />
           <MenuPopup align="end">
@@ -578,8 +607,8 @@ const BotRosterRow = memo(function BotRosterRow({
               {t("Bot settings")}
             </MenuItem>
             <MenuItem onClick={() => onPin(item, !pinned)}>
-              <PinIcon />
-              {pinned ? t("Unpin") : t("Pin")}
+              {pinned ? <StarOffIcon /> : <StarIcon />}
+              {pinned ? t("Remove from Favorites") : t("Add to Favorites")}
             </MenuItem>
             <MenuItem disabled={!canMoveUp} onClick={() => onNudge(item, -1)}>
               <ArrowUpIcon />
@@ -713,14 +742,28 @@ const GroupRosterRow = memo(function GroupRosterRow({
   onNudge: (item: RosterItemRef, delta: -1 | 1) => void;
   sortable: SortableRosterRowBag;
 }) {
-  const { t, plural } = useI18n();
+  const { t, plural, formatDate } = useI18n();
   const menuTriggerRef = useRef<HTMLButtonElement>(null);
   const item = useMemo(() => ({ kind: "group" as const, id: group.id }), [group.id]);
+  const timestampFormat = useClientSettings((s) => s.timestampFormat);
   const members = group.members.filter(
     (member) =>
       member.kind === "bot" && bots.some((bot) => bot.id === member.botId && !bot.archivedAt),
   ).length;
-  const unread = useChatUnread(useGroupChatRef(group.id)) && !isActive;
+  const chatRef = useGroupChatRef(group.id);
+  const unread = useChatUnread(chatRef) && !isActive;
+  const latestMessage = useLatestGroupMessage(chatRef);
+  // Name the speaker, as a group chat in Messages does: "You: …" or "Ava: …".
+  const speaker = latestMessage?.speaker ?? null;
+  const speakerName =
+    speaker?.kind === "bot" ? (bots.find((bot) => bot.id === speaker.botId)?.name ?? null) : null;
+  const preview = latestMessage
+    ? speaker?.kind === "you"
+      ? t("You: {text}", { text: latestMessage.text })
+      : speakerName
+        ? t("{name}: {text}", { name: speakerName, text: latestMessage.text })
+        : latestMessage.text
+    : plural(members, { one: "{count} bot", other: "{count} bots" });
   return (
     <li
       role="listitem"
@@ -732,7 +775,7 @@ const GroupRosterRow = memo(function GroupRosterRow({
         menuTriggerRef.current?.click();
       }}
       className={cn(
-        "relative flex touch-pan-y items-center",
+        "group/roster-row relative flex touch-pan-y items-center",
         pinned ? "my-2 w-18 flex-none rounded-xl" : "w-full flex-none rounded-lg",
         sortable.isDragging && "z-50 bg-sidebar shadow-xl",
         isActive
@@ -747,26 +790,53 @@ const GroupRosterRow = memo(function GroupRosterRow({
         aria-current={isActive || undefined}
         onClick={() => onSelect(group)}
         className={cn(
-          "flex min-w-0 flex-1 cursor-grab outline-none focus-visible:ring-2 focus-visible:ring-ring active:cursor-grabbing",
+          "flex min-w-0 flex-1 outline-none focus-visible:ring-2 focus-visible:ring-ring",
           pinned
             ? "min-h-20 flex-col items-center justify-center gap-1.5 rounded-xl px-2 py-2 text-center"
             : "items-center gap-2.5 rounded-lg px-2 py-1.5 text-left hover:bg-sidebar-row-hover",
         )}
       >
-        <GroupMemberStack
-          group={group}
-          bots={bots}
-          sizeClassName={pinned ? "size-12" : "size-10"}
-        />
-        <span
-          className={cn(
-            "min-w-0 max-w-full truncate",
-            pinned ? "text-xs font-medium" : "flex-1 text-sm font-semibold",
-          )}
-        >
-          {group.name}
+        <span className="relative flex shrink-0">
+          <GroupMemberStack
+            group={group}
+            bots={bots}
+            sizeClassName={pinned ? "size-12" : "size-10"}
+          />
+          {pinned ? <FavoriteStarBadge /> : null}
         </span>
-        {unread ? <UnreadDot /> : null}
+        {pinned ? (
+          <span className="flex max-w-full items-center gap-1">
+            {unread ? <UnreadDot /> : null}
+            <span className="truncate text-xs font-medium">{group.name}</span>
+          </span>
+        ) : (
+          // Same two lines as a bot row: name and time, then the last message.
+          <span className="flex min-w-0 flex-1 flex-col">
+            <span className="flex min-w-0 items-center gap-2">
+              <span className="min-w-0 truncate text-sm font-semibold">{group.name}</span>
+              <span className="min-w-2 flex-1" />
+              {unread ? <UnreadDot /> : null}
+              {latestMessage ? (
+                <time
+                  dateTime={latestMessage.at}
+                  aria-label={t("Last message {time}", {
+                    time: formatRosterFullTimestamp(latestMessage.at),
+                  })}
+                  className={ROSTER_TIME_CLASS_NAME}
+                >
+                  {formatRosterTimestamp(
+                    latestMessage.at,
+                    timestampFormat,
+                    Date.now(),
+                    t,
+                    formatDate,
+                  )}
+                </time>
+              ) : null}
+            </span>
+            <span className="truncate text-sm text-sidebar-muted-foreground">{preview}</span>
+          </span>
+        )}
       </button>
       <Menu>
         <MenuTrigger
@@ -775,14 +845,17 @@ const GroupRosterRow = memo(function GroupRosterRow({
               ref={menuTriggerRef}
               type="button"
               aria-label={t("Actions for {name}", { name: group.name })}
-              className="absolute right-2 top-1/2 size-px -translate-y-1/2 overflow-hidden opacity-0 outline-none focus-visible:size-7 focus-visible:overflow-visible focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring"
-            />
+              data-roster-actions
+              className={ROSTER_ACTIONS_TRIGGER_CLASS_NAME}
+            >
+              <AppIcon icon={MoreHorizontalIcon} className="size-4" />
+            </button>
           }
         />
         <MenuPopup align="end">
           <MenuItem onClick={() => onPin(item, !pinned)}>
-            <PinIcon />
-            {pinned ? t("Unpin") : t("Pin")}
+            {pinned ? <StarOffIcon /> : <StarIcon />}
+            {pinned ? t("Remove from Favorites") : t("Add to Favorites")}
           </MenuItem>
           <MenuItem disabled={!canMoveUp} onClick={() => onNudge(item, -1)}>
             <ArrowUpIcon />
@@ -910,12 +983,6 @@ export default function BotRosterSidebar({ chrome = "full" }: { chrome?: "full" 
   const navigate = useNavigate();
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const environmentId = usePrimaryEnvironmentId();
-  const createBotCommand = useAtomCommand(botEnvironment.create, {
-    reportFailure: false,
-  });
-  const createGroupCommand = useAtomCommand(botEnvironment.groups.create, {
-    reportFailure: false,
-  });
   const archiveBotCommand = useAtomCommand(botEnvironment.archive, { reportFailure: false });
   const restoreBotCommand = useAtomCommand(botEnvironment.restore, { reportFailure: false });
   const pathname = useLocation({ select: (location) => location.pathname });
@@ -1190,8 +1257,8 @@ export default function BotRosterSidebar({ chrome = "full" }: { chrome?: "full" 
   );
 
   const shortcutBots = useMemo(
-    () => orderRosterBotsForShortcuts(bots, pinnedItems, []),
-    [bots, pinnedItems],
+    () => rosterShortcutBots({ bots, pinnedItems, unassignedItems }),
+    [bots, pinnedItems, unassignedItems],
   );
   useEffect(() => {
     const onWindowKeyDown = (event: KeyboardEvent) => {
@@ -1223,8 +1290,6 @@ export default function BotRosterSidebar({ chrome = "full" }: { chrome?: "full" 
     return () => window.removeEventListener("keydown", onWindowKeyDown);
   }, [botRouteActive, keybindings, navigate, previewOpen, shortcutBots]);
 
-  const [newBotOpen, setNewBotOpen] = useState(false);
-  const [newGroupOpen, setNewGroupOpen] = useState(false);
   const [archivingBot, setArchivingBot] = useState<Bot | null>(null);
   const [archivedOpen, setArchivedOpen] = useState(false);
   const [pendingArchivedBotId, setPendingArchivedBotId] = useState<string | null>(null);
@@ -1321,75 +1386,8 @@ export default function BotRosterSidebar({ chrome = "full" }: { chrome?: "full" 
     }
   };
 
-  const [pendingCreatedBotId, setPendingCreatedBotId] = useState<string | null>(null);
-  const [creatingBot, setCreatingBot] = useState(false);
-  const creatingBotRef = useRef(false);
-  const handleNewBot = () => setNewBotOpen(true);
-  const handleNewGroup = () => setNewGroupOpen(true);
-  const handleCreateBot = ({ name, avatar }: { name: string; avatar: BotAvatar }) =>
-    runCreateBotOnce(creatingBotRef, async () => {
-      if (environmentId === null) {
-        toastManager.add({
-          type: "error",
-          title: t("Connect an environment first"),
-        });
-        return;
-      }
-      setCreatingBot(true);
-      try {
-        const botId = BotId.make(`bot-${randomUUID()}`);
-        const result = await createBotCommand({
-          environmentId,
-          input: {
-            botId,
-            name: name.trim(),
-            title: "Assistant",
-            label: null,
-            description: null,
-            avatar,
-            engine: null,
-            sandbox: null,
-            runtimeMode: DEFAULT_BOT_RUNTIME_MODE,
-            usageCap: null,
-            groupId: null,
-          },
-        });
-        if (result._tag === "Failure") {
-          toastManager.add({ type: "error", title: t("Could not create bot") });
-          return;
-        }
-        setNewBotOpen(false);
-        setPendingCreatedBotId(botId);
-      } finally {
-        setCreatingBot(false);
-      }
-    });
-
-  const handleCreateGroup = async (input: NewGroupInput) => {
-    if (environmentId === null) {
-      toastManager.add({
-        type: "error",
-        title: t("Connect an environment first"),
-      });
-      return;
-    }
-    const groupId = GroupId.make(`group-${randomUUID()}`);
-    const result = await createGroupCommand({
-      environmentId,
-      input: {
-        groupId,
-        name: input.name,
-        bossBotId: BotId.make(input.bossBotId),
-        specialistBotIds: input.specialistBotIds.map((botId) => BotId.make(botId)),
-      },
-    });
-    if (result._tag === "Failure") {
-      toastManager.add({ type: "error", title: t("Could not create group") });
-      return;
-    }
-    setNewGroupOpen(false);
-    void navigate({ to: "/groups/$groupId", params: { groupId } });
-  };
+  const handleNewBot = () => openRosterCreate("bot");
+  const handleNewGroup = () => openRosterCreate("group");
 
   const handleSelectGroup = useCallback(
     (group: Group) => {
@@ -1397,16 +1395,6 @@ export default function BotRosterSidebar({ chrome = "full" }: { chrome?: "full" 
     },
     [navigate],
   );
-
-  useEffect(() => {
-    if (pendingCreatedBotId === null) return;
-    const bot = bots.find((candidate) => candidate.id === pendingCreatedBotId);
-    if (!bot) return;
-    const store = useRosterStore.getState();
-    store.selectBot(bot.id);
-    setPendingCreatedBotId(null);
-    void navigate({ to: "/", replace: true });
-  }, [bots, navigate, pendingCreatedBotId]);
 
   return (
     <>
@@ -1591,7 +1579,7 @@ export default function BotRosterSidebar({ chrome = "full" }: { chrome?: "full" 
                             <RosterDragBoundary
                               key="pinned-header"
                               marker="pinned-header"
-                              label={t("Pinned")}
+                              label={t("Favorites")}
                               visible={dragging}
                               isDropTarget={dragTargetZone === "pinned"}
                             />
@@ -1642,8 +1630,25 @@ export default function BotRosterSidebar({ chrome = "full" }: { chrome?: "full" 
                 </SortableContext>
               </DndContext>
               {visibleBots.length === 0 && visibleGroups.length === 0 ? (
-                <div className="px-2 py-6 text-center text-sm text-sidebar-muted-foreground">
-                  {t("No bots match")}
+                <div className="flex flex-col items-center gap-2 px-2 py-6 text-sm text-sidebar-muted-foreground">
+                  {t("No chats match")}
+                  {/* The roster filters names; messages live in the command palette's search. */}
+                  {searching ? (
+                    <button
+                      type="button"
+                      data-testid="roster-search-messages"
+                      className="flex max-w-full items-center gap-1.5 rounded-md px-2 py-1 text-sidebar-foreground outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-ring"
+                      onClick={() => {
+                        openCommandPaletteSearch(query.trim());
+                        setQuery("");
+                      }}
+                    >
+                      <SearchIcon className="size-3.5 shrink-0" />
+                      <span className="truncate">
+                        {t("Search messages for “{query}”", { query: query.trim() })}
+                      </span>
+                    </button>
+                  ) : null}
                 </div>
               ) : null}
             </SidebarGroup>
@@ -1735,22 +1740,6 @@ export default function BotRosterSidebar({ chrome = "full" }: { chrome?: "full" 
           </MenuPopup>
         </Menu>
       </div>
-      {newBotOpen ? (
-        <NewBotDialog
-          open
-          submitting={creatingBot}
-          onOpenChange={setNewBotOpen}
-          onCreate={(input) => void handleCreateBot(input)}
-        />
-      ) : null}
-      {newGroupOpen ? (
-        <NewGroupDialog
-          open
-          bots={bots}
-          onOpenChange={setNewGroupOpen}
-          onCreate={(input) => void handleCreateGroup(input)}
-        />
-      ) : null}
       <AlertDialog
         open={archivingBot !== null}
         onOpenChange={(open) => {

@@ -6,21 +6,20 @@ import * as NodePath from "node:path";
 import { AuthStorage } from "@mastra/code-sdk/auth/storage";
 import { harnessCredentialIssue } from "../HarnessProviderStatus.ts";
 import { resolveClaudeApiModelId } from "./ClaudeProvider.ts";
-import {
-  createMcpManager,
-  type McpManager,
-  type McpServerConfig,
-} from "@mastra/code-sdk/mcp/index";
+import { createMcpManager, type McpServerConfig } from "@mastra/code-sdk/mcp/index";
 import { TOOL_NAME_OVERRIDES } from "@mastra/code-sdk/tool-names";
 import type {
   AgentControllerEvent,
   MastraDBMessage,
   MastraMessagePart,
 } from "@mastra/core/agent-controller";
+import type { AgentSignalContents } from "@mastra/core/agent";
 import { Workspace } from "@mastra/core/workspace";
 import {
   AkeruUsageReservationId,
   CommandId,
+  type ChatCard,
+  chatCardFallbackText,
   EventId,
   MessageId,
   ProviderDriverKind,
@@ -52,6 +51,13 @@ import {
   type OrchestrationReadModel,
   AKERU_CREATE_ROUTINE_TOOL_NAME,
   decodeAkeruToolInput,
+  type AkeruFollowUpInput,
+  type AkeruToolWorkspaceType,
+  type ApprovalRule,
+  approvalRuleDecision,
+  approvalRuleOverride,
+  isQuietRunThreadId,
+  runtimeModeTrustsUserComputer,
 } from "@akeru/contracts";
 import { driverSupportsDelegation } from "@akeru/shared/delegationProviders";
 import { HostProcessPlatform } from "@akeru/shared/hostProcess";
@@ -116,6 +122,11 @@ import {
 } from "../../subscription-auth/service.ts";
 import {
   akeruActionNeedsApproval,
+  akeruApprovalAction,
+  akeruApprovalRequestType,
+  akeruToolCallRuleAction,
+  isReadOnlyConnectorTool,
+  LOCAL_FILE_TOOL_NAMES,
   akeruToolCategory,
   makeAkeruMastraHarness,
   criticalAkeruAction,
@@ -126,6 +137,8 @@ import {
   type AkeruMastraHarnessOptions,
   type AkeruMastraSession,
 } from "../AkeruMastraHarness.ts";
+import { postCardRevision } from "../cardReplacement.ts";
+import { type CardSendGrant, cardSendGrantCovers } from "../cardSendGrant.ts";
 import { createAkeruBotTurnInstructions } from "../AkeruAgentInstructions.ts";
 import type { ProviderInstanceRoutingInfo } from "../Services/ProviderAdapterRegistry.ts";
 import { createAkeruChannelRuntime, type AkeruChannelRuntime } from "../AkeruChannelRuntime.ts";
@@ -146,6 +159,13 @@ import {
 } from "../AkeruWorkerRuntime.ts";
 import { makeAkeruRuntimeSeam } from "../AkeruRuntimeSeam.ts";
 import {
+  makeQuietRunTools,
+  type QuietRunTools,
+  QUIET_RUN_DECLINE_MESSAGE,
+  QUIET_RUN_NO_ANSWER,
+} from "../QuietRunTools.ts";
+import { QuietRuns } from "../../routines/QuietRuns.ts";
+import {
   AKERU_CHILD_WAIT_DEFAULT_TIMEOUT,
   AKERU_ROUTINE_REVIEW_TIMEOUT,
   makePendingWaiters,
@@ -155,6 +175,7 @@ import {
   createAkeruPluginRuntime,
   type AkeruPluginRuntimeOptions,
 } from "../AkeruCatalogToolHandlers.ts";
+import { akeruSettingsCatalogHandlers, rememberThreadTimezone } from "../AkeruSettingsTools.ts";
 import {
   akeruWebSearchUnavailable,
   createAkeruWebFetch,
@@ -206,6 +227,8 @@ import {
 } from "../Services/AgentController.ts";
 import { LegacyProviderBridge } from "../Services/LegacyProviderBridge.ts";
 import { RoutineDraftDispatcher } from "../../routines/RoutineDraftDispatcher.ts";
+import { RoutineMailboxes, resolveRoutineMailbox } from "../../routines/mail/Mailboxes.ts";
+import { onceScheduleHasPassed } from "../../routines/schedule.ts";
 import { MemoryApprovals } from "../../memory/MemoryApprovals.ts";
 
 const DEFAULT_MODE_ID = "build";
@@ -269,6 +292,14 @@ interface ActiveTurn {
   reasoningTokens: number;
   memoryQueued: boolean;
   assistantText: string;
+  /** Between Mastra's agent_start and agent_end for a run of this turn. */
+  modelRunning: boolean;
+  /**
+   * User messages steered into this turn, keyed by Mastra signal id, that the
+   * model has not read yet. Each one is removed when its signal appears in the
+   * run's transcript; Stop sends the rest as the next turn.
+   */
+  readonly unreadSteers: Map<string, PendingTurn>;
 }
 
 interface PendingTurn {
@@ -281,6 +312,8 @@ interface PendingTurn {
   readonly entityMemoryAccess: AkeruMemoryThreadAccess | undefined;
   readonly reviewInput: string;
   readonly hiddenWake: boolean;
+  /** A routine run's message, which never joins another turn. */
+  readonly routineRun: boolean;
   readonly delegationResults: string | undefined;
 }
 
@@ -322,6 +355,7 @@ interface ActiveSession {
 interface PendingApproval {
   readonly toolName: string;
   readonly action: string;
+  readonly requestType: ReturnType<typeof akeruApprovalRequestType>;
 }
 
 interface LegacyTurnMemoryState {
@@ -395,6 +429,75 @@ export function createAkeruMastraAuthStorage(secretsDir: string): AuthStorage {
 
 const MISSING_SUSPENDED_RUN = "AGENT_SEND_STREAM_RESUME_NO_SUSPENDED_THREAD_RUN";
 const RESUME_FAILED_MESSAGE = "This response could not resume. Send your reply again.";
+
+/**
+ * `ifIdle` for a steered message. Session.sendSignal forwards it to the agent's
+ * signal router, which reads `behavior` even though the session type lists only
+ * `attributes`. "discard" stops a message that missed the run from starting a
+ * run outside Akeru's turn tracking; the caller queues it as a turn instead.
+ */
+const DISCARD_WHEN_IDLE = { attributes: {}, behavior: "discard" as const };
+
+/** Mastra bails out of an aborted stream after 5 seconds. */
+const STOPPED_RUN_END_TIMEOUT_MS = 6_000;
+
+/**
+ * The conditions under which Session.sendSignal dispatches onto the running
+ * model run instead of preparing a new one.
+ */
+function mastraRunAcceptsSteer(session: MastraSession): boolean {
+  return (
+    session.run.isRunning() &&
+    !session.run.isAbortRequested() &&
+    session.run.getRunId() !== null &&
+    session.stream.activeRunId() !== null
+  );
+}
+
+/**
+ * Resolves once a run aborted by Stop has emitted its agent_end, or returns
+ * undefined when no such run is ending. A turn that starts sooner would take
+ * that late agent_end as its own ending.
+ */
+function waitForStoppedRunEnd(session: MastraSession): Promise<void> | undefined {
+  if (!session.run.isAbortRequested() || session.run.getRunId() === null) return undefined;
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      unsubscribe();
+      resolve();
+    };
+    const timer = setTimeout(done, STOPPED_RUN_END_TIMEOUT_MS);
+    const unsubscribe = session.subscribe((event) => {
+      if (event.type === "agent_end") done();
+    });
+  });
+}
+
+/** Signal contents for a turn message, attaching files the way Session.sendMessage does. */
+function steerContents(message: PendingTurn["message"]): AgentSignalContents {
+  const files = message.files ?? [];
+  if (files.length === 0) return message.content;
+  return [
+    { type: "text", text: message.content },
+    ...files.map((file) => {
+      if (file.mediaType.startsWith("text/") || file.mediaType === "application/json") {
+        const text = Buffer.from(file.data, "base64").toString("utf-8");
+        const fence = "`".repeat(
+          Math.max(3, ...Array.from(text.matchAll(/`+/g), (match) => match[0].length + 1)),
+        );
+        const label = file.filename ? `[File: ${file.filename}]` : "[Attached file]";
+        return { type: "text" as const, text: `${label}\n${fence}\n${text}\n${fence}` };
+      }
+      return {
+        type: "file" as const,
+        data: file.data,
+        mediaType: file.mediaType,
+        ...(file.filename ? { filename: file.filename } : {}),
+      };
+    }),
+  ];
+}
 
 function isMissingSuspendedRun(detail: string): boolean {
   return (
@@ -576,32 +679,40 @@ export function mcpServerIdForToolName(
     .find((serverId) => toolName.startsWith(`${serverId}_`));
 }
 
+/**
+ * Mastra's category policy for one runtime mode. An auto-review rule that asks
+ * before commands on the user's computer keeps the execute category asking in
+ * Auto and Full access too.
+ */
 function permissionPolicy(
   runtimeMode: RuntimeMode,
   category: ReturnType<typeof akeruToolCategory>,
+  rules: ReadonlyArray<ApprovalRule> = [],
+  workspaceType?: AkeruToolWorkspaceType,
 ): "allow" | "ask" {
+  if (
+    category === "execute" &&
+    workspaceType !== "cloud" &&
+    approvalRuleDecision(rules, "user-computer") === "ask"
+  ) {
+    return "ask";
+  }
   if (runtimeMode === "full-access" || runtimeMode === "auto") return "allow";
   if (category === "read") return "allow";
   if (runtimeMode === "auto-accept-edits" && category === "edit") return "allow";
   return "ask";
 }
 
-function mcpToolNeedsApproval(manager: McpManager | undefined, toolName: string): boolean {
-  const tool = manager?.getTools()?.[toolName] as
-    | { readonly mcp?: { readonly annotations?: { readonly readOnlyHint?: boolean } } }
-    | undefined;
-  if (tool) return tool.mcp?.annotations?.readOnlyHint !== true;
+/**
+ * Whether a tool that is no connected-app tool can change something outside
+ * the chat, so its review offers a one-use approval.
+ */
+function toolNeedsOneUseApproval(toolName: string): boolean {
   // Akeru's own tools declare their risk; plain workspace tools follow the bot's mode.
   const akeruTool = AKERU_TOOL_CATALOG.find((entry) => entry.id === toolName);
   if (akeruTool) return akeruTool.approval !== "none";
   if (isMemoryToolId(toolName)) return false;
   return !BUILTIN_MASTRA_TOOL_NAMES.has(toolName);
-}
-
-function approvalDetail(toolName: string, action: string | null, oneUse: boolean): string {
-  if (!oneUse) return `Allow ${toolName}?`;
-  const target = action ? `${action} action with ${toolName}` : `action with ${toolName}`;
-  return `Approve this ${target}? This approval applies only to the pending action. It cannot undo completed work.`;
 }
 
 /**
@@ -768,8 +879,10 @@ const make = (options?: AgentControllerLiveOptions) =>
     // are interrupted when the layer scope closes.
     const { runPromise, fork, forkPromise } = yield* makeAkeruRuntimeSeam;
     const routineDraftDispatcher = yield* Effect.serviceOption(RoutineDraftDispatcher);
+    const routineMailboxes = yield* Effect.serviceOption(RoutineMailboxes);
     const memoryApprovals = yield* Effect.serviceOption(MemoryApprovals);
     const routineDispatcher = Option.getOrUndefined(routineDraftDispatcher);
+    const quietRuns = Option.getOrUndefined(yield* Effect.serviceOption(QuietRuns));
     const mutationLock = yield* Semaphore.make(1);
     const runtimeEvents = yield* PubSub.unbounded<ProviderRuntimeEvent>();
     const orchestrationEngine = yield* Effect.serviceOption(OrchestrationEngineService);
@@ -783,6 +896,10 @@ const make = (options?: AgentControllerLiveOptions) =>
       NonNullable<ProviderInstanceRoutingInfo["mastraConnection"]>
     >();
     const sessions = new Map<string, ActiveSession>();
+    const cardSendGrants = new Map<
+      string,
+      { readonly grant: CardSendGrant; usedFor: string | null }
+    >();
     // Tool calls consume no model tokens, so their entries hold no cap while they run.
     // `persisted` is false when the start write failed; finish then writes the whole entry.
     const toolUsageStarts = new Map<
@@ -840,6 +957,7 @@ const make = (options?: AgentControllerLiveOptions) =>
       threadId: ThreadId,
       providerInstanceId: ProviderInstanceId,
       memoryHandler?: AkeruMemoryToolHandler,
+      akeruTools = false,
     ) =>
       Effect.gen(function* () {
         // Matches ProviderService's capabilities: an unreadable settings file withholds both.
@@ -857,6 +975,8 @@ const make = (options?: AgentControllerLiveOptions) =>
           ...(previewEnabled ? (["preview"] as const) : []),
           ...(imageEnabled ? (["image"] as const) : []),
           ...(memoryHandler ? (["memory"] as const) : []),
+          // Bots outside Mastra reach the settings, card, and routine tools over MCP.
+          ...(akeruTools ? (["akeru"] as const) : []),
         ]);
         if (capabilities.size === 0) {
           yield* clearPreviewMcpSession(threadId);
@@ -903,6 +1023,8 @@ const make = (options?: AgentControllerLiveOptions) =>
         readonly threadId: string;
         readonly input: AkeruCreateRoutineInput;
         readonly timezone: string;
+        /** Set when the review changes an existing routine instead of creating one. */
+        readonly routineId?: RoutineId;
       },
       unknown,
       Error
@@ -928,6 +1050,67 @@ const make = (options?: AgentControllerLiveOptions) =>
             cause,
           }),
       });
+
+    // The environment's auto-review rules. Approval checks run inside Mastra
+    // callbacks and must answer synchronously, so the rules are cached here and
+    // refreshed from settings on every session start and settings change.
+    let approvalRules: ReadonlyArray<ApprovalRule> = [];
+    const refreshApprovalRules = Option.isSome(serverSettings)
+      ? serverSettings.value.getSettings.pipe(
+          Effect.tap((settings) =>
+            Effect.sync(() => {
+              approvalRules = settings.approvalRules;
+            }),
+          ),
+          // An unreadable settings file keeps the last rules that were read.
+          Effect.ignoreCause({ log: true }),
+        )
+      : Effect.void;
+    /**
+     * Sets Mastra's category policies for a session's mode and the current
+     * rules. Workspace file tools also get their own policy: with "Use my
+     * computer" set to ask, local reads and edits reach the approval review,
+     * which then asks; without it they follow their category.
+     */
+    const applyCategoryPolicies = (
+      session: MastraSession,
+      runtimeMode: RuntimeMode,
+      workspaceType: AkeruToolWorkspaceType,
+    ) =>
+      Effect.forEach(
+        ["read", "edit", "execute", "mcp", "other"] as const,
+        (category) =>
+          runMastra("permissions.setForCategory", () =>
+            session.permissions.setForCategory({
+              category,
+              policy: permissionPolicy(runtimeMode, category, approvalRules, workspaceType),
+            }),
+          ),
+        { discard: true },
+      ).pipe(
+        Effect.andThen(
+          Effect.forEach(
+            LOCAL_FILE_TOOL_NAMES,
+            (toolName) =>
+              runMastra("permissions.setForTool", () =>
+                session.permissions.setForTool({
+                  toolName,
+                  policy:
+                    workspaceType !== "cloud" &&
+                    approvalRuleDecision(approvalRules, "user-computer") === "ask"
+                      ? "ask"
+                      : permissionPolicy(
+                          runtimeMode,
+                          akeruToolCategory(toolName),
+                          approvalRules,
+                          workspaceType,
+                        ),
+                }),
+              ),
+            { discard: true },
+          ),
+        ),
+      );
 
     yield* Effect.sync(() => {
       NodeFS.mkdirSync(config.stateDir, { recursive: true, mode: 0o700 });
@@ -963,6 +1146,7 @@ const make = (options?: AgentControllerLiveOptions) =>
     const botMemoryStore = options?.botMemoryStore ?? new BotMemoryStore(config.stateDir);
     const memoryTurnHarness = new AkeruMemoryTurnHarness(botMemoryStore);
     const toolRuntime = createAkeruToolRuntime({
+      approvalRules: () => approvalRules,
       onUserActionRequired: (input) => {
         recordUserActionIncident(botInbox, input);
       },
@@ -1099,8 +1283,13 @@ const make = (options?: AgentControllerLiveOptions) =>
       if (Option.isNone(projectionSnapshotQuery)) {
         return { ...access, groupMemberBotIds: [] };
       }
-      const snapshot = await runPromise(projectionSnapshotQuery.value.getSnapshot());
-      const group = snapshot.groups.find((candidate) => candidate.id === access.groupId);
+      const query = projectionSnapshotQuery.value;
+      const groupId = access.groupId;
+      const group = query.getGroupById
+        ? Option.getOrUndefined(await runPromise(query.getGroupById(groupId)))
+        : (await runPromise(query.getSnapshot())).groups.find(
+            (candidate) => candidate.id === groupId,
+          );
       if (!group) return undefined;
       const groupMemberBotIds = group.members
         .filter((member) => member.kind === "bot")
@@ -1139,24 +1328,26 @@ const make = (options?: AgentControllerLiveOptions) =>
       return packet.rendered ? `<entity-memory>\n${packet.rendered}\n</entity-memory>` : "";
     };
     const memoryHandlers = (
-      access: AkeruMemoryThreadAccess | undefined,
+      grantedAccess: AkeruMemoryThreadAccess | undefined,
       allowedScopes: AkeruDelegationAccessGrant["memoryScopes"],
     ) => {
-      const resolved = memoryAccessFor(access);
-      if (!resolved) return undefined;
+      const grantedResolved = memoryAccessFor(grantedAccess);
+      if (!grantedResolved) return undefined;
       const scopes = new Set(allowedScopes);
       const targets = new Set<AkeruMemoryDocumentTarget>();
       if (scopes.has("private")) targets.add("user");
       if (scopes.has("bot")) targets.add("memory");
-      if (resolved.groupId !== null && scopes.has("group")) targets.add("group");
+      if (grantedResolved.groupId !== null && scopes.has("group")) targets.add("group");
       const canShare =
         scopes.has("project") ||
         scopes.has("workspace") ||
-        (resolved.groupId !== null && scopes.has("group"));
+        (grantedResolved.groupId !== null && scopes.has("group"));
       if (targets.size === 0 && !(canShare && Option.isSome(memoryApprovals))) return undefined;
       // Shared facts go through MemoryApprovals, which saves them directly in
       // auto mode or opens an approval card and inbox item in ask mode.
-      const shareFact: AkeruMemoryShareFact | undefined =
+      const shareFactFor = (
+        access: AkeruMemoryThreadAccess | undefined,
+      ): AkeruMemoryShareFact | undefined =>
         access && Option.isSome(memoryApprovals)
           ? async (request) => {
               if (!scopes.has(request.scope)) {
@@ -1180,12 +1371,6 @@ const make = (options?: AgentControllerLiveOptions) =>
               return { status: result.status };
             }
           : undefined;
-      const handler = createBotMemoryToolHandler(
-        botMemoryStore,
-        resolved,
-        targets,
-        shareFact,
-      ).memory;
       // The memory settings gate is enforced at call time: a handler captured
       // while Memory was on must deny calls after it is turned off, and a
       // "Private bot memory" toggle applies without rebuilding the session.
@@ -1206,7 +1391,20 @@ const make = (options?: AgentControllerLiveOptions) =>
             throw new Error("Private bot memory is disabled.");
           }
         }
-        return handler(input);
+        // Group membership can change mid-session; a removed bot loses group memory at once.
+        const access = Option.isSome(projectionSnapshotQuery)
+          ? await refreshEntityMemoryAccess(grantedAccess)
+          : grantedAccess;
+        const resolved = memoryAccessFor(access);
+        if (!access || !resolved) {
+          throw new Error("The bot is no longer a member of this group.");
+        }
+        return createBotMemoryToolHandler(
+          botMemoryStore,
+          resolved,
+          targets,
+          shareFactFor(access),
+        ).memory(input);
       };
       return { memory: guarded };
     };
@@ -1413,6 +1611,122 @@ const make = (options?: AgentControllerLiveOptions) =>
         ...(stopAgent ? { stop: (request) => stopAgent(parent(), request) } : {}),
       };
     };
+    // An email routine reads a connected mailbox. A bot may leave it out when only
+    // one is connected; with none, the bot learns to ask for one before any review.
+    const withRoutineMailbox = (input: AkeruCreateRoutineInput) => {
+      const schedule = input.schedule;
+      if (schedule.kind !== "email" || Option.isNone(routineMailboxes)) {
+        return Promise.resolve(input);
+      }
+      return runPromise(routineMailboxes.value.list).then((mailboxes) => {
+        const resolved = resolveRoutineMailbox(mailboxes, schedule.mailboxId);
+        if ("error" in resolved) throw new Error(resolved.error);
+        return { ...input, schedule: { ...schedule, mailboxId: resolved.mailboxId } };
+      });
+    };
+    // Saves a new routine, or changes to an existing one. In "Ask me first" it
+    // opens a review card with the proposed details and waits for the answer.
+    const openRoutineReview = (
+      threadId: string,
+      input: AkeruCreateRoutineInput,
+      routineId?: RoutineId,
+    ) => {
+      const active = sessions.get(threadId);
+      const timezone = active?.toolSession.timezone;
+      if (!timezone) {
+        return Promise.reject(
+          new Error(
+            routineId
+              ? "Send a message before changing a routine."
+              : "Send a message before creating a routine.",
+          ),
+        );
+      }
+      // The user should not review a reminder that could never run.
+      const schedule = input.schedule;
+      if (schedule.kind === "once" && onceScheduleHasPassed(schedule, timezone, Date.now())) {
+        return Promise.reject(
+          new Error(
+            `${schedule.date} at ${schedule.time} has already passed in ${timezone}. A one-time routine needs a future date and time.`,
+          ),
+        );
+      }
+      // Only "Ask me first" reviews a routine. The other modes trust the bot to
+      // act, so the routine is saved at once, as an accepted review would.
+      if (routineDispatcher && runtimeModeTrustsUserComputer(active.runtimeMode)) {
+        return runPromise(
+          (routineId
+            ? routineDispatcher.updateApprovedForThread(
+                ThreadIdBrand(threadId),
+                routineId,
+                timezone,
+                input,
+              )
+            : routineDispatcher.createApprovedForThread(ThreadIdBrand(threadId), timezone, input)
+          ).pipe(Effect.mapError((cause) => new Error(cause.message))),
+        );
+      }
+      const requestId = `routine-${NodeCrypto.randomUUID()}`;
+      return runPromise(
+        pendingRoutineRequests
+          .wait(
+            requestId,
+            { threadId, input, timezone, ...(routineId ? { routineId } : {}) },
+            {
+              timeout: AKERU_ROUTINE_REVIEW_TIMEOUT,
+              timeoutMessage: routineId
+                ? "The routine review expired without a response. Ask again to change the routine."
+                : "The routine review expired without a response. Ask again to create the routine.",
+              onOpen: () => {
+                if (active.activeTurn) active.activeTurn.waiting = true;
+                publishSessionState(ThreadIdBrand(threadId), active, "waiting");
+                publish({
+                  ...baseEvent(ThreadIdBrand(threadId), active, active.activeTurn?.turnId),
+                  requestId: RuntimeRequestId.make(requestId),
+                  type: "request.opened",
+                  payload: {
+                    requestType: "dynamic_tool_call",
+                    detail: routineId ? "Review routine changes" : "Review routine",
+                    toolName: AKERU_CREATE_ROUTINE_TOOL_NAME,
+                    args: { ...input, timezone, ...(routineId ? { routineId } : {}) },
+                    options: [
+                      { decision: "accept", label: routineId ? "Save changes" : "Create routine" },
+                      { decision: "decline", label: "Cancel" },
+                    ],
+                  },
+                });
+              },
+            },
+          )
+          .pipe(
+            Effect.tapErrorTag("PendingWaiterTimeoutError", () =>
+              Effect.sync(() => {
+                // Close the review card so the chat no longer waits on the user.
+                const current = sessions.get(threadId);
+                if (!current?.activeTurn) return;
+                current.activeTurn.waiting = turnStillWaiting(threadId, current);
+                publish({
+                  ...baseEvent(ThreadIdBrand(threadId), current, current.activeTurn.turnId),
+                  requestId: RuntimeRequestId.make(requestId),
+                  type: "request.resolved",
+                  payload: {
+                    requestType: "dynamic_tool_call" as const,
+                    decision: "cancel",
+                    actor: "system",
+                    target: AKERU_CREATE_ROUTINE_TOOL_NAME,
+                    outcome: "cancelled",
+                  },
+                });
+                publishSessionState(
+                  ThreadIdBrand(threadId),
+                  current,
+                  current.activeTurn.waiting ? "waiting" : "running",
+                );
+              }),
+            ),
+          ),
+      );
+    };
     const makeMastraHarness = options?.makeMastraHarness ?? makeAkeruMastraHarness;
     const bundle = yield* makeMastraHarness({
       authStorage,
@@ -1455,6 +1769,34 @@ const make = (options?: AgentControllerLiveOptions) =>
         );
         await update;
       },
+      connectorApproval: (threadId, toolName, input) => {
+        const active = sessions.get(threadId);
+        if (!active) return { trustsUserComputer: false, reviewWrite: false };
+        const trustsUserComputer = runtimeModeTrustsUserComputer(active.runtimeMode);
+        const mcpTool = sessionResources.getMcpTool(threadId, toolName);
+        // Only connected apps follow the connected-apps rule; "Always allow in
+        // this chat" covers the tool until the chat ends.
+        if (
+          !mcpTool ||
+          mcpTool.preview ||
+          isReadOnlyConnectorTool(mcpTool.tool) ||
+          active.connectorSessionApprovals.has(toolName)
+        ) {
+          return { trustsUserComputer, reviewWrite: false };
+        }
+        const rule = approvalRuleOverride(
+          approvalRules,
+          akeruToolCallRuleAction(toolName, input, {
+            connectorTool: { readOnly: false },
+            workspaceType: active.toolSession.workspaceType,
+          }),
+          trustsUserComputer,
+        );
+        return {
+          trustsUserComputer,
+          reviewWrite: rule === "ask" || (rule === undefined && !trustsUserComputer),
+        };
+      },
       getThreadTools: (threadId) => sessionResources.getConnectorTools(threadId),
       // Durable queue rows can drain before any client opens the thread (for
       // example right after a server restart), so the activity must not
@@ -1496,13 +1838,79 @@ const make = (options?: AgentControllerLiveOptions) =>
           }),
         );
       },
+      // In a card reply turn, a send-class call that carries the card's
+      // addresses skips approval: the user already chose Send on that draft.
+      // The grant lasts for the turn, so a repeated approval check agrees.
+      consumeCardSendGrant: (threadId: string, toolName: string, args: unknown) => {
+        const entry = cardSendGrants.get(threadId);
+        // The tool's own name must say it sends; arguments such as a shell
+        // command never qualify a call for the grant.
+        const action = criticalAkeruAction(toolName);
+        const sendsMessage =
+          action === "send" || (action === "publish" && /message|post|reply|chat/i.test(toolName));
+        if (!entry || !sendsMessage) return false;
+        if (!cardSendGrantCovers(entry.grant, args)) return false;
+        const payload = `${toolName}:${JSON.stringify(args ?? null)}`;
+        if (entry.usedFor === null) entry.usedFor = payload;
+        // One payload per grant; a repeated approval check of that call agrees.
+        return entry.usedFor === payload;
+      },
+      // Cards post as finished assistant messages in the running turn, so they
+      // sit in the chat where the bot raised them and outlive the turn.
+      ...(Option.isSome(orchestrationEngine)
+        ? {
+            sendCard: async (threadId: string, card: ChatCard, replacesCardId?: string) => {
+              const active = sessions.get(threadId);
+              // A quiet run's card goes to its chat as the bot, outside any turn.
+              const quietClaim = isQuietRunThreadId(threadId)
+                ? await quietRunTools?.claimCard(threadId)
+                : undefined;
+              const messageId =
+                quietClaim?.messageId ?? MessageId.make(`card-${NodeCrypto.randomUUID()}`);
+              const command = {
+                type: "thread.message.card.post" as const,
+                commandId: CommandId.make(`server:card:${messageId}`),
+                threadId: quietClaim?.targetThreadId ?? ThreadIdBrand(threadId),
+                messageId,
+                text: chatCardFallbackText(card),
+                card,
+                ...(quietClaim
+                  ? { respondingBotId: quietClaim.botId }
+                  : active?.activeTurn?.turnId
+                    ? { turnId: active.activeTurn.turnId }
+                    : {}),
+                createdAt: nowIso(),
+              };
+              if (quietClaim) {
+                await runPromise(orchestrationEngine.value.dispatch(command));
+                await quietRunTools?.rememberCard(threadId, quietClaim, chatCardFallbackText(card));
+                return { status: "shown" as const, cardId: messageId, replaced: false };
+              }
+              const replaced = await runPromise(
+                postCardRevision({
+                  messages: Option.getOrUndefined(projectionMessages),
+                  dispatch: orchestrationEngine.value.dispatch,
+                  command,
+                  replacesCardId:
+                    replacesCardId === undefined ? undefined : MessageId.make(replacesCardId),
+                }),
+              );
+              return { status: "shown" as const, cardId: messageId, replaced };
+            },
+          }
+        : {}),
       ...(routineDispatcher
         ? {
             listRoutines: (threadId: string) =>
               runPromise(
-                routineDispatcher
-                  .listForThread(ThreadIdBrand(threadId))
-                  .pipe(Effect.map((routines) => ({ routines: [...routines] }))),
+                routineDispatcher.listForThread(ThreadIdBrand(threadId)).pipe(
+                  Effect.map((routines) => ({
+                    routines: routines.map((routine) => ({
+                      ...routine,
+                      schedule: JSON.stringify(routine.schedule),
+                    })),
+                  })),
+                ),
               ),
             deleteRoutines: (threadId: string, routineIds: ReadonlyArray<string>) =>
               runPromise(
@@ -1518,71 +1926,35 @@ const make = (options?: AgentControllerLiveOptions) =>
                     })),
                   ),
               ),
-            createRoutine: (threadId: string, input: AkeruCreateRoutineInput) => {
-              const active = sessions.get(threadId);
-              const timezone = active?.toolSession.timezone;
-              if (!timezone) {
-                return Promise.reject(new Error("Send a message before creating a routine."));
-              }
-              const requestId = `routine-${NodeCrypto.randomUUID()}`;
-              return runPromise(
-                pendingRoutineRequests
-                  .wait(
-                    requestId,
-                    { threadId, input, timezone },
-                    {
-                      timeout: AKERU_ROUTINE_REVIEW_TIMEOUT,
-                      timeoutMessage:
-                        "The routine review expired without a response. Ask again to create the routine.",
-                      onOpen: () => {
-                        if (active.activeTurn) active.activeTurn.waiting = true;
-                        publishSessionState(ThreadIdBrand(threadId), active, "waiting");
-                        publish({
-                          ...baseEvent(ThreadIdBrand(threadId), active, active.activeTurn?.turnId),
-                          requestId: RuntimeRequestId.make(requestId),
-                          type: "request.opened",
-                          payload: {
-                            requestType: "dynamic_tool_call",
-                            detail: "Review routine",
-                            toolName: AKERU_CREATE_ROUTINE_TOOL_NAME,
-                            args: { ...input, timezone },
-                            options: [
-                              { decision: "accept", label: "Create routine" },
-                              { decision: "decline", label: "Cancel" },
-                            ],
-                          },
-                        });
-                      },
-                    },
-                  )
-                  .pipe(
-                    Effect.tapErrorTag("PendingWaiterTimeoutError", () =>
-                      Effect.sync(() => {
-                        // Close the review card so the chat no longer waits on the user.
-                        const current = sessions.get(threadId);
-                        if (!current?.activeTurn) return;
-                        current.activeTurn.waiting = turnStillWaiting(threadId, current);
-                        publish({
-                          ...baseEvent(ThreadIdBrand(threadId), current, current.activeTurn.turnId),
-                          requestId: RuntimeRequestId.make(requestId),
-                          type: "request.resolved",
-                          payload: {
-                            requestType: "dynamic_tool_call" as const,
-                            decision: "cancel",
-                            actor: "system",
-                            target: AKERU_CREATE_ROUTINE_TOOL_NAME,
-                            outcome: "cancelled",
-                          },
-                        });
-                        publishSessionState(
-                          ThreadIdBrand(threadId),
-                          current,
-                          current.activeTurn.waiting ? "waiting" : "running",
-                        );
-                      }),
-                    ),
-                  ),
-              );
+            createRoutine: (threadId: string, input: AkeruCreateRoutineInput) =>
+              withRoutineMailbox(input).then((reviewed) => openRoutineReview(threadId, reviewed)),
+            updateRoutine: (threadId: string, routineId: string, input: AkeruCreateRoutineInput) =>
+              withRoutineMailbox(input).then((reviewed) =>
+                openRoutineReview(threadId, reviewed, RoutineId.make(routineId)),
+              ),
+          }
+        : {}),
+      ...(quietRuns
+        ? {
+            isQuietThread: isQuietRunThreadId,
+            followUp: {
+              // Follow-ups need a bot whose proactivity is not off; workers never get them.
+              available: async (threadId: string) => {
+                const botId = sessions.get(threadId)?.toolSession.botId;
+                return botId !== undefined && !isWorkerThreadId(ThreadIdBrand(threadId))
+                  ? runPromise(quietRuns.followUpsAllowed(botId))
+                  : false;
+              },
+              run: async (threadId: string, request: AkeruFollowUpInput) => {
+                const session = sessions.get(threadId)?.toolSession;
+                if (!session?.botId) throw new Error("Follow-ups need a bot chat.");
+                return quietRunTools!.followUp({
+                  threadId,
+                  botId: session.botId,
+                  timezone: session.timezone ?? null,
+                  request,
+                });
+              },
             },
           }
         : {}),
@@ -1769,6 +2141,17 @@ const make = (options?: AgentControllerLiveOptions) =>
       }));
     }
 
+    // Speech, cards, and follow-ups for quiet runs (bot follow-ups and check-ins).
+    const quietRunTools: QuietRunTools | undefined = quietRuns
+      ? makeQuietRunTools({
+          quietRuns,
+          runPromise,
+          ...(bundle.observeExternalTurn ? { observe: bundle.observeExternalTurn } : {}),
+          modelIdFor: (threadId) => resolvedByThread.get(threadId)?.mastraModelId,
+          now: nowIso,
+        })
+      : undefined;
+
     /** Runtime mode for each hidden worker thread's turns, keyed by child thread id. */
     const workerTurnDefaults = new Map<string, RuntimeMode>();
     const workerCall = <A>(run: (orchestration: WorkerOrchestration) => Promise<A>) =>
@@ -1881,7 +2264,14 @@ const make = (options?: AgentControllerLiveOptions) =>
 
     const queueTurnMemory = (threadId: ThreadId, active: ActiveSession, turn: ActiveTurn) => {
       const resolved = resolvedByThread.get(String(threadId));
-      if (turn.memoryQueued || !bundle.observeAfterTurn || !resolved) return;
+      // A quiet run's hidden thread is discarded, so it leaves no background memory.
+      if (
+        turn.memoryQueued ||
+        !bundle.observeAfterTurn ||
+        !resolved ||
+        isQuietRunThreadId(threadId)
+      )
+        return;
       turn.memoryQueued = true;
       const observeAfterTurn = bundle.observeAfterTurn;
       forkPromise(
@@ -1994,7 +2384,7 @@ const make = (options?: AgentControllerLiveOptions) =>
         requestId: RuntimeRequestId.make(requestId),
         type: "request.resolved",
         payload: {
-          requestType: "dynamic_tool_call",
+          requestType: pending.requestType,
           decision: "cancel",
           actor: "system",
           target: pending.toolName,
@@ -2023,7 +2413,7 @@ const make = (options?: AgentControllerLiveOptions) =>
       } else {
         memoryUsageByThread.delete(key);
       }
-      active.activeTurn = {
+      const turn: ActiveTurn = {
         turnId,
         assistantMessages: new Map(),
         waiting: false,
@@ -2034,7 +2424,10 @@ const make = (options?: AgentControllerLiveOptions) =>
         reasoningTokens: 0,
         memoryQueued: false,
         assistantText: "",
+        modelRunning: false,
+        unreadSteers: new Map(),
       };
+      active.activeTurn = turn;
       active.status = "running";
       publish({
         ...baseEvent(threadId, active, turnId),
@@ -2042,6 +2435,118 @@ const make = (options?: AgentControllerLiveOptions) =>
         payload: { model: active.model, ...(hiddenWake ? { hiddenWake: true } : {}) },
       });
       publishSessionState(threadId, active, "running");
+      return turn;
+    };
+
+    /**
+     * A steered message's signal reached the run's transcript, so the model
+     * reads it. It counts toward memory review like any prompt the bot answers.
+     */
+    const markSteerRead = (threadId: ThreadId, active: ActiveSession, signalId: string) => {
+      const turn = active.activeTurn;
+      const steer = turn?.unreadSteers.get(signalId);
+      if (!turn || !steer) return;
+      turn.unreadSteers.delete(signalId);
+      const access = active.memoryAccess;
+      if (!access || isQuietRunThreadId(threadId)) return;
+      forkPromise(
+        "Akeru could not count a steered message for memory review.",
+        () =>
+          memoryTurnHarness.recordReadInput(access, {
+            threadId: String(threadId),
+            groupId: access.groupId === null ? null : String(access.groupId),
+            text: steer.reviewInput,
+          }),
+        { annotations: { threadId, turnId: turn.turnId } },
+      );
+    };
+
+    /**
+     * When a turn ends early, messages steered into it that the model never
+     * read run next, in the order the user sent them.
+     */
+    const queueUnreadSteers = (active: ActiveSession, turn: ActiveTurn) => {
+      if (turn.unreadSteers.size === 0) return;
+      active.pendingTurns.unshift(...turn.unreadSteers.values());
+      turn.unreadSteers.clear();
+    };
+
+    /**
+     * Hands a user message to the bot's running model run, which reads it at
+     * its next step and carries on instead of starting over. Returns the
+     * running turn's id, or undefined when the message runs as its own turn:
+     * system wakes, routine runs, delegated results, and turns waiting on the
+     * user queue.
+     */
+    const steerActiveTurn = async (
+      threadId: ThreadId,
+      active: ActiveSession,
+      pending: PendingTurn,
+      turnAdmissionGeneration: number,
+    ): Promise<TurnId | undefined> => {
+      const turn = active.activeTurn;
+      if (
+        !turn ||
+        turn.finished ||
+        turn.waiting ||
+        !turn.modelRunning ||
+        pending.hiddenWake ||
+        pending.routineRun ||
+        pending.delegationResults ||
+        active.admittingTurn ||
+        active.pendingTurns.length > 0 ||
+        !mastraRunAcceptsSteer(active.session)
+      ) {
+        return undefined;
+      }
+      let signalId: string | undefined;
+      let delivered = false;
+      try {
+        const signal = active.session.sendSignal(
+          { content: steerContents(pending.message), ifIdle: DISCARD_WHEN_IDLE },
+          { requireDelivery: true },
+        );
+        signalId = signal.id;
+        // Tracked before delivery settles: the run may end in the meantime,
+        // and its agent_end must know a message is still on its way.
+        turn.unreadSteers.set(signal.id, pending);
+        delivered = (await signal.accepted).action === "deliver";
+      } catch {
+        delivered = false;
+      }
+      if (active.turnAdmissionGeneration !== turnAdmissionGeneration) {
+        // Stop landed during the hand-off, so sendTurn reports the message as
+        // not sent. It must not also run as the next turn.
+        const queued = active.pendingTurns.indexOf(pending);
+        if (queued !== -1) active.pendingTurns.splice(queued, 1);
+        if (signalId) turn.unreadSteers.delete(signalId);
+        return undefined;
+      }
+      // The turn ended early and already queued this unread message.
+      if (active.pendingTurns.includes(pending)) return undefined;
+      if (delivered) {
+        // Re-announcing the running turn lets orchestration adopt the message's
+        // pending turn start into it; otherwise the pending start outlives the
+        // turn and a server restart would replay the message as a new turn.
+        if (active.activeTurn === turn && !turn.finished) {
+          publishSessionState(threadId, active, "running");
+        }
+        return turn.turnId;
+      }
+      if (signalId) turn.unreadSteers.delete(signalId);
+      active.pendingTurns.push(pending);
+      // The run finished while the message was handed over and only stayed
+      // open for it, so end the turn and run the message next.
+      if (
+        active.activeTurn === turn &&
+        !turn.finished &&
+        !turn.waiting &&
+        !turn.modelRunning &&
+        turn.unreadSteers.size === 0
+      ) {
+        finishTurn(threadId, active, "completed");
+      }
+      return undefined;
     };
 
     const failActiveTurn = async (
@@ -2089,6 +2594,9 @@ const make = (options?: AgentControllerLiveOptions) =>
       const { threadId, turnId, message } = pending;
       if (active.admittingTurn?.turnId !== turnId) return;
       const dispatch: Promise<void> = (async () => {
+        // Awaited only when needed: an idle session starts the turn synchronously.
+        const stoppedRunEnd = waitForStoppedRunEnd(active.session);
+        if (stoppedRunEnd) await stoppedRunEnd;
         const settings = pending.memoryAccess ? await runPromise(memorySettings()) : undefined;
         // The settings read is asynchronous; the turn may have been interrupted
         // while it was pending. Only mutate session state if this admission
@@ -2149,6 +2657,8 @@ const make = (options?: AgentControllerLiveOptions) =>
               text: pending.reviewInput.slice(0, 4_000),
             },
             privateBotMemory: active.privateBotMemory,
+            // A quiet run's hidden prompt is not something the user said.
+            ...(isQuietRunThreadId(threadId) ? { reviewCadence: false } : {}),
           });
           const reservationKey = mastraReservationKey(threadId, turnId);
           mastraMemoryTurns.set(reservationKey, memoryTurn);
@@ -2208,7 +2718,14 @@ const make = (options?: AgentControllerLiveOptions) =>
         () =>
           dispatch.then(() => {
             const turn = active.activeTurn;
-            if (turn?.turnId === turnId && !turn.waiting) {
+            // A run still streaming, or one that ended with steered messages
+            // unread, keeps the turn open; its own agent_end finishes it.
+            if (
+              turn?.turnId === turnId &&
+              !turn.waiting &&
+              !turn.modelRunning &&
+              turn.unreadSteers.size === 0
+            ) {
               finishTurn(threadId, active, "completed");
             }
           }),
@@ -2263,6 +2780,7 @@ const make = (options?: AgentControllerLiveOptions) =>
     ) => {
       const turn = active.activeTurn;
       if (!turn || turn.finished) return;
+      cardSendGrants.delete(String(threadId));
       queueTurnMemory(threadId, active, turn);
       turn.finished = true;
       completeAssistantMessages(threadId, active, turn);
@@ -2403,7 +2921,14 @@ const make = (options?: AgentControllerLiveOptions) =>
           publishAssistantText(threadId, active, event.message, false);
           return;
         case "message_end":
+          if (event.message.role === "signal") {
+            markSteerRead(threadId, active, String(event.message.id));
+            return;
+          }
           publishAssistantText(threadId, active, event.message, true);
+          return;
+        case "agent_start":
+          if (turn) turn.modelRunning = true;
           return;
         case "tool_start": {
           if (!turn) return;
@@ -2500,12 +3025,8 @@ const make = (options?: AgentControllerLiveOptions) =>
           if (!turn) return;
           completeAssistantMessages(threadId, active, turn);
           active.toolNames.set(event.toolCallId, event.toolName);
-          const mcpManager = sessionResources.getMcpManager(String(threadId));
-          const connectorTools = mcpManager?.getTools();
-          if (
-            APPROVAL_FREE_MASTRA_TOOL_NAMES.has(event.toolName) &&
-            (!connectorTools || !Object.hasOwn(connectorTools, event.toolName))
-          ) {
+          const mcpTool = sessionResources.getMcpTool(String(threadId), event.toolName);
+          if (APPROVAL_FREE_MASTRA_TOOL_NAMES.has(event.toolName) && !mcpTool) {
             active.session.respondToToolApproval({
               toolCallId: event.toolCallId,
               decision: "approve",
@@ -2513,14 +3034,49 @@ const make = (options?: AgentControllerLiveOptions) =>
             return;
           }
           const toolInput = omitNullToolFields(event.args);
-          const action = criticalAkeruAction(event.toolName, toolInput);
+          const trustsUserComputer = runtimeModeTrustsUserComputer(active.runtimeMode);
+          const readOnly = mcpTool !== undefined && isReadOnlyConnectorTool(mcpTool.tool);
+          const actionContext = {
+            readOnly,
+            trustsUserComputer,
+            workspaceType: active.toolSession.workspaceType,
+          };
+          const action = akeruApprovalAction(event.toolName, toolInput, actionContext);
+          // The session's own grant covers a worker chat a restart orphaned, which the
+          // runtimes no longer track.
+          const grant =
+            wired().delegationRuntime?.accessForThread(threadId) ??
+            workerRuntime.accessForThread(threadId) ??
+            active.toolSession.delegation?.access;
+          // Auto-review rules: "ask" always prompts; "allow" approves in Auto and Full
+          // access. Rules never widen a delegated or worker chat's grant.
+          const ruleOverride = approvalRuleOverride(
+            approvalRules,
+            akeruToolCallRuleAction(event.toolName, toolInput, {
+              ...(mcpTool && !mcpTool.preview ? { connectorTool: { readOnly } } : {}),
+              workspaceType: active.toolSession.workspaceType,
+            }),
+            trustsUserComputer,
+          );
+          const rule = ruleOverride === "allow" && grant ? undefined : ruleOverride;
+          // A connected app's ordinary write asks only in modes that do not trust
+          // the computer; Auto and Full access stop for protected actions and rules.
           const oneUseApproval =
-            akeruActionNeedsApproval(event.toolName, toolInput) ||
-            mcpToolNeedsApproval(mcpManager, event.toolName);
+            rule === "ask" ||
+            isCodexComputerUseTool(event.toolName) ||
+            akeruActionNeedsApproval(event.toolName, toolInput, actionContext) ||
+            (mcpTool ? !trustsUserComputer && !readOnly : toolNeedsOneUseApproval(event.toolName));
           if (
             event.toolName !== AKERU_PRODUCT_FEEDBACK_TOOL_NAME &&
-            !oneUseApproval &&
-            permissionPolicy(active.runtimeMode, akeruToolCategory(event.toolName)) === "allow"
+            rule !== "ask" &&
+            (rule === "allow" ||
+              (!oneUseApproval &&
+                permissionPolicy(
+                  active.runtimeMode,
+                  akeruToolCategory(event.toolName),
+                  approvalRules,
+                  active.toolSession.workspaceType,
+                ) === "allow"))
           ) {
             forkPromise(
               "Akeru could not approve an allowed tool call.",
@@ -2560,12 +3116,17 @@ const make = (options?: AgentControllerLiveOptions) =>
             );
             return;
           }
-          // The session's own grant covers a worker chat a restart orphaned, which the
-          // runtimes no longer track.
-          const grant =
-            wired().delegationRuntime?.accessForThread(threadId) ??
-            workerRuntime.accessForThread(threadId) ??
-            active.toolSession.delegation?.access;
+          if (isQuietRunThreadId(threadId)) {
+            active.session.respondToToolApproval({
+              toolCallId: event.toolCallId,
+              decision: "decline",
+              declineContext: {
+                reason: "approval_unavailable",
+                message: QUIET_RUN_DECLINE_MESSAGE,
+              },
+            });
+            return;
+          }
           if (grant?.approvalCeiling === "none") {
             // Nobody can answer a prompt here, so the call fails now instead of waiting.
             active.session.respondToToolApproval({
@@ -2582,9 +3143,20 @@ const make = (options?: AgentControllerLiveOptions) =>
             name: event.toolName,
             input: toolInput,
           });
+          // Clients title the prompt by its kind and action ("Ada wants to send a
+          // message") and keep the tool's arguments for a details row.
+          const requestType = akeruApprovalRequestType(event.toolName);
+          const mcpServerId =
+            mcpTool && !mcpTool.preview
+              ? mcpServerIdForToolName(active.mcpServerIds, event.toolName)
+              : undefined;
+          const appName = mcpServerId
+            ? active.mcpServers.find((server) => server.id === mcpServerId)?.name
+            : undefined;
           active.pendingApprovals.set(event.toolCallId, {
             toolName: event.toolName,
             action: action ?? "unclassified",
+            requestType,
           });
           turn.waiting = true;
           publishSessionState(threadId, active, "waiting");
@@ -2593,17 +3165,18 @@ const make = (options?: AgentControllerLiveOptions) =>
             requestId: RuntimeRequestId.make(event.toolCallId),
             type: "request.opened",
             payload: {
-              requestType: "dynamic_tool_call",
+              requestType,
               actor: "agent",
               target: event.toolName,
-              detail: isCodexComputerUseTool(event.toolName)
-                ? "Allow Computer Use?"
+              ...(isCodexComputerUseTool(event.toolName)
+                ? { detail: "Allow Computer Use?" }
                 : event.toolName === AKERU_PRODUCT_FEEDBACK_TOOL_NAME
-                  ? "Review product feedback"
+                  ? { detail: "Review product feedback" }
                   : event.toolName === AKERU_CREATE_ROUTINE_TOOL_NAME
-                    ? "Review routine"
-                    : approvalDetail(event.toolName, action, oneUseApproval),
+                    ? { detail: "Review routine" }
+                    : {}),
               toolName: isCodexComputerUseTool(event.toolName) ? "Computer Use" : event.toolName,
+              ...(appName ? { appName } : {}),
               ...(action ? { action } : {}),
               args: isCodexComputerUseTool(event.toolName) ? undefined : toolInput,
               options: isCodexComputerUseTool(event.toolName)
@@ -2637,6 +3210,16 @@ const make = (options?: AgentControllerLiveOptions) =>
         }
         case "tool_suspended":
           if (!turn) return;
+          // Nobody can answer a quiet run's question; it gets an answer saying so.
+          if (isQuietRunThreadId(threadId)) {
+            forkPromise("Akeru could not answer a check-in question.", () =>
+              active.session.respondToToolSuspension({
+                toolCallId: event.toolCallId,
+                resumeData: QUIET_RUN_NO_ANSWER,
+              }),
+            );
+            return;
+          }
           completeAssistantMessages(threadId, active, turn);
           active.toolNames.set(event.toolCallId, event.toolName);
           turn.suspendedToolCalls.add(event.toolCallId);
@@ -2712,15 +3295,22 @@ const make = (options?: AgentControllerLiveOptions) =>
               class: "provider_error",
             },
           });
+          if (turn) queueUnreadSteers(active, turn);
           finishTurn(threadId, active, "failed", detail);
           return;
         }
         case "agent_end":
+          if (turn) turn.modelRunning = false;
           if (event.reason === "suspended") {
             if (turn) turn.waiting = true;
             publishSessionState(threadId, active, "waiting");
             return;
           }
+          // A message steered in after the run's last step is still queued on
+          // the Mastra thread, which answers it in a follow-up run. That run
+          // continues this turn, and its own agent_end finishes it.
+          if (event.reason === "complete" && turn && turn.unreadSteers.size > 0) return;
+          if (turn && event.reason !== "complete") queueUnreadSteers(active, turn);
           finishTurn(
             threadId,
             active,
@@ -3139,7 +3729,8 @@ const make = (options?: AgentControllerLiveOptions) =>
           ...(input.botId && wired().botStateRuntime ? { botState: wired().botStateRuntime } : {}),
           imageGeneration,
         };
-        existing.configuredToolSession = configuredToolSession;
+        existing.configuredToolSession =
+          quietRunTools?.adaptSession(threadId, configuredToolSession) ?? configuredToolSession;
         existing.startInput = input;
         existing.configuredMemoryAccess = delegatedAccess
           ? undefined
@@ -3211,6 +3802,7 @@ const make = (options?: AgentControllerLiveOptions) =>
           threadId,
           resolved.providerInstanceId,
           usesMastraCode(resolved.provider) ? undefined : nextMemoryHandlers?.memory,
+          !usesMastraCode(resolved.provider) && !isWorkerThread,
         );
       }
       const resources =
@@ -3312,128 +3904,136 @@ const make = (options?: AgentControllerLiveOptions) =>
         ...(registeredMemoryHandlers ? { memoryHandlers: registeredMemoryHandlers } : {}),
         ...(input.botId && wired().botStateRuntime ? { botState: wired().botStateRuntime } : {}),
         imageGeneration: imageGenerationSettings,
-        catalogHandlers: createAkeruCatalogToolHandlers(
-          mcpManager,
-          wired().pluginRuntime,
-          mcpManager
-            ? {
-                getRequestHealth: (serverId) => subscriptionAuth.mcpRequestHealth(serverId),
-                recordSuccess: (serverId, at) =>
-                  subscriptionAuth.recordMcpRequestSuccess(serverId, at),
-                recordFailure: (serverId, message, at) =>
-                  subscriptionAuth.recordMcpRequestFailure(serverId, message, at),
-                getDependencies: async (serverId) => {
-                  const snapshot = await wired().pluginRuntimeOptions?.readSnapshot();
-                  return snapshot
-                    ? {
-                        dependentBots: mcpServerDependentBots(snapshot, serverId),
-                        dependentRoutines: [],
-                      }
-                    : mcpDependencies;
-                },
-                onFailure: (serverId, message, dependencies) => {
-                  for (const bot of dependencies.dependentBots) {
-                    botInbox.ensureOpen({
-                      incidentKey: `access:mcp-${serverId}:${bot.id}`,
-                      kind: "connector-failure",
-                      botId: bot.id,
-                      botName: bot.name,
-                      taskOrRoutine: `${serverId} access`,
-                      lastFailure: message,
-                      nextAction: `Reconnect ${serverId}, then retry its failed request.`,
-                    });
-                  }
-                },
-                onRecovery: (serverId, dependencies) => {
-                  for (const bot of dependencies.dependentBots) {
-                    botInbox.resolve(`access:mcp-${serverId}:${bot.id}`);
-                  }
-                },
-              }
-            : undefined,
-          {
-            webSearch: akeruWebSearchUnavailable,
-            webFetch,
-            // The router bounds each provider attempt and interruptTurn cancels
-            // in-flight requests, so there is no outer deadline here.
-            generateImage: async (request: unknown) => {
-              const generate = options?.generateImage ?? runImageGenerationTool;
-              return runPromise(generate(threadId, request));
-            },
-            ...(wired().pluginRuntimeOptions
+        catalogHandlers: {
+          // Settings tools share their handlers with the MCP server; see AkeruSettingsTools.ts.
+          ...akeruSettingsCatalogHandlers(() => ({
+            threadId,
+            botId,
+            turnId: sessions.get(key)?.activeTurn?.turnId,
+          })),
+          ...createAkeruCatalogToolHandlers(
+            mcpManager,
+            wired().pluginRuntime,
+            mcpManager
               ? {
-                  addMcpServer: async (input: unknown) => {
-                    const value = decodeAkeruToolInput("AddMcpServer", input);
-                    const base = {
-                      type: "mcp-server.create" as const,
-                      commandId: CommandId.make(`catalog:mcp-add:${NodeCrypto.randomUUID()}`),
-                      mcpServerId: value.serverId,
-                      name: value.name,
-                      enabled: true,
-                      createdAt: nowIso(),
-                    };
-                    await wired().pluginRuntimeOptions!.dispatch(
-                      value.transport === "stdio"
-                        ? {
-                            ...base,
-                            transport: "stdio",
-                            command: value.command,
-                            ...(value.args ? { args: [...value.args] } : {}),
-                          }
-                        : { ...base, transport: "url", url: value.url },
-                    );
-                    return { serverId: value.serverId, added: true };
+                  getRequestHealth: (serverId) => subscriptionAuth.mcpRequestHealth(serverId),
+                  recordSuccess: (serverId, at) =>
+                    subscriptionAuth.recordMcpRequestSuccess(serverId, at),
+                  recordFailure: (serverId, message, at) =>
+                    subscriptionAuth.recordMcpRequestFailure(serverId, message, at),
+                  getDependencies: async (serverId) => {
+                    const snapshot = await wired().pluginRuntimeOptions?.readSnapshot();
+                    return snapshot
+                      ? {
+                          dependentBots: mcpServerDependentBots(snapshot, serverId),
+                          dependentRoutines: [],
+                        }
+                      : mcpDependencies;
                   },
-                  uninstallMcpServer: (serverId: string) =>
-                    deleteCatalogMcpServer(wired().pluginRuntimeOptions!, serverId, "mcp-delete"),
-                  removeMcpAccount: (serverId: string) =>
-                    deleteCatalogMcpServer(wired().pluginRuntimeOptions!, serverId, "mcp-remove"),
-                  renameMcpAccount: async (input: unknown) => {
-                    const value = decodeAkeruToolInput("RenameMcpAccount", input);
-                    const server = (
-                      await wired().pluginRuntimeOptions!.readSnapshot()
-                    ).mcpServers?.find((candidate) => candidate.id === value.serverId);
-                    if (!server) throw new Error(`MCP server '${value.serverId}' was not found.`);
-                    const base = {
-                      type: "mcp-server.update" as const,
-                      commandId: CommandId.make(`catalog:mcp-rename:${NodeCrypto.randomUUID()}`),
-                      mcpServerId: server.id,
-                      name: value.name,
-                    };
-                    await wired().pluginRuntimeOptions!.dispatch(
-                      server.transport === "stdio"
-                        ? {
-                            ...base,
-                            transport: "stdio",
-                            command: server.command,
-                            ...(server.args ? { args: [...server.args] } : {}),
-                          }
-                        : { ...base, transport: "url", url: server.url },
-                    );
-                    return { serverId: value.serverId, name: value.name, renamed: true };
+                  onFailure: (serverId, message, dependencies) => {
+                    for (const bot of dependencies.dependentBots) {
+                      botInbox.ensureOpen({
+                        incidentKey: `access:mcp-${serverId}:${bot.id}`,
+                        kind: "connector-failure",
+                        botId: bot.id,
+                        botName: bot.name,
+                        taskOrRoutine: `${serverId} access`,
+                        lastFailure: message,
+                        nextAction: `Reconnect ${serverId}, then retry its failed request.`,
+                      });
+                    }
                   },
-                  setMcpInstructions: async (value: {
-                    readonly serverId: string;
-                    readonly instructions: string;
-                  }) => {
-                    await wired().pluginRuntimeOptions!.dispatch({
-                      type: "mcp-server.instructions.set",
-                      commandId: CommandId.make(
-                        `catalog:mcp-instructions:${NodeCrypto.randomUUID()}`,
-                      ),
-                      mcpServerId: McpServerId.make(value.serverId),
-                      instructions: value.instructions,
-                    });
-                    return {
-                      serverId: value.serverId,
-                      instructions: value.instructions.trim(),
-                      appliesFrom: "next-turn",
-                    };
+                  onRecovery: (serverId, dependencies) => {
+                    for (const bot of dependencies.dependentBots) {
+                      botInbox.resolve(`access:mcp-${serverId}:${bot.id}`);
+                    }
                   },
                 }
-              : {}),
-          },
-        ),
+              : undefined,
+            {
+              webSearch: akeruWebSearchUnavailable,
+              webFetch,
+              // The router bounds each provider attempt and interruptTurn cancels
+              // in-flight requests, so there is no outer deadline here.
+              generateImage: async (request: unknown) => {
+                const generate = options?.generateImage ?? runImageGenerationTool;
+                return runPromise(generate(threadId, request));
+              },
+              ...(wired().pluginRuntimeOptions
+                ? {
+                    addMcpServer: async (input: unknown) => {
+                      const value = decodeAkeruToolInput("AddMcpServer", input);
+                      const base = {
+                        type: "mcp-server.create" as const,
+                        commandId: CommandId.make(`catalog:mcp-add:${NodeCrypto.randomUUID()}`),
+                        mcpServerId: value.serverId,
+                        name: value.name,
+                        enabled: true,
+                        createdAt: nowIso(),
+                      };
+                      await wired().pluginRuntimeOptions!.dispatch(
+                        value.transport === "stdio"
+                          ? {
+                              ...base,
+                              transport: "stdio",
+                              command: value.command,
+                              ...(value.args ? { args: [...value.args] } : {}),
+                            }
+                          : { ...base, transport: "url", url: value.url },
+                      );
+                      return { serverId: value.serverId, added: true };
+                    },
+                    uninstallMcpServer: (serverId: string) =>
+                      deleteCatalogMcpServer(wired().pluginRuntimeOptions!, serverId, "mcp-delete"),
+                    removeMcpAccount: (serverId: string) =>
+                      deleteCatalogMcpServer(wired().pluginRuntimeOptions!, serverId, "mcp-remove"),
+                    renameMcpAccount: async (input: unknown) => {
+                      const value = decodeAkeruToolInput("RenameMcpAccount", input);
+                      const server = (
+                        await wired().pluginRuntimeOptions!.readSnapshot()
+                      ).mcpServers?.find((candidate) => candidate.id === value.serverId);
+                      if (!server) throw new Error(`MCP server '${value.serverId}' was not found.`);
+                      const base = {
+                        type: "mcp-server.update" as const,
+                        commandId: CommandId.make(`catalog:mcp-rename:${NodeCrypto.randomUUID()}`),
+                        mcpServerId: server.id,
+                        name: value.name,
+                      };
+                      await wired().pluginRuntimeOptions!.dispatch(
+                        server.transport === "stdio"
+                          ? {
+                              ...base,
+                              transport: "stdio",
+                              command: server.command,
+                              ...(server.args ? { args: [...server.args] } : {}),
+                            }
+                          : { ...base, transport: "url", url: server.url },
+                      );
+                      return { serverId: value.serverId, name: value.name, renamed: true };
+                    },
+                    setMcpInstructions: async (value: {
+                      readonly serverId: string;
+                      readonly instructions: string;
+                    }) => {
+                      await wired().pluginRuntimeOptions!.dispatch({
+                        type: "mcp-server.instructions.set",
+                        commandId: CommandId.make(
+                          `catalog:mcp-instructions:${NodeCrypto.randomUUID()}`,
+                        ),
+                        mcpServerId: McpServerId.make(value.serverId),
+                        instructions: value.instructions,
+                      });
+                      return {
+                        serverId: value.serverId,
+                        instructions: value.instructions.trim(),
+                        appliesFrom: "next-turn",
+                      };
+                    },
+                  }
+                : {}),
+            },
+          ),
+        },
         ...(delegatedAccess && botId ? { billedBotId: botId } : {}),
         ...(wired().delegationRuntime && botId
           ? {
@@ -3477,7 +4077,8 @@ const make = (options?: AgentControllerLiveOptions) =>
             }
           : {}),
       };
-      toolRuntime.registerSession(key, toolSession);
+      const sessionTools = quietRunTools?.adaptSession(key, toolSession) ?? toolSession;
+      toolRuntime.registerSession(key, sessionTools);
       const session = yield* runMastra("createSession", () =>
         bundle.controller.createSession({
           id: key,
@@ -3530,17 +4131,8 @@ const make = (options?: AgentControllerLiveOptions) =>
         if (session.mode.get() !== modeId) {
           yield* runMastra("mode.switch", () => session.mode.switch({ modeId }));
         }
-        yield* Effect.forEach(
-          ["read", "edit", "execute", "mcp", "other"] as const,
-          (category) =>
-            runMastra("permissions.setForCategory", () =>
-              session.permissions.setForCategory({
-                category,
-                policy: permissionPolicy(access.runtimeMode, category),
-              }),
-            ),
-          { discard: true },
-        );
+        yield* refreshApprovalRules;
+        yield* applyCategoryPolicies(session, access.runtimeMode, workspaceType);
         yield* Effect.forEach(
           new Set([
             ...toolRuntime.toolsForThread(key).map((tool) => tool.id),
@@ -3581,10 +4173,10 @@ const make = (options?: AgentControllerLiveOptions) =>
           toolNames: new Map<string, string>(),
           approvalRequests: new Map(),
           connectorSessionApprovals: new Set<string>(),
-          toolSession,
+          toolSession: sessionTools,
           memoryAccess: nextMemoryAccess,
           entityMemoryAccess: input.memoryAccess,
-          configuredToolSession: toolSession,
+          configuredToolSession: sessionTools,
           configuredMemoryAccess: nextMemoryAccess,
           configuredEntityMemoryAccess: input.memoryAccess,
           privateBotMemory: settings.privateBotMemory,
@@ -3606,6 +4198,10 @@ const make = (options?: AgentControllerLiveOptions) =>
     const sendTurn: AgentControllerShape["sendTurn"] = Effect.fn("AgentController.sendTurn")(
       function* (input) {
         const key = String(input.threadId);
+        rememberThreadTimezone(key, input.timezone);
+        if (input.cardSendGrant)
+          cardSendGrants.set(key, { grant: input.cardSendGrant, usedFor: null });
+        else cardSendGrants.delete(key);
         const resolved = resolvedByThread.get(key);
         const active = sessions.get(key);
         if (!active) {
@@ -3628,7 +4224,12 @@ const make = (options?: AgentControllerLiveOptions) =>
               detail: `Mastra session for thread '${input.threadId}' is not running.`,
             });
           }
-          const { botUsage: _, delegationResults, ...providerInput } = input;
+          const {
+            botUsage: _,
+            delegationResults,
+            cardSendGrant: _cardSendGrant,
+            ...providerInput
+          } = input;
           // memory.enabled is authoritative per turn: while it is off the turn
           // must not read the durable snapshot or reserve review cadence. The
           // identity keeps its stored access so re-enabling restores memory.
@@ -3846,10 +4447,9 @@ const make = (options?: AgentControllerLiveOptions) =>
               .filter((part): part is string => typeof part === "string" && part.length > 0)
               .join("\n\n");
             const files = attachmentFiles.map(({ file }) => file);
-            const turnId = TurnId.make(`mastra-turn-${NodeCrypto.randomUUID()}`);
-            active.pendingTurns.push({
+            const pending: PendingTurn = {
               threadId: input.threadId,
-              turnId,
+              turnId: TurnId.make(`mastra-turn-${NodeCrypto.randomUUID()}`),
               message: { content, ...(files.length > 0 ? { files } : {}) },
               botUsage: input.botUsage,
               toolSession: active.configuredToolSession,
@@ -3857,14 +4457,20 @@ const make = (options?: AgentControllerLiveOptions) =>
               entityMemoryAccess: active.configuredEntityMemoryAccess,
               reviewInput: input.input ?? "",
               hiddenWake: input.hiddenWake === true,
+              routineRun: input.routineRun === true,
               delegationResults: input.delegationResults,
-            });
-            return turnId;
+            };
+            const steeredTurnId = yield* Effect.promise(() =>
+              steerActiveTurn(input.threadId, active, pending, turnAdmissionGeneration),
+            );
+            if (steeredTurnId) return { turnId: steeredTurnId, steered: true as const };
+            if (!active.pendingTurns.includes(pending)) active.pendingTurns.push(pending);
+            return { turnId: pending.turnId };
           }),
         );
         // An interrupt must not wait for a stalled attachment read: abandon the
         // preparation, release its permit, and fail turns still queued behind it.
-        const turnId = yield* Effect.raceFirst(
+        const prepared = yield* Effect.raceFirst(
           prepareTurn,
           Deferred.await(turnPreparationCancelled).pipe(
             Effect.andThen(
@@ -3887,7 +4493,7 @@ const make = (options?: AgentControllerLiveOptions) =>
             );
           }
         }
-        return { threadId: input.threadId, turnId };
+        return { threadId: input.threadId, ...prepared };
       },
     );
 
@@ -3902,7 +4508,8 @@ const make = (options?: AgentControllerLiveOptions) =>
         ) {
           return;
         }
-        return yield* legacyProviderBridge.interruptTurn(input).pipe(
+        const { runUnreadMessages: _runUnreadMessages, ...legacyInput } = input;
+        return yield* legacyProviderBridge.interruptTurn(legacyInput).pipe(
           Effect.ensuring(
             Effect.gen(function* () {
               const pendingTurns = legacyPending(key);
@@ -3923,13 +4530,44 @@ const make = (options?: AgentControllerLiveOptions) =>
           ),
         );
       }
+      // A stop aimed at a turn that already ended must not stop the turn after it.
+      const admitting = active.admittingTurn;
+      if (
+        input.turnId !== undefined &&
+        (active.activeTurn?.turnId ?? admitting?.turnId) !== input.turnId
+      ) {
+        return;
+      }
       endTurnAdmissionGeneration(active);
+      // The user's Stop ends the current work, not their later messages: the
+      // ones the bot has not read run next, in order. System wakes queued
+      // behind the stopped work are dropped, as is everything on other stops.
+      const keptTurns = input.runUnreadMessages
+        ? active.pendingTurns.filter((pending) => !pending.hiddenWake)
+        : [];
       active.pendingTurns.length = 0;
+      active.pendingTurns.push(...keptTurns);
+      if (active.activeTurn) {
+        if (input.runUnreadMessages) queueUnreadSteers(active, active.activeTurn);
+        else active.activeTurn.unreadSteers.clear();
+      }
       active.admittingTurn = null;
       active.session.abort();
       yield* cancelActiveImageGenerations(input.threadId);
       yield* releaseMastraReservations(input.threadId);
-      finishTurn(input.threadId, active, "interrupted");
+      // A turn stopped during admission never reached the model, but it still
+      // ends: the chat leaves "starting" and a restart does not replay it.
+      if (!active.activeTurn && admitting) {
+        // Nothing ran, so there is nothing for background memory to observe.
+        beginPendingTurn(active, admitting).memoryQueued = true;
+      }
+      if (active.activeTurn) {
+        // Finishing the turn starts the next queued one.
+        finishTurn(input.threadId, active, "interrupted");
+      } else {
+        const nextTurn = active.pendingTurns.shift();
+        if (nextTurn) startPendingTurn(active, nextTurn);
+      }
     });
 
     const respondToRequest: AgentControllerShape["respondToRequest"] = Effect.fn(
@@ -4003,47 +4641,54 @@ const make = (options?: AgentControllerLiveOptions) =>
         }
         creatingRoutineReviews.set(toolCallId, key);
         let created = false;
-        yield* routineDispatcher!
-          .createApprovedForThread(
-            ThreadIdBrand(routineRequest.threadId),
-            routineRequest.timezone,
-            routineRequest.input,
-          )
-          .pipe(
-            Effect.mapError(
-              (cause) =>
-                new AgentControllerRuntimeError({
-                  operation: "respondToRequest.routine",
-                  detail: cause.message,
-                  cause,
-                }),
-            ),
-            Effect.tap((result) =>
-              Effect.sync(() => {
-                created = true;
-                pendingRoutineRequests.resolve(toolCallId, result);
+        yield* (
+          routineRequest.routineId
+            ? routineDispatcher!.updateApprovedForThread(
+                ThreadIdBrand(routineRequest.threadId),
+                routineRequest.routineId,
+                routineRequest.timezone,
+                routineRequest.input,
+              )
+            : routineDispatcher!.createApprovedForThread(
+                ThreadIdBrand(routineRequest.threadId),
+                routineRequest.timezone,
+                routineRequest.input,
+              )
+        ).pipe(
+          Effect.mapError(
+            (cause) =>
+              new AgentControllerRuntimeError({
+                operation: "respondToRequest.routine",
+                detail: cause.message,
+                cause,
               }),
-            ),
-            Effect.tapError((cause) =>
-              Effect.sync(() => {
-                pendingRoutineRequests.reject(toolCallId, cause);
-              }),
-            ),
-            Effect.onInterrupt(() =>
-              Effect.sync(() => {
-                pendingRoutineRequests.reject(
-                  toolCallId,
-                  new Error("The routine review was interrupted before the routine was created."),
-                );
-              }),
-            ),
-            Effect.ensuring(
-              Effect.suspend(() => {
-                creatingRoutineReviews.delete(toolCallId);
-                return resolveReview(created ? undefined : "failed");
-              }),
-            ),
-          );
+          ),
+          Effect.tap((result) =>
+            Effect.sync(() => {
+              created = true;
+              pendingRoutineRequests.resolve(toolCallId, result);
+            }),
+          ),
+          Effect.tapError((cause) =>
+            Effect.sync(() => {
+              pendingRoutineRequests.reject(toolCallId, cause);
+            }),
+          ),
+          Effect.onInterrupt(() =>
+            Effect.sync(() => {
+              pendingRoutineRequests.reject(
+                toolCallId,
+                new Error("The routine review was interrupted before the routine was created."),
+              );
+            }),
+          ),
+          Effect.ensuring(
+            Effect.suspend(() => {
+              creatingRoutineReviews.delete(toolCallId);
+              return resolveReview(created ? undefined : "failed");
+            }),
+          ),
+        );
         return;
       }
       const toolRequest = active.approvalRequests.get(toolCallId);
@@ -4124,7 +4769,7 @@ const make = (options?: AgentControllerLiveOptions) =>
         requestId: RuntimeRequestId.make(toolCallId),
         type: "request.resolved",
         payload: {
-          requestType: "dynamic_tool_call" as const,
+          requestType: pendingApproval.requestType,
           decision,
           actor: "user",
           target,
@@ -4240,16 +4885,16 @@ const make = (options?: AgentControllerLiveOptions) =>
         });
       }
       publish({
-        ...baseEvent(input.threadId, active, active.activeTurn?.turnId),
+        ...baseEvent(input.threadId, active, activeTurn?.turnId),
         requestId: RuntimeRequestId.make(toolCallId),
         type: "user-input.resolved",
         payload: { answers: input.answers },
       });
-      publishSessionState(
-        input.threadId,
-        active,
-        active.activeTurn?.waiting ? "waiting" : "running",
-      );
+      // A quick answer can let the turn finish before the resume returns; that
+      // turn already reported "ready", and "running" here would stick forever.
+      if (activeTurn && active.activeTurn === activeTurn) {
+        publishSessionState(input.threadId, active, activeTurn.waiting ? "waiting" : "running");
+      }
     });
 
     const stopSessionWithResources = Effect.fn("AgentController.stopSession")(function* (
@@ -4511,6 +5156,30 @@ const make = (options?: AgentControllerLiveOptions) =>
         );
       }),
     );
+
+    // A rules change reaches running chats at once: approval checks read the
+    // cache, and Mastra's category policies are set again for every session.
+    if (Option.isSome(serverSettings)) {
+      yield* serverSettings.value.streamChanges.pipe(
+        Stream.runForEach((settings) => {
+          if (JSON.stringify(settings.approvalRules) === JSON.stringify(approvalRules)) {
+            return Effect.void;
+          }
+          approvalRules = settings.approvalRules;
+          return Effect.forEach(
+            [...sessions.values()],
+            (active) =>
+              applyCategoryPolicies(
+                active.session,
+                active.runtimeMode,
+                active.toolSession.workspaceType,
+              ).pipe(Effect.ignoreCause({ log: true })),
+            { discard: true },
+          );
+        }),
+        Effect.forkScoped,
+      );
+    }
 
     yield* runMastra("resources.retryFailedWorkspaceSleeps", () =>
       sessionResources.retryFailedWorkspaceSleeps(),

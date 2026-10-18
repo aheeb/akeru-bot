@@ -96,8 +96,7 @@ describe("roster in Simplified Chinese", () => {
     const markup = renderInChinese(<BotDetailsPanel bot={akeru} />);
     expect(markup).toContain("打开 Akeru 机器人侧边栏");
     expect(markup).toContain("收起 Akeru 机器人侧边栏");
-    expect(markup).toContain("没有可用的提供商");
-    expect(markup).not.toContain("No provider ready");
+    expect(markup).toContain("打开机器人设置");
     expect(markup).not.toContain("Open bot settings");
   });
 

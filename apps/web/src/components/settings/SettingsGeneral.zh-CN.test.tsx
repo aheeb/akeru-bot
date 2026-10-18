@@ -41,7 +41,7 @@ describe("settings in Simplified Chinese", () => {
         <SettingsSidebarNav />
       </SidebarProvider>,
     );
-    for (const label of ["通用", "隐私与数据", "高级", "外观", "提供商", "返回聊天"]) {
+    for (const label of ["通用", "隐私与数据", "高级", "外观", "账户", "返回聊天"]) {
       expect(html).toContain(label);
     }
     for (const label of ["Privacy &amp; data", "Appearance", "Back to chats"]) {

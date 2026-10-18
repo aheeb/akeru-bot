@@ -8,6 +8,9 @@ import * as Struct from "effect/Struct";
 import {
   ChannelMessageOrigin,
   ChatAttachment,
+  ChatCard,
+  ChatCardReply,
+  ChatCardResponse,
   OrchestrationMessageReaction,
 } from "@akeru/contracts";
 
@@ -21,6 +24,10 @@ import {
   DeleteProjectionThreadMessagesInput,
   ListProjectionThreadMessagesInput,
   ProjectionThreadMessage,
+  ProjectionThreadMessagePreview,
+  ProjectionThreadMessageExcerpt,
+  ListRecentProjectionThreadMessagesInput,
+  ListQuietProjectionThreadMessagesInput,
 } from "../Services/ProjectionThreadMessages.ts";
 
 const ProjectionThreadMessageDbRowSchema = ProjectionThreadMessage.mapFields(
@@ -30,6 +37,9 @@ const ProjectionThreadMessageDbRowSchema = ProjectionThreadMessage.mapFields(
     channelOrigin: Schema.NullOr(Schema.fromJsonString(ChannelMessageOrigin)),
     channelDelivery: Schema.NullOr(Schema.String),
     reactions: Schema.fromJsonString(Schema.Array(OrchestrationMessageReaction)),
+    card: Schema.NullOr(Schema.fromJsonString(ChatCard)),
+    cardResponse: Schema.NullOr(Schema.fromJsonString(ChatCardResponse)),
+    cardReply: Schema.NullOr(Schema.fromJsonString(ChatCardReply)),
   }),
 );
 const ProjectionThreadMessageExistsDbRowSchema = Schema.Struct({ exists: Schema.Number });
@@ -53,6 +63,9 @@ function toProjectionThreadMessage(
     updatedAt: row.updatedAt,
     ...(row.attachments !== null ? { attachments: row.attachments } : {}),
     reactions: row.reactions,
+    ...(row.card !== null ? { card: row.card } : {}),
+    ...(row.cardResponse !== null ? { cardResponse: row.cardResponse } : {}),
+    ...(row.cardReply !== null ? { cardReply: row.cardReply } : {}),
   };
 }
 
@@ -65,6 +78,7 @@ const makeProjectionThreadMessageRepository = Effect.gen(function* () {
       const nextAttachmentsJson =
         row.attachments !== undefined ? JSON.stringify(row.attachments) : null;
       const reactionsJson = JSON.stringify(row.reactions ?? []);
+      const json = (value: unknown) => (value == null ? null : JSON.stringify(value));
       return sql`
         INSERT INTO projection_thread_messages (
           message_id,
@@ -79,6 +93,9 @@ const makeProjectionThreadMessageRepository = Effect.gen(function* () {
           text,
           attachments_json,
           reactions_json,
+          card_json,
+          card_response_json,
+          card_reply_json,
           is_streaming,
           created_at,
           updated_at
@@ -103,6 +120,9 @@ const makeProjectionThreadMessageRepository = Effect.gen(function* () {
             )
           ),
           ${reactionsJson},
+          ${json(row.card)},
+          ${json(row.cardResponse)},
+          ${json(row.cardReply)},
           ${row.isStreaming ? 1 : 0},
           ${row.createdAt},
           ${row.updatedAt}
@@ -135,6 +155,15 @@ const makeProjectionThreadMessageRepository = Effect.gen(function* () {
             projection_thread_messages.attachments_json
           ),
           reactions_json = excluded.reactions_json,
+          card_json = COALESCE(excluded.card_json, projection_thread_messages.card_json),
+          card_response_json = COALESCE(
+            excluded.card_response_json,
+            projection_thread_messages.card_response_json
+          ),
+          card_reply_json = COALESCE(
+            excluded.card_reply_json,
+            projection_thread_messages.card_reply_json
+          ),
           is_streaming = excluded.is_streaming,
           created_at = excluded.created_at,
           updated_at = excluded.updated_at
@@ -230,6 +259,9 @@ const makeProjectionThreadMessageRepository = Effect.gen(function* () {
           text,
           attachments_json AS "attachments",
           reactions_json AS "reactions",
+          card_json AS "card",
+          card_response_json AS "cardResponse",
+          card_reply_json AS "cardReply",
           is_streaming AS "isStreaming",
           created_at AS "createdAt",
           updated_at AS "updatedAt"
@@ -274,6 +306,9 @@ const makeProjectionThreadMessageRepository = Effect.gen(function* () {
           text,
           attachments_json AS "attachments",
           reactions_json AS "reactions",
+          card_json AS "card",
+          card_response_json AS "cardResponse",
+          card_reply_json AS "cardReply",
           is_streaming AS "isStreaming",
           created_at AS "createdAt",
           updated_at AS "updatedAt"
@@ -292,6 +327,61 @@ const makeProjectionThreadMessageRepository = Effect.gen(function* () {
       SELECT MAX(created_at) AS "latestUserMessageAt"
       FROM projection_thread_messages
       WHERE thread_id = ${threadId} AND role = 'user'
+    `,
+  });
+
+  const getLatestPreviewRow = SqlSchema.findOneOption({
+    Request: ListProjectionThreadMessagesInput,
+    Result: ProjectionThreadMessagePreview,
+    execute: ({ threadId }) => sql`
+      SELECT role, substr(trim(text), 1, 300) AS "text", created_at AS "createdAt"
+      FROM projection_thread_messages
+      WHERE thread_id = ${threadId}
+        AND is_streaming = 0
+        AND role IN ('user', 'assistant')
+        AND message_id NOT LIKE 'routine:%'
+        AND trim(text) <> ''
+      ORDER BY created_at DESC, message_id DESC
+      LIMIT 1
+    `,
+  });
+
+  const listRecentRows = SqlSchema.findAll({
+    Request: ListRecentProjectionThreadMessagesInput,
+    Result: ProjectionThreadMessageExcerpt,
+    execute: ({ threadId, limit, maxLength }) => sql`
+      SELECT * FROM (
+        SELECT message_id AS "messageId", thread_id AS "threadId", role,
+          substr(trim(text), 1, ${maxLength}) AS "text",
+          responding_bot_id AS "respondingBotId",
+          author_display_name AS "authorDisplayName", created_at AS "createdAt"
+        FROM projection_thread_messages
+        WHERE thread_id = ${threadId}
+          AND is_streaming = 0
+          AND role IN ('user', 'assistant')
+          AND message_id NOT LIKE 'routine:%'
+          AND trim(text) <> ''
+        ORDER BY created_at DESC, message_id DESC
+        LIMIT ${limit}
+      ) ORDER BY "createdAt" ASC, "messageId" ASC
+    `,
+  });
+
+  // Quiet-run messages are `quiet:<runId>:<kind>`; the range keeps the scan on the key index.
+  const listQuietRowsForBot = SqlSchema.findAll({
+    Request: ListQuietProjectionThreadMessagesInput,
+    Result: ProjectionThreadMessageExcerpt,
+    execute: ({ botId, since }) => sql`
+      SELECT message_id AS "messageId", thread_id AS "threadId", role,
+        substr(trim(text), 1, 300) AS "text", responding_bot_id AS "respondingBotId",
+        author_display_name AS "authorDisplayName", created_at AS "createdAt"
+      FROM projection_thread_messages
+      WHERE message_id >= 'quiet:' AND message_id < 'quiet;'
+        AND responding_bot_id = ${botId}
+        AND created_at >= ${since}
+        AND is_streaming = 0
+        AND role = 'assistant'
+      ORDER BY created_at ASC, message_id ASC
     `,
   });
 
@@ -353,6 +443,26 @@ const makeProjectionThreadMessageRepository = Effect.gen(function* () {
       Effect.map((row) => row.latestUserMessageAt),
     );
 
+  const getLatestPreview: ProjectionThreadMessageRepositoryShape["getLatestPreview"] = (input) =>
+    getLatestPreviewRow(input).pipe(
+      Effect.mapError(
+        toPersistenceSqlError("ProjectionThreadMessageRepository.getLatestPreview:query"),
+      ),
+    );
+
+  const listRecent: ProjectionThreadMessageRepositoryShape["listRecent"] = (input) =>
+    listRecentRows(input).pipe(
+      Effect.mapError(toPersistenceSqlError("ProjectionThreadMessageRepository.listRecent:query")),
+    );
+
+  const listQuietMessagesForBot: ProjectionThreadMessageRepositoryShape["listQuietMessagesForBot"] =
+    (input) =>
+      listQuietRowsForBot(input).pipe(
+        Effect.mapError(
+          toPersistenceSqlError("ProjectionThreadMessageRepository.listQuietMessagesForBot:query"),
+        ),
+      );
+
   const deleteByThreadId: ProjectionThreadMessageRepositoryShape["deleteByThreadId"] = (input) =>
     deleteProjectionThreadMessageRows(input).pipe(
       Effect.mapError(
@@ -367,6 +477,9 @@ const makeProjectionThreadMessageRepository = Effect.gen(function* () {
     hasAssistantMessageForTurn,
     listByThreadId,
     getLatestUserMessageAt,
+    getLatestPreview,
+    listRecent,
+    listQuietMessagesForBot,
     deleteByThreadId,
   } satisfies ProjectionThreadMessageRepositoryShape;
 });

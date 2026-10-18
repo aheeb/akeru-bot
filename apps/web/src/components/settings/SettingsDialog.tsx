@@ -125,7 +125,7 @@ export const SETTINGS_NAV_GROUPS: ReadonlyArray<{
   {
     label: "Bots",
     items: [
-      { section: "providers", label: "Providers", icon: BotIcon },
+      { section: "providers", label: "Accounts", icon: BotIcon },
       { section: "channels", label: "Channels", icon: Message01Icon },
       { section: "sandbox", label: "Sandbox", icon: HardDriveIcon },
       { section: "browser", label: "Browser", icon: GlobeIcon },

@@ -15,7 +15,7 @@ export function WorkspaceEmptyDetail(props: { readonly onStartNewTask?: () => vo
         <SymbolView name="sidebar.left" size={34} tintColor={iconColor} type="hierarchical" />
         <Text className="text-center text-xl font-t3-bold">{t("Select a bot")}</Text>
         <Text className="text-center text-base text-foreground-muted">
-          {t("Choose a bot from the sidebar or start a new task.")}
+          {t("Choose a bot from the sidebar or start a new chat.")}
         </Text>
         {props.onStartNewTask ? (
           <Pressable
@@ -23,7 +23,7 @@ export function WorkspaceEmptyDetail(props: { readonly onStartNewTask?: () => vo
             className="mt-2 flex-row items-center gap-2 rounded-full bg-primary px-5 py-3 active:opacity-70"
             onPress={props.onStartNewTask}
           >
-            <Text className="text-base font-t3-bold text-primary-foreground">{t("New Task")}</Text>
+            <Text className="text-base font-t3-bold text-primary-foreground">{t("New chat")}</Text>
           </Pressable>
         ) : null}
       </View>

@@ -137,6 +137,20 @@ export function CapabilityMessage({
   }
 }
 
+/**
+ * Scroll amounts are wheel clicks, the unit the computer's mouse takes. A
+ * browser reports pixels (about 100 per notch) or lines (about 3 per notch).
+ */
+export function wheelClicks(delta: number, deltaMode: number): number {
+  const notches =
+    deltaMode === 1
+      ? Math.abs(delta) / 3
+      : deltaMode === 2
+        ? Math.abs(delta) * 10
+        : Math.abs(delta) / 100;
+  return Math.max(1, Math.round(notches));
+}
+
 /** Renders one computer: the latest frame, who is in control, and the control actions. */
 export function ComputerViewerPanel(props: ComputerViewerPanelProps) {
   const { botName, view, frame, notice } = props;
@@ -176,7 +190,7 @@ export function ComputerViewerPanel(props: ComputerViewerPanelProps) {
     props.onInput({
       _tag: "scroll",
       direction: event.deltaY > 0 ? "down" : "up",
-      amount: Math.min(MAX_SCROLL, Math.max(1, Math.round(Math.abs(event.deltaY)))),
+      amount: Math.min(MAX_SCROLL, wheelClicks(event.deltaY, event.deltaMode)),
     });
   };
 

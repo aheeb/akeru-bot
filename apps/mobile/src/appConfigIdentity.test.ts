@@ -25,7 +25,7 @@ describe("mobile release ownership", () => {
       "utf8",
     );
 
-    expect(config).toContain("light: fromRepoRoot(BRAND_ASSET_PATHS.productionIosIconPng)");
-    expect(config).toContain("dark: fromRepoRoot(BRAND_ASSET_PATHS.productionIosIconPng)");
+    expect(config).toContain("light: MOBILE_APP_ICON");
+    expect(config).toContain("dark: MOBILE_APP_ICON");
   });
 });

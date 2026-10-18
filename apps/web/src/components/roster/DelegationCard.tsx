@@ -24,7 +24,7 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
 import { toastManager } from "../ui/toast";
 import { BotAvatarView } from "./BotAvatarView";
-import { DelegationDetail, delegationStateLabel, formatDelegationAccess } from "./DelegationDetail";
+import { DelegationDetail, delegationStateLabel } from "./DelegationDetail";
 import { useDelegationClock } from "./delegationClock";
 import type { Bot } from "./types";
 
@@ -274,10 +274,6 @@ export function DelegationCard({
           <div>
             <dt className="font-medium">{t("Expected result")}</dt>
             <dd className="break-words">{delegation.expectedResult}</dd>
-          </div>
-          <div>
-            <dt className="font-medium">{t("Access")}</dt>
-            <dd className="break-words">{formatDelegationAccess(delegation.access, t)}</dd>
           </div>
         </dl>
       </details>

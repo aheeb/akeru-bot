@@ -1,26 +1,18 @@
+import { buildReplyPrompt } from "@akeru/client-runtime/message-replies";
 import { useAtomValue } from "@effect/atom-react";
 import { Atom } from "effect/unstable/reactivity";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Alert } from "react-native";
-import * as Cause from "effect/Cause";
 
 import {
   CommandId,
   MessageId,
   type EnvironmentId,
   type ModelSelection,
-  DEFAULT_PROVIDER_INTERACTION_MODE,
   type RuntimeMode,
   type ThreadId,
 } from "@akeru/contracts";
 import { safeErrorLogAttributes } from "@akeru/client-runtime/errors";
-import {
-  codexFeedbackMessage,
-  parseCodexFeedbackCommand,
-  submitCodexFeedback,
-  type CodexFeedbackSubmission,
-} from "@akeru/client-runtime/state/threads";
-import { isAtomCommandInterrupted } from "@akeru/client-runtime/state/runtime";
+import { deriveRoutineReceipts } from "@akeru/client-runtime/routine-receipts";
 import { deriveActiveWorkStartedAt } from "@akeru/shared/orchestrationTiming";
 
 import { makeQueuedMessageMetadata } from "../lib/commandMetadata";
@@ -30,7 +22,6 @@ import {
   pickComposerImages,
 } from "../lib/composerImages";
 import { scopedThreadKey } from "../lib/scopedEntities";
-import { copyTextWithHaptic } from "../lib/copyTextWithHaptic";
 import { useMobileI18n } from "../lib/i18n";
 import {
   createThreadFeedBuilder,
@@ -46,7 +37,6 @@ import {
   composerDraftsAtom,
   ensureComposerDraftsLoaded,
   getComposerDraftSnapshot,
-  mergeComposerDraftContent,
   removeComposerDraftAttachment,
   setComposerDraftText,
   updateComposerDraftSettings,
@@ -57,10 +47,15 @@ import { setPendingConnectionError } from "../state/use-remote-environment-regis
 import { useSelectedThreadDetail } from "../state/use-thread-detail";
 import { useThreadSelection } from "../state/use-thread-selection";
 import { environmentSnapshotAtom } from "../state/shell";
+import { CAN_TAKE_PHOTO } from "../lib/cameraAvailability";
 import { enqueueThreadOutboxMessage } from "./thread-outbox";
-import { useThreadOutboxMessages } from "./use-thread-outbox";
-import { threadEnvironment } from "./threads";
-import { useAtomCommand } from "./use-atom-command";
+import { reconcilePendingFeedMessages, type ShownPendingMessage } from "./pending-feed-messages";
+import {
+  getThreadReplyTarget,
+  restoreUnsentMessageToDraft,
+  setThreadReplyTarget,
+} from "./thread-reply-target";
+import { discardedQueuedMessageIdsAtom, useThreadOutboxMessages } from "./use-thread-outbox";
 
 export function useThreadDraftForThread(input: {
   readonly environmentId?: EnvironmentId;
@@ -78,8 +73,6 @@ export function useThreadDraftForThread(input: {
   };
 }
 
-const EMPTY_FEEDBACK_SUBMISSIONS: ReadonlyArray<CodexFeedbackSubmission> = Object.freeze([]);
-
 const feedDelegationsAtom = Atom.family((key: string) => {
   const [environmentId, threadId] = key.split("\n") as [
     EnvironmentId | undefined,
@@ -95,19 +88,34 @@ const feedDelegationsAtom = Atom.family((key: string) => {
   ).pipe(Atom.withLabel(`mobile-feed-delegations:${key}`));
 });
 
+/** The routines and runs behind this chat's receipts, serialized so unrelated snapshot changes keep the value. */
+const feedRoutineInputsAtom = Atom.family((key: string) => {
+  const [environmentId, threadId] = key.split("\n") as [
+    EnvironmentId | undefined,
+    ThreadId | undefined,
+  ];
+  return Atom.make((get) => {
+    if (environmentId === undefined || !threadId) return EMPTY_ROUTINE_INPUTS;
+    const snapshot = get(environmentSnapshotAtom(environmentId));
+    const routines = [
+      ...(snapshot?.routines ?? []),
+      ...(snapshot?.routineReceiptSources ?? []),
+    ].filter((routine) => routine.targetThreadId === threadId);
+    if (routines.length === 0) return EMPTY_ROUTINE_INPUTS;
+    const routineIds = new Set<string>(routines.map((routine) => routine.id));
+    const runs = (snapshot?.routineRuns ?? []).filter((run) => routineIds.has(run.routineId));
+    return JSON.stringify({ routines, runs });
+  }).pipe(Atom.withLabel(`mobile-feed-routines:${key}`));
+});
+const EMPTY_ROUTINE_INPUTS = JSON.stringify({ routines: [], runs: [] });
+
 export function useThreadComposerState() {
   const { t } = useMobileI18n();
-  const { selectedThread: selectedThreadShell, selectedEnvironmentRuntime } = useThreadSelection();
+  const { selectedThread: selectedThreadShell } = useThreadSelection();
   const selectedThreadDetail = useSelectedThreadDetail();
   const buildSelectedThreadFeed = useMemo(() => createThreadFeedBuilder(), []);
   const openedAuthorizationActivitiesRef = useRef(new Set<string>());
   const queuedMessagesByThreadKey = useThreadOutboxMessages();
-  const [feedbackSubmissionsByThreadKey, setFeedbackSubmissionsByThreadKey] = useState<
-    Record<string, ReadonlyArray<CodexFeedbackSubmission>>
-  >({});
-  const uploadThreadFeedback = useAtomCommand(threadEnvironment.uploadFeedback, {
-    reportFailure: false,
-  });
 
   useEffect(() => {
     ensureComposerDraftsLoaded();
@@ -158,34 +166,74 @@ export function useThreadComposerState() {
     () => JSON.parse(selectedThreadDelegations) as ThreadFeedDelegations,
     [selectedThreadDelegations],
   );
-  const selectedThreadFeedbackSubmissions = selectedThreadKey
-    ? (feedbackSubmissionsByThreadKey[selectedThreadKey] ?? EMPTY_FEEDBACK_SUBMISSIONS)
-    : EMPTY_FEEDBACK_SUBMISSIONS;
-  const selectedThreadLocalMessages = useMemo(
-    () =>
-      selectedThreadFeedbackSubmissions.flatMap((submission) =>
-        submission.status === "interrupted"
-          ? []
-          : [codexFeedbackMessage(submission), codexFeedbackMessage(submission, "assistant")],
-      ),
-    [selectedThreadFeedbackSubmissions],
+  const selectedThreadRoutineInputs = useAtomValue(
+    feedRoutineInputsAtom(
+      selectedThreadShell
+        ? `${selectedThreadShell.environmentId}\n${selectedThreadShell.id}`
+        : "\n",
+    ),
   );
+  const selectedThreadId = selectedThreadShell?.id;
+  const selectedThreadReceipts = useMemo(() => {
+    if (!selectedThreadId) return [];
+    const inputs = JSON.parse(selectedThreadRoutineInputs) as {
+      readonly routines: Parameters<typeof deriveRoutineReceipts>[1];
+      readonly runs: Parameters<typeof deriveRoutineReceipts>[2];
+    };
+    return deriveRoutineReceipts(selectedThreadId, inputs.routines, inputs.runs, { t });
+  }, [selectedThreadRoutineInputs, selectedThreadId, t]);
   const selectedThreadActivities = selectedThreadDetail?.activities;
   const selectedThreadMessages = selectedThreadDetail?.messages;
+  // A sent message shows in the chat on the tap, like Messages, and the
+  // server's copy takes over its row (same id) once it arrives. The outbox
+  // drops a message as soon as the server accepts it, a moment before its copy
+  // lands, so a shown message is held for a while after it leaves the outbox.
+  const shownPendingMessages = useRef(new Map<string, ShownPendingMessage>());
+  const discardedQueuedMessageIds = useAtomValue(discardedQueuedMessageIdsAtom);
+  // Bumped by the one timer for the next held row's expiry, so it drops on time.
+  const [pendingExpiryTick, setPendingExpiryTick] = useState(0);
+  const selectedThreadPendingMessages = useMemo(() => {
+    void pendingExpiryTick;
+    return reconcilePendingFeedMessages(shownPendingMessages.current, {
+      threadKey: selectedThreadKey,
+      queued: selectedThreadQueuedMessages,
+      deliveredIds: new Set<string>(selectedThreadMessages?.map((message) => message.id)),
+      discardedIds: discardedQueuedMessageIds,
+      now: Date.now(),
+    });
+  }, [
+    discardedQueuedMessageIds,
+    pendingExpiryTick,
+    selectedThreadKey,
+    selectedThreadMessages,
+    selectedThreadQueuedMessages,
+  ]);
+  const nextPendingExpiryAt = selectedThreadPendingMessages.nextExpiryAt;
+  useEffect(() => {
+    if (nextPendingExpiryAt === null) return;
+    const timer = setTimeout(
+      () => setPendingExpiryTick((tick) => tick + 1),
+      Math.max(0, nextPendingExpiryAt - Date.now()),
+    );
+    return () => clearTimeout(timer);
+  }, [nextPendingExpiryAt]);
+  const selectedThreadFeedLocalMessages = selectedThreadPendingMessages.pending;
   const selectedThreadFeed = useMemo(() => {
     if (!selectedThreadActivities || !selectedThreadMessages) return [];
     return buildSelectedThreadFeed(
       { activities: selectedThreadActivities, messages: selectedThreadMessages },
       {
-        localMessages: selectedThreadLocalMessages,
+        localMessages: selectedThreadFeedLocalMessages,
         delegations: selectedThreadFeedDelegations.delegations,
+        receipts: selectedThreadReceipts,
       },
     );
   }, [
     buildSelectedThreadFeed,
+    selectedThreadReceipts,
     selectedThreadActivities,
     selectedThreadMessages,
-    selectedThreadLocalMessages,
+    selectedThreadFeedLocalMessages,
     selectedThreadFeedDelegations,
   ]);
 
@@ -229,79 +277,15 @@ export function useThreadComposerState() {
 
     const threadKey = scopedThreadKey(selectedThreadShell.environmentId, selectedThreadShell.id);
     const draft = getComposerDraftSnapshot(threadKey);
-    const thread = selectedThreadDetail ?? selectedThreadShell;
     const text = draft.text.trim();
     const attachments = draft.attachments;
     if (text.length === 0 && attachments.length === 0) {
       return null;
     }
 
-    const provider = selectedEnvironmentRuntime?.serverConfig?.providers.find(
-      (entry) => entry.instanceId === thread.modelSelection.instanceId,
-    );
-    const feedbackCommand =
-      attachments.length === 0 &&
-      (provider?.driver === "codex" || thread.session?.providerName === "codex")
-        ? parseCodexFeedbackCommand(text)
-        : null;
-    if (feedbackCommand) {
-      if (thread.session === null) {
-        Alert.alert(t("Start a Codex chat first"), t("Send a message before you submit feedback."));
-        return null;
-      }
-      const metadata = makeQueuedMessageMetadata();
-      const result = await submitCodexFeedback({
-        submission: {
-          id: MessageId.make(metadata.messageId),
-          command: text,
-          createdAt: metadata.createdAt,
-        },
-        clearDraft: () => clearComposerDraftContent(threadKey),
-        onUpdate: (submission) => {
-          setFeedbackSubmissionsByThreadKey((current) => {
-            const existing = current[threadKey] ?? [];
-            const found = existing.some((entry) => entry.id === submission.id);
-            return {
-              ...current,
-              [threadKey]: found
-                ? existing.map((entry) => (entry.id === submission.id ? submission : entry))
-                : [...existing, submission],
-            };
-          });
-        },
-        upload: () =>
-          uploadThreadFeedback({
-            environmentId: selectedThreadShell.environmentId,
-            input: {
-              threadId: selectedThreadShell.id,
-              ...feedbackCommand,
-            },
-          }),
-      });
-      if (result._tag === "Failure") {
-        if (isAtomCommandInterrupted(result)) {
-          return null;
-        }
-        const error = Cause.squash(result.cause);
-        Alert.alert(
-          t("Could not send feedback to OpenAI"),
-          error instanceof Error ? error.message : t("An error occurred."),
-        );
-        return null;
-      }
-      const feedbackId = result.value.feedbackId;
-      Alert.alert(t("Feedback sent to OpenAI"), t("Thread ID: {id}", { id: feedbackId }), [
-        { text: t("OK"), style: "cancel" },
-        {
-          text: t("Copy ID"),
-          onPress: () => copyTextWithHaptic(feedbackId, { target: "Codex feedback thread ID" }),
-        },
-      ]);
-      return null;
-    }
-
     const metadata = makeQueuedMessageMetadata();
     const messageId = MessageId.make(metadata.messageId);
+    const replyTarget = getThreadReplyTarget(threadKey);
     // Enqueue publishes the queued atom synchronously (the durable write
     // happens behind it), so clearing the draft here gives send feedback on
     // the tap frame instead of after file I/O. If the write fails the message
@@ -312,33 +296,26 @@ export function useThreadComposerState() {
       threadId: selectedThreadShell.id,
       messageId,
       commandId: CommandId.make(metadata.commandId),
-      text,
+      text: buildReplyPrompt(replyTarget, text),
       attachments,
-      modelSelection: draft.modelSelection ?? thread.modelSelection,
-      runtimeMode: draft.runtimeMode ?? thread.runtimeMode,
-      interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+      // Only settings picked on this device travel with the message. Without an
+      // override the drain uses the chat's settings at send time, so a change
+      // made on another device meanwhile is not reverted.
+      ...(draft.modelSelection ? { modelSelection: draft.modelSelection } : {}),
+      ...(draft.runtimeMode ? { runtimeMode: draft.runtimeMode } : {}),
+      ...(draft.interactionMode ? { interactionMode: draft.interactionMode } : {}),
       createdAt: metadata.createdAt,
     });
     clearComposerDraftContent(threadKey);
+    setThreadReplyTarget(threadKey, null);
     enqueuePromise.catch((error: unknown) => {
-      // Restore text via merge (idempotent) but attachments via the uncapped
-      // append: the merge path slots existing attachments first and truncates
-      // at the send limit, which would silently drop this message's images if
-      // the user attached new ones while the write was in flight.
-      void mergeComposerDraftContent(threadKey, { text, attachments: [] });
-      appendComposerDraftAttachments(threadKey, attachments);
+      restoreUnsentMessageToDraft(threadKey, { text, attachments, replyTarget });
       setPendingConnectionError(
         error instanceof Error ? error.message : "Failed to save the queued message.",
       );
     });
     return messageId;
-  }, [
-    selectedEnvironmentRuntime?.serverConfig?.providers,
-    selectedThreadDetail,
-    selectedThreadShell,
-    t,
-    uploadThreadFeedback,
-  ]);
+  }, [selectedThreadShell]);
 
   const onChangeDraftMessage = useCallback(
     (value: string) => {
@@ -352,22 +329,28 @@ export function useThreadComposerState() {
     [selectedThreadShell],
   );
 
-  const onPickDraftImages = useCallback(async () => {
-    if (!selectedThreadShell) {
-      return;
-    }
+  const pickDraftImages = useCallback(
+    async (source: "library" | "camera") => {
+      if (!selectedThreadShell) {
+        return;
+      }
 
-    const threadKey = scopedThreadKey(selectedThreadShell.environmentId, selectedThreadShell.id);
-    const result = await pickComposerImages({
-      existingCount: getComposerDraftSnapshot(threadKey).attachments.length,
-    });
-    if (result.images.length > 0) {
-      appendComposerDraftAttachments(threadKey, result.images);
-    }
-    if (result.error) {
-      setPendingConnectionError(result.error);
-    }
-  }, [selectedThreadShell]);
+      const threadKey = scopedThreadKey(selectedThreadShell.environmentId, selectedThreadShell.id);
+      const result = await pickComposerImages({
+        existingCount: getComposerDraftSnapshot(threadKey).attachments.length,
+        source,
+      });
+      if (result.images.length > 0) {
+        appendComposerDraftAttachments(threadKey, result.images);
+      }
+      if (result.error) {
+        setPendingConnectionError(result.error);
+      }
+    },
+    [selectedThreadShell],
+  );
+  const onPickDraftImages = useCallback(() => pickDraftImages("library"), [pickDraftImages]);
+  const onTakeDraftPhoto = useCallback(() => pickDraftImages("camera"), [pickDraftImages]);
 
   const onPasteIntoDraft = useCallback(async () => {
     if (!selectedThreadShell) {
@@ -459,6 +442,7 @@ export function useThreadComposerState() {
     runtimeMode,
     onChangeDraftMessage,
     onPickDraftImages,
+    onTakeDraftPhoto: CAN_TAKE_PHOTO ? onTakeDraftPhoto : undefined,
     onPasteIntoDraft,
     onNativePasteImages,
     onRemoveDraftImage,

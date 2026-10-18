@@ -12,6 +12,8 @@ export interface CommandPaletteActionItem {
   readonly title: ReactNode;
   readonly description?: ReactNode;
   readonly icon: ReactNode;
+  /** The icon is an avatar and shows as is; other icons sit on a small tile. */
+  readonly avatar?: boolean;
   readonly disabled?: boolean;
   readonly shortcutCommand?: KeybindingCommand;
   readonly run: () => Promise<void>;
@@ -20,7 +22,47 @@ export interface CommandPaletteActionItem {
 export interface CommandPaletteGroup {
   readonly value: string;
   readonly label: string;
+  /** The label is for screen readers only, so the group reads as part of one list. */
+  readonly labelHidden?: boolean;
   readonly items: ReadonlyArray<CommandPaletteActionItem>;
+}
+
+/** A bot the palette lists: its name, and the line that says what it does. */
+export interface CommandPaletteBot {
+  readonly id: string;
+  readonly name: string;
+  readonly label: string | null;
+  readonly description: string | null;
+}
+
+/**
+ * The roster's bots as two-line palette rows, in roster order: the name, then
+ * the bot's description, or its label when it has none. Each row matches its
+ * name first, then that line. `shortcutCommandFor` names the jump shortcut a
+ * row already has in the roster.
+ */
+export function buildBotCommandPaletteItems<Bot extends CommandPaletteBot>(input: {
+  readonly bots: ReadonlyArray<Bot>;
+  readonly iconFor: (bot: Bot) => ReactNode;
+  readonly shortcutCommandFor?: (index: number) => KeybindingCommand | null;
+  readonly openBot: (botId: string) => Promise<void>;
+}): CommandPaletteActionItem[] {
+  return input.bots.map((bot, index) => {
+    const line = (bot.description ?? "").replace(/\s+/g, " ").trim() || bot.label?.trim() || "";
+    const shortcutCommand = input.shortcutCommandFor?.(index) ?? null;
+    return {
+      value: `bot:${bot.id}`,
+      searchTerms: [bot.name, bot.label ?? "", line],
+      title: bot.name,
+      ...(line ? { description: line } : {}),
+      icon: input.iconFor(bot),
+      avatar: true,
+      ...(shortcutCommand ? { shortcutCommand } : {}),
+      run: async () => {
+        await input.openBot(bot.id);
+      },
+    };
+  });
 }
 
 /**
@@ -37,13 +79,15 @@ export function buildChatCommandPaletteItems(input: {
     readonly run: () => Promise<void> | void;
   }>;
   readonly icon: ReactNode;
+  /** The action's own icon, as the chat header's menu shows it; `icon` otherwise. */
+  readonly iconFor?: (actionId: string) => ReactNode;
 }): CommandPaletteActionItem[] {
   return input.actions.map((action) => ({
     value: `chat:${action.id}`,
     searchTerms: [action.title, "chat", ...action.searchTerms],
     title: action.title,
     ...(action.description ? { description: action.description } : {}),
-    icon: input.icon,
+    icon: input.iconFor?.(action.id) ?? input.icon,
     ...(action.shortcutCommand ? { shortcutCommand: action.shortcutCommand } : {}),
     run: async () => {
       await action.run();
@@ -114,6 +158,8 @@ export interface CommandPaletteChat {
   readonly ownerName: string | null;
   /** Null when the chat lives in an environment this client's chat views do not show. */
   readonly unavailableIn: string | null;
+  /** One line of the newest message, shown when the title only repeats the owner's name. */
+  readonly preview?: string | null;
 }
 
 /** A server-side message match, already limited to one snippet per chat. */
@@ -173,6 +219,8 @@ export function buildChatSearchCommandPaletteItems(input: {
   readonly untitledLabel: string;
   readonly unavailableLabel: (environmentLabel: string) => string;
   readonly icon: ReactNode;
+  /** The chat's own icon, such as its bot's avatar; `icon` otherwise. */
+  readonly iconFor?: (chat: CommandPaletteChat) => ReactNode;
   readonly openChat: (chat: CommandPaletteChat) => Promise<void>;
   readonly limit?: number;
 }): CommandPaletteActionItem[] {
@@ -216,8 +264,13 @@ export function buildChatSearchCommandPaletteItems(input: {
   ]
     .slice(0, limit)
     .map(({ chat, snippet }) => {
+      // A chat titled after its bot ("Ava") says nothing new by naming the bot
+      // again underneath, so the newest message stands in for the owner.
+      const titleRepeatsOwner =
+        chat.ownerName !== null &&
+        normalizeSearchText(titleOf(chat)) === normalizeSearchText(chat.ownerName);
       const description = [
-        chat.ownerName,
+        titleRepeatsOwner ? (snippet === null ? (chat.preview ?? null) : null) : chat.ownerName,
         chat.unavailableIn === null ? null : input.unavailableLabel(chat.unavailableIn),
         snippet,
       ]
@@ -228,7 +281,7 @@ export function buildChatSearchCommandPaletteItems(input: {
         searchTerms: [titleOf(chat), snippet ?? ""],
         title: titleOf(chat) || input.untitledLabel,
         ...(description ? { description } : {}),
-        icon: input.icon,
+        icon: input.iconFor?.(chat) ?? input.icon,
         ...(chat.unavailableIn === null ? {} : { disabled: true }),
         run: async () => {
           await input.openChat(chat);
@@ -299,6 +352,6 @@ export function filterCommandPaletteGroups(input: {
       .toSorted((left, right) => right.rank - left.rank || left.index - right.index)
       .map((entry) => entry.item);
 
-    return items.length === 0 ? [] : [{ value: group.value, label: group.label, items }];
+    return items.length === 0 ? [] : [{ ...group, items }];
   });
 }

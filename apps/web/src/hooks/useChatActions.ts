@@ -5,6 +5,7 @@ import {
   squashAtomCommandFailure,
 } from "@akeru/client-runtime/state/runtime";
 import { pinOrderKeyBetween } from "@akeru/client-runtime/state/thread-sort";
+import { threadReplyAt } from "@akeru/client-runtime/state/thread-unread";
 import type { ScopedThreadRef } from "@akeru/contracts";
 import { useCallback, useMemo } from "react";
 
@@ -71,10 +72,6 @@ export function useChatActions() {
   const archive = useAtomCommand(threadEnvironment.archive, { reportFailure: false });
   const unarchive = useAtomCommand(threadEnvironment.unarchive, { reportFailure: false });
   const remove = useAtomCommand(threadEnvironment.delete, { reportFailure: false });
-  const settle = useAtomCommand(threadEnvironment.settle, { reportFailure: false });
-  const unsettle = useAtomCommand(threadEnvironment.unsettle, { reportFailure: false });
-  const snooze = useAtomCommand(threadEnvironment.snooze, { reportFailure: false });
-  const unsnooze = useAtomCommand(threadEnvironment.unsnooze, { reportFailure: false });
   const pin = useAtomCommand(threadEnvironment.pin, { reportFailure: false });
   const unpin = useAtomCommand(threadEnvironment.unpin, { reportFailure: false });
   const updateMetadata = useAtomCommand(threadEnvironment.updateMetadata, {
@@ -136,32 +133,9 @@ export function useChatActions() {
       },
       unpin: (threadRef: ScopedThreadRef) =>
         report(t("Could not unpin chat"), () => unpin(input(threadRef))),
-      settle: (threadRef: ScopedThreadRef) =>
-        report(t("Could not settle chat"), () => settle(input(threadRef))),
-      unsettle: (threadRef: ScopedThreadRef) =>
-        report(t("Could not un-settle chat"), () =>
-          unsettle({
-            environmentId: threadRef.environmentId,
-            input: { threadId: threadRef.threadId, reason: "user" },
-          }),
-        ),
-      snooze: (threadRef: ScopedThreadRef, snoozedUntil: string) =>
-        report(t("Could not snooze chat"), () =>
-          snooze({
-            environmentId: threadRef.environmentId,
-            input: { threadId: threadRef.threadId, snoozedUntil },
-          }),
-        ),
-      unsnooze: (threadRef: ScopedThreadRef) =>
-        report(t("Could not wake chat"), () =>
-          unsnooze({
-            environmentId: threadRef.environmentId,
-            input: { threadId: threadRef.threadId, reason: "user" },
-          }),
-        ),
       markUnread: (threadRef: ScopedThreadRef) => {
-        const completedAt = readThreadShell(threadRef)?.latestTurn?.completedAt;
-        markThreadUnread(scopedThreadKey(threadRef), completedAt);
+        const shell = readThreadShell(threadRef);
+        markThreadUnread(scopedThreadKey(threadRef), shell ? threadReplyAt(shell) : null);
       },
       archive: async (threadRef: ScopedThreadRef) => {
         const forgetChatPath = chatPathForgetter(threadRef);
@@ -212,14 +186,10 @@ export function useChatActions() {
       pin,
       remove,
       report,
-      settle,
-      snooze,
       stopSession,
       t,
       unarchive,
       unpin,
-      unsettle,
-      unsnooze,
       updateMetadata,
     ],
   );

@@ -1,5 +1,7 @@
 import { SymbolView } from "../components/AppSymbol";
-import { Image, Pressable, ScrollView, View } from "react-native";
+import { useState } from "react";
+import { Image, type ImageStyle, Pressable, ScrollView, View } from "react-native";
+import { useMobileI18n } from "../lib/i18n";
 import { useThemeColor } from "../lib/useThemeColor";
 
 import type { DraftComposerImageAttachment } from "../lib/composerImages";
@@ -24,6 +26,7 @@ export interface ComposerAttachmentStripProps {
  * buttons.  Used by both the thread composer and the new-task draft screen.
  */
 export function ComposerAttachmentStrip(props: ComposerAttachmentStripProps) {
+  const { t } = useMobileI18n();
   const subtleBg = useThemeColor("--color-subtle");
   const size = props.imageSize ?? 72;
   const radius = props.imageBorderRadius ?? 16;
@@ -54,15 +57,14 @@ export function ComposerAttachmentStrip(props: ComposerAttachmentStripProps) {
             <Pressable
               onPress={props.onPressImage ? () => props.onPressImage!(image.previewUri) : undefined}
             >
-              <Image
-                source={{ uri: image.previewUri }}
+              <AttachmentThumbnail
+                image={image}
                 style={{
                   width: size,
                   height: size,
                   borderRadius: radius,
                   backgroundColor: subtleBg,
                 }}
-                resizeMode="cover"
               />
             </Pressable>
             <Pressable
@@ -71,6 +73,8 @@ export function ComposerAttachmentStrip(props: ComposerAttachmentStripProps) {
                 top: removeButtonPlacement === "gutter" ? 0 : 4,
                 right: removeButtonPlacement === "gutter" ? 0 : 4,
               }}
+              accessibilityRole="button"
+              accessibilityLabel={t("Remove image")}
               hitSlop={6}
               onPress={() => props.onRemove(image.id)}
             >
@@ -86,5 +90,24 @@ export function ComposerAttachmentStrip(props: ComposerAttachmentStripProps) {
         ))}
       </View>
     </ScrollView>
+  );
+}
+
+/**
+ * A draft image from its preview file. A draft restored after the system
+ * cleared that file falls back to the image data the draft keeps for sending.
+ */
+function AttachmentThumbnail(props: {
+  readonly image: DraftComposerImageAttachment;
+  readonly style: ImageStyle;
+}) {
+  const [useData, setUseData] = useState(false);
+  return (
+    <Image
+      source={{ uri: useData ? props.image.dataUrl : props.image.previewUri }}
+      onError={() => setUseData(true)}
+      style={props.style}
+      resizeMode="cover"
+    />
   );
 }

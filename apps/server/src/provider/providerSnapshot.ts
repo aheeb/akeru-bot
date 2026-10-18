@@ -183,6 +183,40 @@ export function parseGenericCliVersion(output: string): string | null {
   return match?.[1] ?? null;
 }
 
+const MODEL_NAME_ACRONYMS = new Map([
+  ["gpt", "GPT"],
+  ["glm", "GLM"],
+  ["oss", "OSS"],
+]);
+
+/**
+ * A display name for a model known only by its id, so pickers read
+ * "Claude Opus 5.5" instead of "claude-opus-5-5". Runs of version numbers
+ * join with dots, and "gpt-6.1-sol" keeps its hyphen as "GPT-6.1 Sol".
+ */
+export function readableModelName(slug: string): string {
+  // A routed id such as "openai/gpt-5" is named after the model, not the route.
+  const model = slug.split("/").at(-1) ?? slug;
+  const parts = model.split(/[-_]/).filter((part) => part.length > 0);
+  const words: string[] = [];
+  for (const part of parts) {
+    const previous = words.at(-1);
+    if (/^\d+(?:\.\d+)*$/.test(part) && previous !== undefined) {
+      if (/\d$/.test(previous)) {
+        words[words.length - 1] = `${previous}.${part}`;
+      } else if (previous === "GPT") {
+        words[words.length - 1] = `GPT-${part}`;
+      } else {
+        words.push(part);
+      }
+      continue;
+    }
+    const acronym = MODEL_NAME_ACRONYMS.get(part.toLowerCase());
+    words.push(acronym ?? `${part.charAt(0).toUpperCase()}${part.slice(1)}`);
+  }
+  return words.join(" ") || slug;
+}
+
 export function providerModelsFromSettings(
   builtInModels: ReadonlyArray<ServerProviderModel>,
   customModels: ReadonlyArray<string>,
@@ -200,7 +234,7 @@ export function providerModelsFromSettings(
     seen.add(normalized);
     customEntries.push({
       slug: normalized,
-      name: normalized,
+      name: readableModelName(normalized),
       isCustom: true,
       capabilities: customModelCapabilities,
     });

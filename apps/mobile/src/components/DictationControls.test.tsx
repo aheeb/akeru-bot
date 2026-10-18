@@ -27,6 +27,7 @@ vi.mock("react-native", () => ({
   Platform: state.platform,
 }));
 vi.mock("./AppText", () => ({ AppText: "Text" }));
+vi.mock("./PressableScale", () => ({ pressHaptic: () => {} }));
 vi.mock("./AppSymbol", () => ({ SymbolView: "SymbolView" }));
 vi.mock("../lib/useThemeColor", () => ({ useThemeColor: () => "#000" }));
 vi.mock("../lib/i18n", async () => {

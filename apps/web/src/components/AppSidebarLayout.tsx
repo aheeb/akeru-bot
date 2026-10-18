@@ -19,7 +19,7 @@ import BotRosterSidebar from "./roster/BotRosterSidebar";
 import {
   ExperimentalSidebar,
   EXPERIMENTAL_RAIL_ONLY_WIDTH,
-  EXPERIMENTAL_SIDEBAR_WIDTH,
+  experimentalSidebarWidth,
   isRailOnlyPath,
   useSidebarExperiment,
 } from "./sidebar/ExperimentalSidebar";
@@ -185,7 +185,7 @@ export function AppSidebarLayout({ children }: { children: ReactNode }) {
       sidebarExperiment
         ? isRailOnlyPath(pathname)
           ? EXPERIMENTAL_RAIL_ONLY_WIDTH
-          : EXPERIMENTAL_SIDEBAR_WIDTH
+          : experimentalSidebarWidth(viewportWidth)
         : sidebarWidth
     }px`,
     // Collapsed, the experiment keeps its full rail.

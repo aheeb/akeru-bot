@@ -21,7 +21,7 @@ Silent and cleared reports run on a drainable worker inside ingestion, so the in
 
 ## Inbox deduplication
 
-The incident key is `silence:<threadId>:<turnId>`, so a turn has at most one inbox item. `BotInboxService.ensureOpen` reopens the existing item for this kind even after an automatic resolve, as long as nobody acknowledged it. Repeated silent windows in one turn therefore bump `occurrenceCount` on the same item instead of adding rows. A chat with no bot records the silent-run state but opens no inbox item.
+The incident key is `silence:<threadId>:<turnId>`, so a turn has at most one inbox item. `BotInboxService.ensureOpen` reopens the existing item for this kind even after an automatic resolve, as long as nobody acknowledged it. Repeated silent windows in one turn therefore bump `occurrenceCount` on the same item instead of adding rows. A chat with no bot records the silent-run state but opens no inbox item, and so does a quiet run's hidden thread (`quiet-thread-…`, a bot's follow-up or check-in), whose failures show in the bot's check-in history instead. See [proactive-bots.md](./proactive-bots.md).
 
 ## Clients
 

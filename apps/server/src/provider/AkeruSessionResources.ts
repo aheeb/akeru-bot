@@ -26,6 +26,7 @@ import {
 import { BotWorkspacePool, type BotWorkspaceLease } from "./botWorkspacePool.ts";
 import { computerRegistry } from "./computerRegistry.ts";
 import { mcpServerNeedsBrowserAttachment } from "./McpServerConfig.ts";
+import { AKERU_MCP_TOOL_NAMES } from "../mcp/McpAkeruTools.ts";
 import {
   CODEX_COMPUTER_USE_SERVER_ID,
   isCodexComputerUseServer,
@@ -94,7 +95,10 @@ const AKERU_PREVIEW_TOOL_PREFIX = `${AKERU_PREVIEW_MCP_SERVER_NAME}_`;
  * carries the `image` capability). Hide the dead MCP copy so a bot sees
  * exactly one image tool.
  */
-const AKERU_MASTRA_HIDDEN_TOOLS = new Set([`${AKERU_PREVIEW_TOOL_PREFIX}generate_image`]);
+const AKERU_MASTRA_HIDDEN_TOOLS = new Set([
+  `${AKERU_PREVIEW_TOOL_PREFIX}generate_image`,
+  ...AKERU_MCP_TOOL_NAMES.map((name) => `${AKERU_PREVIEW_TOOL_PREFIX}${name}`),
+]);
 
 export class AkeruSessionResources {
   private readonly options: AkeruSessionResourcesOptions;
@@ -426,6 +430,26 @@ export class AkeruSessionResources {
 
   getMcpManager(threadId: string): McpManager | undefined {
     return this.mcpManagers.get(threadId);
+  }
+
+  /**
+   * The MCP tool behind a name `getConnectorTools` exposes. Preview tools are
+   * exposed without their server prefix, so they are found under both names;
+   * `preview` marks Akeru's own preview server, which is no connected app.
+   */
+  getMcpTool(
+    threadId: string,
+    toolName: string,
+  ): { readonly tool: unknown; readonly preview: boolean } | undefined {
+    const tools = this.mcpManagers.get(threadId)?.getTools();
+    if (!tools) return undefined;
+    if (Object.hasOwn(tools, toolName)) {
+      return { tool: tools[toolName], preview: toolName.startsWith(AKERU_PREVIEW_TOOL_PREFIX) };
+    }
+    const previewName = `${AKERU_PREVIEW_TOOL_PREFIX}${toolName}`;
+    return Object.hasOwn(tools, previewName)
+      ? { tool: tools[previewName], preview: true }
+      : undefined;
   }
 
   getMcpManagersForServer(serverId: string): readonly McpManager[] {

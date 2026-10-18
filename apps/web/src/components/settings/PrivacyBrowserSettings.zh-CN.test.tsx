@@ -44,10 +44,10 @@ describe("privacy and browser settings in Simplified Chinese", () => {
 
   it("translates Browser rows and status labels", () => {
     const html = renderInChinese(<BrowserSettingsSection />);
-    for (const label of ["需要 API 密钥", "智能体浏览器访问", "浏览器使用方式", "托管会话"]) {
+    for (const label of ["需要 API 密钥", "机器人浏览器访问", "浏览器使用方式", "托管会话"]) {
       expect(html).toContain(label);
     }
-    for (const label of ["API key required", "Agent browser access", "Hosted sessions"]) {
+    for (const label of ["API key required", "Bot browser access", "Hosted sessions"]) {
       expect(html).not.toContain(label);
     }
     // Brand names stay as written.

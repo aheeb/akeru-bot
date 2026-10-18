@@ -1,5 +1,6 @@
 import type {
   BotEngine,
+  BotProactivity,
   ChannelBinding,
   GroupMembership,
   ImageProviderId,
@@ -52,6 +53,8 @@ export interface Bot {
   /** Personality baseline, 0 (chill) to 100 (professional). Absent on bots saved before the field existed. */
   personalityTone?: number;
   voiceEnabled: boolean;
+  /** Follow-ups and check-ins; absent on bots saved before the setting, read through `botProactivity`. */
+  proactivity?: BotProactivity | undefined;
   /** Image provider override; null or absent uses the environment's image generation default. */
   imageProvider?: ImageProviderId | null;
   channelBindings?: ReadonlyArray<ChannelBinding>;

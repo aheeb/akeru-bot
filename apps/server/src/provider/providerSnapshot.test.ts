@@ -15,6 +15,7 @@ import {
   providerModelsFromSettings,
   providerUnavailabilityFromDetail,
   spawnAndCollect,
+  readableModelName,
 } from "./providerSnapshot.ts";
 
 describe("buildServerProvider", () => {
@@ -154,7 +155,7 @@ describe("providerModelsFromSettings", () => {
     expect(models).toEqual([
       {
         slug: "openai/gpt-5",
-        name: "openai/gpt-5",
+        name: "GPT-5",
         isCustom: true,
         capabilities: OPENCODE_CUSTOM_MODEL_CAPABILITIES,
       },
@@ -241,5 +242,15 @@ describe("ProviderCommandNotFoundError", () => {
       expect(error).not.toHaveProperty("stderr");
       expect(error.message).not.toContain("secret-token-value");
     });
+  });
+});
+
+describe("readableModelName", () => {
+  it("turns model ids into the names people read", () => {
+    expect(readableModelName("claude-opus-5-5")).toBe("Claude Opus 5.5");
+    expect(readableModelName("claude-sonnet-5-5")).toBe("Claude Sonnet 5.5");
+    expect(readableModelName("gpt-6.1-sol")).toBe("GPT-6.1 Sol");
+    expect(readableModelName("gpt-daybreak-red-latest")).toBe("GPT Daybreak Red Latest");
+    expect(readableModelName("grok-4.6")).toBe("Grok 4.6");
   });
 });

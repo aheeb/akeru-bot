@@ -3,7 +3,11 @@ import * as NodeFS from "node:fs";
 
 import { describe, expect, it } from "vite-plus/test";
 
-import { groupMemberRemovalHint, isGroupMemberRemovalBlocked } from "./GroupDetailsPanel";
+import {
+  groupMemberRemovalHint,
+  groupPersonDisplayName,
+  isGroupMemberRemovalBlocked,
+} from "./GroupDetailsPanel";
 
 describe("GroupDetailsPanel", () => {
   it("uses the bot sidebar behavior and group management commands", () => {
@@ -33,6 +37,14 @@ describe("GroupDetailsPanel", () => {
       "To remove Mori, make another bot the boss first.",
     );
     expect(groupMemberRemovalHint({ memberCount: 3, bossName: null, canAddBot: true })).toBeNull();
+  });
+
+  it("names a paired device by its kind instead of its raw client id", () => {
+    expect(groupPersonDisplayName("agent-mobile-514935B9")).toBe("Mobile device");
+    expect(groupPersonDisplayName("agent-iphone-514935b9")).toBe("iPhone");
+    expect(groupPersonDisplayName("agent-desktop-0a1b2c3d")).toBe("Desktop app");
+    expect(groupPersonDisplayName("Leo")).toBe("Leo");
+    expect(groupPersonDisplayName("Anna-Maria")).toBe("Anna-Maria");
   });
 
   it("links the removal hint only to rows it explains", () => {

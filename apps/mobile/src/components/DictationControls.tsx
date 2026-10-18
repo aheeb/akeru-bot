@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import { AccessibilityInfo, Platform, Pressable, View } from "react-native";
 import { AppText } from "./AppText";
+import { pressHaptic } from "./PressableScale";
 import { SymbolView } from "./AppSymbol";
 import { useMobileI18n } from "../lib/i18n";
 import { useThemeColor } from "../lib/useThemeColor";
@@ -9,11 +10,19 @@ export interface DictationControlsProps {
   status: "idle" | "requesting" | "recording" | "transcribing" | "canceled" | "failed";
   unavailableReason?: string | null;
   appearance?: "labeled" | "send-slot";
+  /**
+   * Send-slot only. "compact" fits the 32pt row of the thread composer capsule; "glyph"
+   * draws the idle mic as a plain icon beside another primary action instead of a filled pill.
+   */
+  size?: "regular" | "compact";
+  idleVariant?: "filled" | "glyph";
   onStart: () => void;
   onRelease: () => void;
   onCancel: () => void;
   /** Send-slot only: the blocked mic stays pressable so it can explain the unavailable reason. */
   onBlockedPress?: (reason: string) => void;
+  /** Send-slot only: fills the idle pill with the bot's accent instead of the theme's primary. */
+  accentColor?: string | null;
 }
 
 const announcements = {
@@ -29,16 +38,21 @@ export function DictationControls({
   status,
   unavailableReason,
   appearance = "labeled",
+  size = "regular",
+  idleVariant = "filled",
   onStart,
   onRelease,
   onCancel,
   onBlockedPress,
+  accentColor = null,
 }: DictationControlsProps) {
   const { t } = useMobileI18n();
   const holding = useRef(false);
   const holdStartedAt = useRef(0);
   const startedThisGesture = useRef(false);
   const iconColor = useThemeColor("--color-icon");
+  const glyphColor = useThemeColor("--color-icon-muted");
+  const primaryForeground = useThemeColor("--color-primary-foreground");
   const active = status === "requesting" || status === "recording";
   const busy = active || status === "transcribing";
   // Send-slot only: a failed dictation stays in the slot as a retry until it is dismissed.
@@ -69,7 +83,12 @@ export function DictationControls({
   }, [blocked, status]);
   const start = () => {
     operation.current = true;
+    pressHaptic("medium");
     onStart();
+  };
+  const finish = () => {
+    pressHaptic("light");
+    onRelease();
   };
   // The reason is provider text, so it is interpolated untranslated.
   const announcement = unavailableReason
@@ -91,7 +110,7 @@ export function DictationControls({
       cancel();
       return;
     }
-    if (active) onRelease();
+    if (active) finish();
     else start();
   };
 
@@ -103,6 +122,11 @@ export function DictationControls({
         : retry
           ? t("Retry dictation")
           : t("Start dictation");
+  const compact = size === "compact";
+  const glyph = appearance === "send-slot" && idleVariant === "glyph" && !busy && !retry;
+  const slotSize = compact ? (glyph ? "h-[32px] w-[32px]" : "h-[32px] w-[42px]") : "h-11 w-11";
+  const slotFill = glyph ? "" : active ? "bg-red-500" : "bg-primary";
+  const accentFilled = accentColor !== null && appearance === "send-slot" && !glyph && !active;
   const micButton = (
     <View
       accessible
@@ -145,23 +169,24 @@ export function DictationControls({
           Date.now() - holdStartedAt.current < 220
         )
           return;
-        onRelease();
+        finish();
       }}
       onResponderTerminate={() => {
         if (holding.current) cancel();
       }}
       onResponderTerminationRequest={() => true}
+      style={accentFilled ? { backgroundColor: accentColor } : undefined}
       className={
         appearance === "send-slot"
-          ? `h-11 w-11 items-center justify-center rounded-full ${active ? "bg-red-500" : "bg-primary"} ${disabled || explainsBlock ? "opacity-50" : ""}`
+          ? `${slotSize} items-center justify-center rounded-full ${slotFill} ${disabled ? "opacity-50" : ""}`
           : `min-h-11 items-center justify-center rounded-full bg-subtle px-4 ${disabled ? "opacity-50" : ""}`
       }
     >
       {appearance === "send-slot" ? (
         <SymbolView
           name={status === "transcribing" ? "stop.fill" : retry ? "arrow.clockwise" : "mic.fill"}
-          size={18}
-          tintColor="white"
+          size={compact ? 16 : 18}
+          tintColor={glyph ? glyphColor : active || accentFilled ? "white" : primaryForeground}
           type="monochrome"
         />
       ) : (
@@ -178,9 +203,14 @@ export function DictationControls({
           accessibilityRole="button"
           accessibilityLabel={retry ? t("Dismiss dictation error") : t("Cancel dictation")}
           onPress={retry ? () => cancelCallback.current() : cancel}
-          className="h-11 w-11 items-center justify-center rounded-full bg-subtle"
+          className={`${compact ? "h-[32px] w-[32px]" : "h-11 w-11"} items-center justify-center rounded-full bg-subtle`}
         >
-          <SymbolView name="xmark" size={14} tintColor={iconColor} type="monochrome" />
+          <SymbolView
+            name="xmark"
+            size={compact ? 12 : 14}
+            tintColor={iconColor}
+            type="monochrome"
+          />
         </Pressable>
         {micButton}
       </View>

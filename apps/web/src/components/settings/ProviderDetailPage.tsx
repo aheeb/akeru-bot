@@ -4,6 +4,7 @@ import type { EnvironmentId, ServerProvider } from "@akeru/contracts";
 import { useSettingsEnvironmentId } from "../../settingsDialogStore";
 import { EMPTY_SERVER_PROVIDERS, serverEnvironment } from "../../state/server";
 import { PROVIDER_CATALOG, type ProviderCatalogEntry } from "./providerCatalog";
+import { AdvancedDisclosure } from "./AdvancedDisclosure";
 import { ProviderInstancesSection } from "./ProviderInstancesSection";
 import { ProviderAccountSection, useSubscriptionStatuses } from "./ProvidersPanel";
 import {
@@ -119,7 +120,7 @@ function ProviderHeader({
   const { t } = useI18n();
   return (
     <SettingsDetailHeader
-      back={{ section: "providers", label: t("Providers") }}
+      back={{ section: "providers", label: t("Accounts") }}
       icon={entry.icon}
       title={entry.label}
       tone={state.tone}
@@ -149,12 +150,15 @@ function ConnectedProviderDetail({
       {entry.account ? (
         <ProviderAccountSection environmentId={environmentId} definition={entry.account} />
       ) : null}
-      <ProviderInstancesSection
-        environmentId={environmentId}
-        drivers={entry.drivers}
-        {...(entry.account ? { account: entry.account } : {})}
-        providerLabel={entry.label}
-      />
+      {/* Instances, launch paths, CLI versions, and model lists are for power users. */}
+      <AdvancedDisclosure summaryClassName="mx-3 sm:mx-4">
+        <ProviderInstancesSection
+          environmentId={environmentId}
+          drivers={entry.drivers}
+          {...(entry.account ? { account: entry.account } : {})}
+          providerLabel={entry.label}
+        />
+      </AdvancedDisclosure>
     </SettingsPageContainer>
   );
 }

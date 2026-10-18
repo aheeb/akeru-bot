@@ -32,7 +32,6 @@ describe("BotPromptMentionMenu", () => {
       environmentId: "environment-1" as EnvironmentId,
       threadId: null,
       projectId: null,
-      cwd: null,
     });
 
     expect(markup).toContain('role="listbox"');

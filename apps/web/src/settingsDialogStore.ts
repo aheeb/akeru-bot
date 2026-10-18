@@ -70,6 +70,9 @@ export const useSettingsDialogStore = create<SettingsDialogState>((set) => ({
   closeSettings: () => set({ section: null, targetId: null, environmentId: null }),
 }));
 
+/** The Email section on the Channels page, where email routines' mailboxes connect. */
+export const ROUTINE_EMAIL_SETTINGS_TARGET = "routine-email";
+
 /** Open the settings modal from outside React. */
 export function openSettings(
   section?: SettingsSection,

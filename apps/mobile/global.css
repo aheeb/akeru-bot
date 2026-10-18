@@ -84,16 +84,16 @@
       --color-md-blockquote-bg: rgba(0, 0, 0, 0.02);
       --color-md-code-bg: rgba(0, 0, 0, 0.04);
       --color-md-code-text: #262626;
-      --color-md-user-code-bg: rgba(255, 255, 255, 0.22);
+      --color-md-user-code-bg: rgba(255, 255, 255, 0.18);
       --color-md-user-code-text: #ffffff;
-      --color-md-user-fence-bg: rgba(0, 0, 0, 0.16);
+      --color-md-user-fence-bg: rgba(255, 255, 255, 0.12);
       --color-md-user-fence-text: #ffffff;
       --color-md-hr: rgba(0, 0, 0, 0.08);
 
       /* iMessage-style user bubble */
-      --color-user-bubble: #007aff;
+      --color-user-bubble: #0f0f0f;
       --color-user-bubble-foreground: #ffffff;
-      --color-user-bubble-foreground-muted: rgba(255, 255, 255, 0.78);
+      --color-user-bubble-foreground-muted: rgba(255, 255, 255, 0.72);
       --color-user-bubble-skill-foreground: #f0abfc;
 
       /* Drawer / modal backdrop */
@@ -183,14 +183,14 @@
       --color-md-blockquote-bg: rgba(255, 255, 255, 0.03);
       --color-md-code-bg: rgba(255, 255, 255, 0.06);
       --color-md-code-text: #e5e5e5;
-      --color-md-user-code-bg: rgba(255, 255, 255, 0.18);
+      --color-md-user-code-bg: rgba(255, 255, 255, 0.12);
       --color-md-user-code-text: #ffffff;
       --color-md-user-fence-bg: rgba(0, 0, 0, 0.28);
       --color-md-user-fence-text: #ffffff;
       --color-md-hr: rgba(255, 255, 255, 0.08);
 
       /* iMessage-style user bubble */
-      --color-user-bubble: #0a84ff;
+      --color-user-bubble: #3a3a3c;
       --color-user-bubble-foreground: #ffffff;
       --color-user-bubble-foreground-muted: rgba(255, 255, 255, 0.78);
       --color-user-bubble-skill-foreground: #f0abfc;

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { focusTargetAfterRosterArchive, runCreateBotOnce } from "./BotRosterSidebar";
+import { focusTargetAfterRosterArchive } from "./BotRosterSidebar";
+import { runCreateBotOnce } from "./RosterCreateDialogs";
 
 describe("focusTargetAfterRosterArchive", () => {
   const rows = ["bot:one", "group:team", "bot:two"];

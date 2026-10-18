@@ -138,18 +138,20 @@ describe("BotChannelsSheet project selection", () => {
   it("disables Connect and explains why when no project is live", () => {
     fixtures.projects = [];
     const html = render();
-    expect(html).toContain("Add a project before connecting a channel.");
+    expect(html).toContain(
+      "Finish setting up Akeru Bot on your computer before connecting a channel.",
+    );
     expect(fixtures.buttons.get("Connect")?.disabled).toBe(true);
   });
 
   it("repairs a blocked channel in the picked project through change-project", () => {
     fixtures.bots = [{ id: "bot-1", name: "Akeru", channelBindings: [binding("blocked")] }];
     const html = render();
-    expect(html).toContain("Choose another project");
+    expect(html).toContain("Choose another folder");
     expect(html).toContain(
-      "The project for this channel is unavailable. Choose another project to reconnect it.",
+      "The folder for this channel is unavailable. Choose another folder to reconnect it.",
     );
-    const repair = fixtures.buttons.get("Reconnect in this project");
+    const repair = fixtures.buttons.get("Reconnect in this folder");
     expect(repair?.disabled).toBe(false);
     repair?.onClick?.();
     expect(fixtures.commands.changeProject).toHaveBeenCalledWith({
@@ -163,7 +165,7 @@ describe("BotChannelsSheet project selection", () => {
     fixtures.bots = [{ id: "bot-1", name: "Akeru", channelBindings: [binding("connected")] }];
     const html = render();
     expect(html).toContain(">First<");
-    expect(html).not.toContain("Move to this project");
+    expect(html).not.toContain("Move to this folder");
     fixtures.buttons.get("Disconnect")?.onClick?.();
     expect(fixtures.commands.disconnect).toHaveBeenCalledTimes(1);
     expect(fixtures.commands.changeProject).not.toHaveBeenCalled();

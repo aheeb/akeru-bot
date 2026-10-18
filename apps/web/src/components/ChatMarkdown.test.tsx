@@ -432,7 +432,7 @@ describe("ChatMarkdown bot chat forms", () => {
     expect(render("- one\n- two")).not.toContain("data-task-progress");
   });
 
-  it("renders diffs as a change card with line tints and counts", () => {
+  it("renders diffs as a change card with line tints and no line counts", () => {
     const html = render(DIFF);
     expect(html).toContain('data-language="diff"');
     expect(html).toContain("chat-markdown-diff");
@@ -441,7 +441,7 @@ describe("ChatMarkdown bot chat forms", () => {
     expect(html.match(/data-diff-line="hunk"/g)).toHaveLength(1);
     expect(html.match(/data-diff-line="meta"/g)).toHaveLength(3);
     expect(html).toContain("src/app.ts");
-    expect(html).toContain('aria-label="1 additions, 1 deletions"');
+    expect(html).not.toContain("additions");
   });
 
   it("titles multi-file and patch fences", () => {
@@ -462,8 +462,8 @@ describe("ChatMarkdown bot chat forms", () => {
       ].join("\n"),
     );
     expect(html).toContain('data-language="patch"');
-    expect(html).toContain("2 files");
-    expect(html).toContain('aria-label="2 additions, 2 deletions"');
+    expect(html).not.toContain("2 files");
+    expect(html).not.toContain("additions");
   });
 
   it("renders file references as titled code cards and file chips", () => {
@@ -478,7 +478,7 @@ describe("ChatMarkdown bot chat forms", () => {
     const html = render(ALL_FORMS);
     expect(html).toContain('href="https://example.com/docs"');
     expect(html).toContain("chat-markdown-settings-link");
-    expect(html).toContain("Open Settings &gt; Providers &gt; Voice");
+    expect(html).toContain("Open Settings &gt; Accounts &gt; Voice");
   });
 
   it.each([

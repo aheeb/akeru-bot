@@ -11,11 +11,9 @@ import { HOME_HORIZONTAL_INSET } from "../../lib/layoutMetrics";
 import { useThemeColor } from "../../lib/useThemeColor";
 import { NativeStackScreenOptions } from "../../native/StackHeader";
 import { useHardwareKeyboardCommand } from "../keyboard/hardwareKeyboardCommands";
-import { WorkspaceConnectionTitle } from "./WorkspaceConnectionTitle";
-import type {
-  HomeListFilterMenuEnvironment,
-  HomeListFilterMenuProject,
-} from "./home-list-filter-menu";
+import { HomeConnectionPill } from "./HomeConnectionPill";
+import { HomeGlassCircle, homeGlassPressedStyle } from "./HomeGlassCircle";
+import type { HomeListFilterMenuEnvironment } from "./home-list-filter-menu";
 
 export type HomeHeaderEnvironment = HomeListFilterMenuEnvironment;
 
@@ -34,24 +32,30 @@ function profileInitials(label: string | null): string {
 }
 
 /**
- * Roster home header, matching the web bot roster's messenger idiom: a
- * profile circle on the left (filters, archive, and settings live in its
- * menu) and search + new-chat circles on the right. No brand lockup, no
- * quick links — the bot list is the screen.
+ * Roster home header in the Grok messenger idiom: a glass profile circle on
+ * the left (the environment filter, archive, and settings live in its menu) and glass search
+ * + new-chat circles on the right. No title, brand, or quick links — the bot
+ * list is the screen. Connection trouble shows as a small capsule between
+ * them, only after it outlasts a brief reconnect.
  */
 export function HomeHeader(props: {
   readonly environments: ReadonlyArray<HomeHeaderEnvironment>;
-  readonly projects: ReadonlyArray<HomeListFilterMenuProject>;
   readonly searchQuery: string;
   readonly selectedEnvironmentId: EnvironmentId | null;
-  readonly selectedProjectKey: string | null;
   readonly onSearchQueryChange: (query: string) => void;
   readonly onEnvironmentChange: (environmentId: EnvironmentId | null) => void;
-  readonly onProjectChange: (projectKey: string | null) => void;
   readonly onOpenEnvironments: () => void;
   readonly onOpenArchive: () => void;
   readonly onOpenSettings: () => void;
+  /** What "+" does when there is no bot menu: a new project chat on Android. */
   readonly onStartNewTask: () => void;
+  /**
+   * When set, "+" opens a menu: Message a bot (when given), New bot, and New
+   * group (when given).
+   */
+  readonly onCreateBot?: () => void;
+  readonly onCreateGroup?: () => void;
+  readonly onMessageBot?: () => void;
 }) {
   const { t } = useMobileI18n();
   const insets = useSafeAreaInsets();
@@ -59,8 +63,7 @@ export function HomeHeader(props: {
   const mutedColor = useThemeColor("--color-foreground-muted");
   const [searchOpen, setSearchOpen] = useState(false);
   const searchInputRef = useRef<TextInput>(null);
-  const hasCustomListOptions =
-    props.selectedEnvironmentId !== null || props.selectedProjectKey !== null;
+  const hasCustomListOptions = props.selectedEnvironmentId !== null;
   const selectedEnvironmentLabel =
     props.selectedEnvironmentId === null
       ? null
@@ -87,47 +90,35 @@ export function HomeHeader(props: {
 
   const menuActions = useMemo<MenuAction[]>(
     () => [
-      {
-        id: "environment",
-        title: t("Environment"),
-        subactions: [
-          {
-            id: "environment:all",
-            title: t("All environments"),
-            state: checkedMenuState(props.selectedEnvironmentId === null),
-          },
-          ...props.environments.map((environment) => ({
-            id: `environment:${environment.environmentId}`,
-            title: environment.label,
-            state: checkedMenuState(props.selectedEnvironmentId === environment.environmentId),
-          })),
-        ],
-      },
-      ...(props.projects.length === 0
+      // Filtering by computer only means something once more than one is connected.
+      ...(props.environments.length < 2 && props.selectedEnvironmentId === null
         ? []
         : ([
             {
-              id: "project",
-              title: t("Project"),
+              id: "environment",
+              title: t("Computer"),
+              image: "desktopcomputer",
               subactions: [
                 {
-                  id: "project:all",
-                  title: t("All projects"),
-                  state: checkedMenuState(props.selectedProjectKey === null),
+                  id: "environment:all",
+                  title: t("All computers"),
+                  state: checkedMenuState(props.selectedEnvironmentId === null),
                 },
-                ...props.projects.map((project) => ({
-                  id: `project:${project.key}`,
-                  title: project.label,
-                  state: checkedMenuState(props.selectedProjectKey === project.key),
+                ...props.environments.map((environment) => ({
+                  id: `environment:${environment.environmentId}`,
+                  title: environment.label,
+                  state: checkedMenuState(
+                    props.selectedEnvironmentId === environment.environmentId,
+                  ),
                 })),
               ],
             },
           ] satisfies MenuAction[])),
       { id: "archive", title: t("Archived chats"), image: "archivebox" },
-      { id: "environments", title: t("Environments"), image: "desktopcomputer" },
+      { id: "environments", title: t("Computers"), image: "server.rack" },
       { id: "settings", title: t("Settings"), image: "gearshape" },
     ],
-    [props.environments, props.projects, props.selectedEnvironmentId, props.selectedProjectKey, t],
+    [props.environments, props.selectedEnvironmentId, t],
   );
 
   const handleMenuAction = useCallback(
@@ -159,17 +150,6 @@ export function HomeHeader(props: {
         }
         return;
       }
-      if (id === "project:all") {
-        props.onProjectChange(null);
-        return;
-      }
-      if (id.startsWith("project:")) {
-        const projectKey = id.slice("project:".length);
-        if (props.projects.some((project) => project.key === projectKey)) {
-          props.onProjectChange(projectKey);
-        }
-        return;
-      }
     },
     [props],
   );
@@ -189,7 +169,12 @@ export function HomeHeader(props: {
             <ControlPillMenu
               actions={menuActions}
               onPressAction={handleMenuAction}
-              title={selectedEnvironmentLabel ?? t("All environments")}
+              // With one environment there is nothing to filter between, so no title.
+              title={
+                props.environments.length < 2 && props.selectedEnvironmentId === null
+                  ? ""
+                  : (selectedEnvironmentLabel ?? t("All computers"))
+              }
             >
               <Pressable
                 accessibilityHint={t("Opens filters, archived chats, and settings")}
@@ -197,55 +182,85 @@ export function HomeHeader(props: {
                   hasCustomListOptions ? t("Menu, filters active") : t("Menu, no filters")
                 }
                 accessibilityRole="button"
-                className="size-11 items-center justify-center rounded-full border border-border-subtle bg-subtle"
+                style={({ pressed }) => ({ opacity: pressed ? 0.7 : 1 })}
               >
-                <RNText className="text-[15px] font-t3-bold tracking-[0.5px] text-foreground-secondary">
-                  {initials}
-                </RNText>
+                <HomeGlassCircle interactive={false}>
+                  <RNText className="text-[15px] font-t3-bold tracking-[0.5px] text-foreground-secondary">
+                    {initials}
+                  </RNText>
+                </HomeGlassCircle>
                 {hasCustomListOptions ? (
                   <View className="absolute -right-0.5 -top-0.5 size-3 rounded-full border-2 border-screen bg-blue-500" />
                 ) : null}
               </Pressable>
             </ControlPillMenu>
-            <WorkspaceConnectionTitle grow onPress={props.onOpenEnvironments} brand={null} />
+            {/* No title, as in Grok: the middle stays empty unless the list is
+                unusable, when a small status capsule takes it. */}
+            <View className="min-w-0 flex-1 items-center">
+              <HomeConnectionPill onPress={props.onOpenEnvironments} />
+            </View>
 
             <Pressable
               accessibilityLabel={searchOpen ? t("Close search") : t("Search chats")}
               accessibilityRole="button"
-              className="size-11 items-center justify-center rounded-full bg-card"
               onPress={searchOpen ? closeSearch : openSearch}
-              style={({ pressed }) => ({
-                elevation: 3,
-                opacity: pressed ? 0.7 : 1,
-                shadowColor: "#000000",
-                shadowOffset: { height: 3, width: 0 },
-                shadowOpacity: 0.08,
-                shadowRadius: 8,
-              })}
+              style={homeGlassPressedStyle}
             >
-              <SymbolView
-                name={searchOpen ? "xmark.circle.fill" : "magnifyingglass"}
-                size={18}
-                tintColor={iconColor}
-                type="monochrome"
-              />
+              <HomeGlassCircle>
+                <SymbolView
+                  name={searchOpen ? "xmark" : "magnifyingglass"}
+                  size={18}
+                  tintColor={iconColor}
+                  type="monochrome"
+                />
+              </HomeGlassCircle>
             </Pressable>
-            <Pressable
-              accessibilityLabel={t("New chat")}
-              accessibilityRole="button"
-              className="size-11 items-center justify-center rounded-full bg-card"
-              onPress={props.onStartNewTask}
-              style={({ pressed }) => ({
-                elevation: 3,
-                opacity: pressed ? 0.7 : 1,
-                shadowColor: "#000000",
-                shadowOffset: { height: 3, width: 0 },
-                shadowOpacity: 0.08,
-                shadowRadius: 8,
-              })}
-            >
-              <SymbolView name="plus" size={19} tintColor={iconColor} type="monochrome" />
-            </Pressable>
+            {props.onCreateBot ? (
+              <ControlPillMenu
+                actions={[
+                  ...(props.onMessageBot
+                    ? [
+                        {
+                          id: "message",
+                          title: t("Message a bot…"),
+                          image: "bubble.left.and.bubble.right",
+                        },
+                      ]
+                    : []),
+                  { id: "bot", title: t("New bot"), image: "person.crop.circle.badge.plus" },
+                  ...(props.onCreateGroup
+                    ? [{ id: "group", title: t("New group"), image: "person.3" }]
+                    : []),
+                ]}
+                onPressAction={({ nativeEvent }) => {
+                  const id = nativeEvent.event;
+                  if (id === "message") props.onMessageBot?.();
+                  else if (id === "bot") props.onCreateBot?.();
+                  else if (id === "group") props.onCreateGroup?.();
+                }}
+              >
+                <Pressable
+                  accessibilityLabel={t("New chat")}
+                  accessibilityRole="button"
+                  style={({ pressed }) => ({ opacity: pressed ? 0.7 : 1 })}
+                >
+                  <HomeGlassCircle interactive={false}>
+                    <SymbolView name="plus" size={19} tintColor={iconColor} type="monochrome" />
+                  </HomeGlassCircle>
+                </Pressable>
+              </ControlPillMenu>
+            ) : (
+              <Pressable
+                accessibilityLabel={t("New chat")}
+                accessibilityRole="button"
+                onPress={props.onStartNewTask}
+                style={homeGlassPressedStyle}
+              >
+                <HomeGlassCircle>
+                  <SymbolView name="plus" size={19} tintColor={iconColor} type="monochrome" />
+                </HomeGlassCircle>
+              </Pressable>
+            )}
           </View>
 
           {searchOpen ? (

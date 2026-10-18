@@ -8,8 +8,10 @@ import { opencodeClaudeMaxProvider } from "@mastra/code-sdk/providers/claude-max
 import { openaiCodexProvider } from "@mastra/code-sdk/providers/openai-codex";
 import { xaiProvider } from "@mastra/code-sdk/providers/xai";
 import { createAnthropic } from "@ai-sdk/anthropic";
+import { createOpenAI } from "@ai-sdk/openai";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { isThinkingLevelSetting } from "@mastra/code-sdk/thinking";
+import { TOOL_NAME_OVERRIDES } from "@mastra/code-sdk/tool-names";
 import { Agent, type ToolsInput } from "@mastra/core/agent";
 import {
   AgentController as MastraAgentController,
@@ -39,14 +41,27 @@ import {
 import {
   AKERU_PRODUCT_FEEDBACK_TOOL_NAME,
   AKERU_CREATE_ROUTINE_TOOL_NAME,
+  AKERU_FOLLOW_UP_TOOL_NAME,
   AkeruCreateRoutineInput,
+  AkeruFollowUpInput,
+  CHAT_CARD_REPLACED_ACTION_ID,
+  ChatCard,
+  DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER,
+  DEFAULT_TEXT_GENERATION_REASONING_EFFORT,
+  ROUTINE_INTERVAL_MINUTES,
   ProductFeedbackToolDraft,
+  AKERU_TOOL_CATALOG,
+  akeruToolApprovalForInput,
+  approvalRuleActionForClass,
   classifyAkeruSensitivePath,
+  type ApprovalRuleAction,
+  type AkeruToolWorkspaceType,
   type AkeruConversationMemorySnapshot,
   type BotPersonalityTone,
   type ProviderDriverKind,
   type ProductFeedbackToolDraft as ProductFeedbackToolDraftValue,
   type AkeruCreateRoutineInput as AkeruCreateRoutineInputValue,
+  type ChatCard as ChatCardValue,
 } from "@akeru/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -68,9 +83,10 @@ import { akeruOpenAIProvider } from "./AkeruOpenAIProvider.ts";
 import { akeruKimiProvider, type AkeruKimiAccess } from "./AkeruKimiProvider.ts";
 import { akeruOpenCodeGoProvider } from "./AkeruOpenCodeGoProvider.ts";
 import { createAkeruMastraTools } from "./AkeruMastraTools.ts";
+import { createAkeruRequestCredentialTools } from "./AkeruSettingsTools.ts";
 import type { AkeruToolRuntime } from "./AkeruToolRuntime.ts";
 import { isCodexComputerUseTool } from "./CodexComputerUse.ts";
-import { selectRecentConversation } from "./RecentConversation.ts";
+import { isUserMessage, loadRecentConversation } from "./RecentConversation.ts";
 import {
   registerEntityMemoryResource,
   registerEntityMemoryStore,
@@ -81,6 +97,8 @@ const decodeProductFeedbackToolDraft = Schema.decodeUnknownExit(ProductFeedbackT
   onExcessProperty: "error",
 });
 const decodeCreateRoutineInput = Schema.decodeUnknownPromise(AkeruCreateRoutineInput);
+const decodeChatCard = Schema.decodeUnknownPromise(ChatCard);
+const decodeFollowUpInput = Schema.decodeUnknownPromise(AkeruFollowUpInput);
 const productFeedbackToolJsonSchema = {
   type: "object",
   additionalProperties: false,
@@ -117,9 +135,61 @@ const productFeedbackTool = createTool({
   execute: async () => ({ status: "draft-opened" as const }),
 });
 
+export const AKERU_SEND_CARD_TOOL_NAME = "akeru_send_card";
+const cardId = z.string().trim().min(1).max(64);
+const cardLabel = z.string().trim().min(1).max(80);
+export const sendCardToolInputSchema = z.object({
+  kind: z.enum(["email", "message", "event", "form", "choice", "note"]),
+  title: cardLabel,
+  body: z.string().max(20_000).nullish(),
+  fields: z
+    .array(
+      z.object({
+        id: cardId,
+        label: cardLabel,
+        value: z.string().max(20_000),
+        multiline: z.boolean().nullish(),
+        editable: z.boolean().nullish(),
+        placeholder: cardLabel.nullish(),
+      }),
+    )
+    .max(12)
+    .nullish(),
+  actions: z
+    .array(
+      z.object({
+        id: cardId.refine(
+          (id) => id !== CHAT_CARD_REPLACED_ACTION_ID,
+          "That action id is reserved.",
+        ),
+        label: cardLabel,
+        style: z.enum(["primary", "secondary", "destructive"]).nullish(),
+        notifyBot: z.boolean().nullish(),
+      }),
+    )
+    .min(1)
+    .max(4),
+  replacesCardId: z.string().trim().min(1).max(128).nullish(),
+});
+
+const withoutNulls = <T extends Record<string, unknown>>(value: T) =>
+  Object.fromEntries(Object.entries(value).filter(([, entry]) => entry != null));
+
+/** Turns tool arguments into a contract card, dropping the nulls strict providers send. */
+export function decodeSendCardToolInput(
+  input: z.infer<typeof sendCardToolInputSchema>,
+): Promise<ChatCardValue> {
+  return decodeChatCard({
+    ...withoutNulls({ kind: input.kind, title: input.title, body: input.body }),
+    fields: (input.fields ?? []).map(withoutNulls),
+    actions: input.actions.map(withoutNulls),
+  });
+}
+
 const routineTime = z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/);
 export const AKERU_LIST_ROUTINES_TOOL_NAME = "akeru_list_routines";
 export const AKERU_DELETE_ROUTINES_TOOL_NAME = "akeru_delete_routines";
+export const AKERU_UPDATE_ROUTINE_TOOL_NAME = "akeru_update_routine";
 export const routineToolInputSchema = z.object({
   name: z.string().trim().min(1),
   instructions: z.string().trim().min(1),
@@ -135,15 +205,146 @@ export const routineToolInputSchema = z.object({
         .min(1),
       time: routineTime,
     }),
+    z
+      .object({
+        kind: z.literal("once"),
+        date: z
+          .string()
+          .regex(/^\d{4}-\d{2}-\d{2}$/)
+          .describe("Local date to run on, as YYYY-MM-DD. It must be in the future."),
+        time: routineTime,
+      })
+      .describe("Runs one time, for example a reminder on Friday at 09:00, then is done."),
+    z
+      .object({
+        kind: z.literal("interval"),
+        everyMinutes: z
+          .union(ROUTINE_INTERVAL_MINUTES.map((minutes) => z.literal(minutes)))
+          .describe("Minutes between runs; it must divide a day evenly."),
+        time: routineTime.describe("Local time the count starts from, such as 08:00."),
+        until: routineTime
+          .nullish()
+          .describe(
+            "Last local time a run may start each day, such as 22:00. Omit to repeat until midnight.",
+          ),
+      })
+      .describe(
+        "Repeats through the day, for example every 2 hours from 08:00, or every 2 hours from 08:00 until 22:00.",
+      ),
+    z
+      .object({ kind: z.literal("webhook") })
+      .describe(
+        "Runs each time the routine's secret webhook URL is called; each run gets the request body. The user copies the URL from the routine's details.",
+      ),
+    z
+      .object({
+        kind: z.literal("email"),
+        mailboxId: z
+          .string()
+          .trim()
+          .min(1)
+          .nullish()
+          .describe("A connected mailbox's id. Omit when only one mailbox is connected."),
+        match: z.object({
+          to: z
+            .string()
+            .trim()
+            .min(1)
+            .nullish()
+            .describe("Part of the To address, such as you+akeru@gmail.com."),
+          from: z
+            .string()
+            .trim()
+            .min(1)
+            .nullish()
+            .describe("Part of the sender's address, such as landlord@example.com."),
+          subjectContains: z.string().trim().min(1).nullish(),
+        }),
+      })
+      .describe(
+        "Runs when a matching new email arrives in a connected mailbox; each run gets the email.",
+      ),
   ]),
   skillNames: z.array(z.string().trim().min(1)).nullish(),
   connectorNames: z.array(z.string().trim().min(1)).nullish(),
 });
+export const followUpToolInputSchema = z.object({
+  action: z.enum(["schedule", "list", "cancel"]),
+  title: z.string().trim().min(1).max(80).nullish().describe("For schedule: a short title."),
+  note: z
+    .string()
+    .trim()
+    .min(1)
+    .max(2000)
+    .nullish()
+    .describe("For schedule: what to check and why, written to your future self."),
+  inMinutes: z
+    .number()
+    .int()
+    .positive()
+    .nullish()
+    .describe("For schedule: minutes from now. Or give date and time instead."),
+  date: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/)
+    .nullish()
+    .describe("For schedule: local date as YYYY-MM-DD, with time."),
+  time: routineTime.nullish().describe("For schedule: local time as HH:MM, with date."),
+  followUpId: z.string().trim().min(1).nullish().describe("For cancel: an id from list."),
+});
+/** Turns follow-up tool arguments into the contract input, keeping only the action's fields. */
+export function decodeFollowUpToolInput(
+  input: z.infer<typeof followUpToolInputSchema>,
+): Promise<AkeruFollowUpInput> {
+  const { followUpId, ...schedule } = withoutNulls(input);
+  return decodeFollowUpInput(
+    input.action === "cancel"
+      ? { action: "cancel", followUpId }
+      : input.action === "list"
+        ? { action: "list" }
+        : schedule,
+  );
+}
+const FOLLOW_UP_TOOL_DESCRIPTION =
+  "Schedule a follow-up: wake yourself later to check on something, such as CI, a reply you're waiting for, a date, or a reminder the user asked for. " +
+  "schedule takes a short title, a note to your future self, and inMinutes or a local date and time in the chat's timezone. " +
+  "When it runs you work quietly; the user sees nothing unless you message them, so they only hear from you when there is news. " +
+  "Mention the time in your reply in one short clause, and never ask the user to remind you. " +
+  "list shows your pending follow-ups; cancel takes a followUpId from list. Use akeru_create_routine for anything that repeats.";
+
+/** Turns routine tool arguments into the contract input, dropping the nulls strict providers send. */
+export function decodeRoutineToolInput({
+  schedule,
+  skillNames,
+  connectorNames,
+  ...input
+}: z.infer<typeof routineToolInputSchema>): Promise<AkeruCreateRoutineInputValue> {
+  return decodeCreateRoutineInput(
+    {
+      ...input,
+      schedule:
+        schedule.kind === "email"
+          ? {
+              kind: "email",
+              ...(schedule.mailboxId ? { mailboxId: schedule.mailboxId } : {}),
+              match: withoutNulls(schedule.match),
+            }
+          : withoutNulls(schedule),
+      ...(skillNames ? { skillNames } : {}),
+      ...(connectorNames ? { connectorNames } : {}),
+    },
+    { onExcessProperty: "error" },
+  );
+}
 const routineListOutputSchema = z.object({
   routines: z.array(
     z.object({
       id: z.string(),
       name: z.string(),
+      instructions: z.string(),
+      /** The schedule as JSON, in the same shape akeru_create_routine takes. */
+      schedule: z.string(),
+      timezone: z.string(),
       enabled: z.boolean(),
       lifecycle: z.enum([
         "draft",
@@ -254,9 +455,35 @@ export interface AkeruMastraHarnessOptions {
     toolName: string,
     protectedAction: boolean,
   ) => Promise<void>;
+  /**
+   * The chat's approval context for one connected-app tool call.
+   * `trustsUserComputer` is true in Auto and Full access, where input the
+   * classifier cannot read is no protected action. `reviewWrite` is true when an
+   * unprotected call to a tool that is not read-only must still reach the
+   * approval review: the mode asks first, or an auto-review rule asks before
+   * using connected apps.
+   */
+  readonly connectorApproval?: (
+    threadId: string,
+    toolName: string,
+    input: unknown,
+  ) => { readonly trustsUserComputer: boolean; readonly reviewWrite: boolean };
   readonly toolRuntime: AkeruToolRuntime;
   readonly createRoutine?: (
     threadId: string,
+    input: AkeruCreateRoutineInputValue,
+  ) => Promise<unknown>;
+  /** Posts a card; `replacesCardId` marks the bot's earlier unanswered card replaced. */
+  readonly sendCard?: (
+    threadId: string,
+    card: ChatCardValue,
+    replacesCardId?: string,
+  ) => Promise<{ readonly status: "shown"; readonly cardId: string; readonly replaced?: boolean }>;
+  /** True once when a card reply turn's send call carries the card's addresses. */
+  readonly consumeCardSendGrant?: (threadId: string, toolName: string, args: unknown) => boolean;
+  readonly updateRoutine?: (
+    threadId: string,
+    routineId: string,
     input: AkeruCreateRoutineInputValue,
   ) => Promise<unknown>;
   readonly listRoutines?: (threadId: string) => Promise<AkeruRoutineListResult>;
@@ -264,6 +491,13 @@ export interface AkeruMastraHarnessOptions {
     threadId: string,
     routineIds: ReadonlyArray<string>,
   ) => Promise<AkeruRoutineDeleteResult>;
+  /** `akeru_follow_up`, offered while `available` says so for the chat. */
+  readonly followUp?: {
+    readonly available: (threadId: string) => Promise<boolean>;
+    readonly run: (threadId: string, input: AkeruFollowUpInput) => Promise<unknown>;
+  };
+  /** True for a quiet run's hidden thread, which gets no routine create, update, or delete tools. */
+  readonly isQuietThread?: (threadId: string) => boolean;
   readonly onObservationDropped?: (input: {
     /** Stable queue-row id; retried notices reuse it. */
     readonly observationId: string;
@@ -324,10 +558,16 @@ type AkeruMastraToolOptions = Pick<
   | "getOpenCodeGoApiKey"
   | "getThreadTools"
   | "syncThreadToolApproval"
+  | "connectorApproval"
   | "toolRuntime"
   | "createRoutine"
+  | "updateRoutine"
+  | "sendCard"
+  | "consumeCardSendGrant"
   | "listRoutines"
   | "deleteRoutines"
+  | "followUp"
+  | "isQuietThread"
 >;
 
 export function createAkeruObserveHooks(
@@ -409,6 +649,69 @@ function controllerResourceId(requestContext: RequestContext): string | undefine
   return typeof value === "string" ? value : undefined;
 }
 
+/**
+ * A stopped run dates its partial reply when it winds down, which can be after
+ * the user's next message was created. That message would then sort before
+ * the partial reply, and the new reply would be merged into the partial one.
+ * This turn's messages are moved to just after the newest stored message.
+ */
+function dateInputAfter(
+  history: ReadonlyArray<MastraDBMessage>,
+  input: ReadonlyArray<MastraDBMessage>,
+) {
+  const inputIds = new Set(input.map((message) => message.id));
+  let latest = Math.max(
+    ...history.flatMap((message) =>
+      inputIds.has(message.id) ? [] : [new Date(message.createdAt).getTime()],
+    ),
+  );
+  for (const message of input) {
+    if (new Date(message.createdAt).getTime() > latest) continue;
+    latest += 1;
+    message.createdAt = new Date(latest);
+  }
+}
+
+const TIME_GAP_SYSTEM_TAG = "akeru-time-gap";
+/** A pause this long before a new message gets a note, so the bot can greet the user back. */
+export const AKERU_TIME_GAP_NOTE_AFTER_MS = 6 * 60 * 60_000;
+
+function countPhrase(count: number, unit: string): string {
+  return `${count} ${unit}${count === 1 ? "" : "s"}`;
+}
+
+/** "7 hours", "4 days", "3 weeks", or "5 months" for a pause in milliseconds. */
+export function describeTimeGap(milliseconds: number): string {
+  const hours = Math.floor(milliseconds / 3_600_000);
+  if (hours < 24) return countPhrase(Math.max(1, hours), "hour");
+  const days = Math.floor(hours / 24);
+  if (days < 14) return countPhrase(days, "day");
+  if (days < 60) return countPhrase(Math.floor(days / 7), "week");
+  return countPhrase(Math.floor(days / 30), "month");
+}
+
+/**
+ * The system note for a user coming back to a chat after a long pause, or
+ * undefined. The pause runs from the newest earlier user message in `history`
+ * to the newest message of this turn.
+ */
+export function timeGapNote(
+  history: ReadonlyArray<MastraDBMessage>,
+  input: ReadonlyArray<MastraDBMessage>,
+  now: Date = new Date(),
+): string | undefined {
+  const inputIds = new Set(input.map((message) => message.id));
+  const previous = history.findLast(
+    (message) => isUserMessage(message) && !inputIds.has(message.id),
+  );
+  if (!previous) return undefined;
+  const current = input.findLast(isUserMessage);
+  const gap =
+    new Date(current?.createdAt ?? now).getTime() - new Date(previous.createdAt).getTime();
+  if (!(gap >= AKERU_TIME_GAP_NOTE_AFTER_MS)) return undefined;
+  return `<system-reminder>The user's last message in this chat was ${describeTimeGap(gap)} ago. If it fits, acknowledge the time that passed naturally.</system-reminder>`;
+}
+
 export class AkeruPassiveObservationalMemoryProcessor implements Processor<"observational-memory"> {
   readonly id = "observational-memory" as const;
   readonly name = "Akeru Observational Memory";
@@ -424,17 +727,21 @@ export class AkeruPassiveObservationalMemoryProcessor implements Processor<"obse
     if (args.stepNumber !== 0) return args.messageList;
     const context = this.engine.getThreadContext(args.requestContext, args.messageList);
     if (!context) return args.messageList;
-    const [history, unobserved] = await Promise.all([
-      this.memory.recall({ threadId: context.threadId, perPage: false }),
-      this.engine.loadUnobservedMessages({
-        threadId: context.threadId,
-        ...(context.resourceId ? { resourceId: context.resourceId } : {}),
-      }),
-    ]);
-    const requiredMessageIds = new Set(unobserved.map((message) => message.id));
-    for (const message of selectRecentConversation(history.messages, { requiredMessageIds })) {
+    const unobserved = await this.engine.loadUnobservedMessages({
+      threadId: context.threadId,
+      ...(context.resourceId ? { resourceId: context.resourceId } : {}),
+    });
+    const recent = await loadRecentConversation(
+      (perPage) => this.memory.recall({ threadId: context.threadId, perPage }),
+      { requiredMessages: unobserved },
+    );
+    dateInputAfter(recent.history, args.messageList.get.input.db());
+    for (const message of recent.messages) {
       if (message.role !== "system") args.messageList.add(message, "memory");
     }
+    args.messageList.clearSystemMessages(TIME_GAP_SYSTEM_TAG);
+    const gapNote = timeGapNote(recent.history, args.messageList.get.input.db());
+    if (gapNote) args.messageList.addSystem(gapNote, TIME_GAP_SYSTEM_TAG);
     const record = await this.engine.getOrCreateRecord(context.threadId, context.resourceId);
     const chunks = await this.engine.buildContextSystemMessages({ ...context, record });
     args.messageList.clearSystemMessages("observational-memory");
@@ -459,6 +766,53 @@ export class AkeruPassiveObservationalMemoryProcessor implements Processor<"obse
   }
 }
 
+/**
+ * The model observational memory summarizes a chat with. Summaries run on the
+ * provider's small model over the chat's own credentials and transport, and
+ * fall back to the chat's model when that call fails.
+ */
+export function akeruObservationModel(
+  options: Pick<
+    AkeruMastraHarnessOptions,
+    | "authStorage"
+    | "getKimiAccess"
+    | "getOpenCodeGoApiKey"
+    | "getSubscriptionApiKey"
+    | "getSubscriptionOAuth"
+    | "getSubscriptionAccessToken"
+    | "getModelConnection"
+  >,
+) {
+  return ({ requestContext }: { readonly requestContext: RequestContext }) => {
+    const chatModelId = controllerModelId(requestContext);
+    const connection = controllerModelConnection(requestContext, options.getModelConnection);
+    const resolve = (modelId: string, modelOptions?: AkeruMastraState["modelOptions"]) =>
+      resolveAkeruMastraModel(
+        modelId,
+        options.authStorage,
+        options.getKimiAccess,
+        options.getOpenCodeGoApiKey,
+        modelOptions,
+        options.getSubscriptionApiKey,
+        connection,
+        options.getSubscriptionOAuth,
+        options.getSubscriptionAccessToken,
+      );
+    const chatModel = resolve(chatModelId);
+    const summaryModelId = akeruSummaryModelId(chatModelId);
+    if (!summaryModelId) return chatModel;
+    return [
+      {
+        model: resolve(summaryModelId, {
+          reasoningEffort: DEFAULT_TEXT_GENERATION_REASONING_EFFORT,
+        }),
+        maxRetries: 0,
+      },
+      { model: chatModel, maxRetries: 0 },
+    ];
+  };
+}
+
 export async function createAkeruMastraMemory(
   options: Pick<
     AkeruMastraHarnessOptions,
@@ -478,18 +832,7 @@ export async function createAkeruMastraMemory(
     connectionTimeoutMs: 5_000,
   });
   await storage.init();
-  const model = ({ requestContext }: { readonly requestContext: RequestContext }) =>
-    resolveAkeruMastraModel(
-      controllerModelId(requestContext),
-      options.authStorage,
-      options.getKimiAccess,
-      options.getOpenCodeGoApiKey,
-      undefined,
-      options.getSubscriptionApiKey,
-      controllerModelConnection(requestContext, options.getModelConnection),
-      options.getSubscriptionOAuth,
-      options.getSubscriptionAccessToken,
-    );
+  const model = akeruObservationModel(options);
   const memory = new Memory({
     storage,
     options: {
@@ -544,6 +887,23 @@ const MASTRA_MODEL_PREFIX = {
   kimi: "kimi-for-coding",
   opencodeGo: "opencode-go",
 } as const;
+
+/**
+ * The same provider's small model for observational-memory summaries, from the
+ * text generation defaults (a Haiku-class Claude or a mini GPT model), or
+ * undefined when the provider has none or the chat already runs on it.
+ */
+export function akeruSummaryModelId(modelId: string): string | undefined {
+  const trimmed = modelId.trim();
+  const prefix = trimmed.slice(0, trimmed.indexOf("/"));
+  const driver = Object.entries(MASTRA_MODEL_PREFIX).find(([, value]) => value === prefix)?.[0];
+  const summaryModel = driver
+    ? DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER[driver as ProviderDriverKind]
+    : undefined;
+  if (!summaryModel) return undefined;
+  const summaryModelId = `${prefix}/${summaryModel}`;
+  return summaryModelId === trimmed.replace(/\[1m\]$/, "") ? undefined : summaryModelId;
+}
 
 export function mastraModelId(provider: ProviderDriverKind, model: string): string {
   const trimmed = provider === "grok" && model.trim() === "grok-build" ? "grok-4.6" : model.trim();
@@ -776,7 +1136,126 @@ export function resolveAkeruInstructions(
     typeof state.mcpInstructions === "string"
       ? state.mcpInstructions
       : "";
-  return [instructions, mcpInstructions, persistentMemoryContext].filter(Boolean).join("\n\n");
+  const session = controllerContext(requestContext)?.session;
+  const modelId =
+    typeof session === "object" && session !== null && "modelId" in session
+      ? session.modelId
+      : undefined;
+  const webSearchInstructions =
+    typeof modelId === "string" && hasNativeWebSearch(modelId) ? WEB_SEARCH_INSTRUCTIONS : "";
+  return [instructions, webSearchInstructions, mcpInstructions, persistentMemoryContext]
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+const WEB_SEARCH_INSTRUCTIONS =
+  "WebSearch searches the live web. Use it for news, weather, prices, scores, and other facts that change, then cite the pages you used as markdown links.";
+
+/** True when the model's provider runs its own web search (Claude and OpenAI). */
+function hasNativeWebSearch(modelId: string): boolean {
+  const trimmed = modelId.trim();
+  return trimmed.startsWith("anthropic/") || trimmed.startsWith("openai/");
+}
+
+const WEB_SEARCH_TOOL_ID = "WebSearch";
+const WEB_SEARCH_MAX_USES = 5;
+const WEB_SEARCH_MAX_SOURCES = 10;
+
+/** What the work log shows for one native web search: the query and the pages it found. */
+export interface AkeruWebSearchDisplay {
+  readonly query?: string;
+  readonly sources: ReadonlyArray<{ readonly url: string; readonly title?: string }>;
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+/**
+ * Shrinks a provider's web search result to its query and source pages.
+ * Anthropic returns an array of results with encrypted page content; OpenAI
+ * returns `{ action, sources }`. The model keeps the full result; only the
+ * work log gets this form, so encrypted content never reaches clients.
+ */
+export function akeruWebSearchDisplay(output: unknown, query?: string): AkeruWebSearchDisplay {
+  const record = typeof output === "object" && output !== null ? output : undefined;
+  const action =
+    record && "action" in record && typeof record.action === "object" && record.action !== null
+      ? (record.action as Record<string, unknown>)
+      : undefined;
+  const actionQuery =
+    nonEmptyString(action?.query) ??
+    (Array.isArray(action?.queries) ? nonEmptyString(action.queries[0]) : undefined);
+  const entries: ReadonlyArray<unknown> = Array.isArray(output)
+    ? output
+    : record && "sources" in record && Array.isArray(record.sources)
+      ? record.sources
+      : action?.url
+        ? [{ url: action.url }]
+        : [];
+  const sources: Array<{ readonly url: string; readonly title?: string }> = [];
+  for (const entry of entries) {
+    if (typeof entry !== "object" || entry === null || !("url" in entry)) continue;
+    const url = nonEmptyString(entry.url);
+    if (!url || sources.some((source) => source.url === url)) continue;
+    const title = "title" in entry ? nonEmptyString(entry.title) : undefined;
+    sources.push({ url, ...(title ? { title } : {}) });
+    if (sources.length >= WEB_SEARCH_MAX_SOURCES) break;
+  }
+  const shownQuery = query ?? actionQuery;
+  return { ...(shownQuery ? { query: shownQuery } : {}), sources };
+}
+
+/**
+ * The provider's own web search under the catalog name WebSearch, or undefined
+ * when the chat's transport cannot run one. Claude (subscription, API key, or
+ * auth token) gets Anthropic's web_search server tool and ChatGPT or an OpenAI
+ * key gets the Responses web_search tool; both run on the provider, so they
+ * never reach Akeru's approval review. Grok, Kimi For Coding, and OpenCode Go
+ * keep the catalog WebSearch, which reports search as unavailable.
+ */
+export function akeruNativeWebSearchTool(modelId: string): ToolsInput[string] | undefined {
+  if (!hasNativeWebSearch(modelId)) return undefined;
+  const providerTool = modelId.trim().startsWith("anthropic/")
+    ? createAnthropic({}).tools.webSearch_20250305({ maxUses: WEB_SEARCH_MAX_USES })
+    : createOpenAI({}).tools.webSearch();
+  // Anthropic puts the query on the call and OpenAI on the result, so the call's
+  // query is kept until its result arrives.
+  const queries = new Map<string, string>();
+  return {
+    ...providerTool,
+    transform: {
+      display: {
+        input: ({ toolCallId, input }) => {
+          const query =
+            typeof input === "object" && input !== null && "query" in input
+              ? nonEmptyString(input.query)
+              : undefined;
+          if (query) queries.set(toolCallId, query);
+          const known = query ?? queries.get(toolCallId);
+          return known ? { query: known } : {};
+        },
+        output: ({ toolCallId, output }) => {
+          const query = queries.get(toolCallId);
+          queries.delete(toolCallId);
+          return akeruWebSearchDisplay(output, query);
+        },
+        error: ({ toolCallId, error }) => {
+          queries.delete(toolCallId);
+          return error instanceof Error
+            ? error.message
+            : (nonEmptyString(error) ?? "Web search failed.");
+        },
+      },
+    },
+  } as ToolsInput[string];
+}
+
+/** Replaces the catalog WebSearch with the provider's own search when the model has one. */
+function withNativeWebSearch(tools: ToolsInput, modelId: string): ToolsInput {
+  if (!(WEB_SEARCH_TOOL_ID in tools)) return tools;
+  const native = akeruNativeWebSearchTool(modelId);
+  return native ? { ...tools, [WEB_SEARCH_TOOL_ID]: native } : tools;
 }
 
 export async function resolveAkeruTools(
@@ -785,29 +1264,69 @@ export async function resolveAkeruTools(
 ): Promise<ToolsInput> {
   const threadId = controllerResourceId(requestContext);
   if (!threadId) return {};
-  const routineTool = options.createRoutine
+  // A quiet run cannot open the routine reviews these tools wait on.
+  const quietThread = options.isQuietThread?.(threadId) === true;
+  const followUpTool =
+    options.followUp && (await options.followUp.available(threadId))
+      ? createTool({
+          id: AKERU_FOLLOW_UP_TOOL_NAME,
+          description: FOLLOW_UP_TOOL_DESCRIPTION,
+          inputSchema: followUpToolInputSchema,
+          requireApproval: false,
+          execute: async (input) =>
+            options.followUp!.run(threadId, await decodeFollowUpToolInput(input)),
+        })
+      : undefined;
+  const routineTool =
+    options.createRoutine && !quietThread
+      ? createTool({
+          id: AKERU_CREATE_ROUTINE_TOOL_NAME,
+          description:
+            "Create a routine for recurring or one-time work in this chat. It is saved and runs on its schedule right away (when the chat is set to Ask me first, the user confirms it first). Call this tool as soon as the routine details are complete, and do not ask for separate confirmation. Put the timing only in schedule, and make instructions describe only what each run should do. Keep the name short and specific. Use the current chat and device timezone by default. Only name plugins or skills the user explicitly requests.",
+          inputSchema: routineToolInputSchema,
+          requireApproval: false,
+          execute: async (input) =>
+            options.createRoutine!(threadId, await decodeRoutineToolInput(input)),
+        })
+      : undefined;
+  const sendCardTool = options.sendCard
     ? createTool({
-        id: AKERU_CREATE_ROUTINE_TOOL_NAME,
+        id: AKERU_SEND_CARD_TOOL_NAME,
         description:
-          "Create a disabled routine for recurring work in this chat. Call this tool as soon as the routine details are complete. The app previews the tool arguments and asks the user before execution, so do not ask for separate confirmation. Put the timing only in schedule, and make instructions describe only what each run should do. Keep the name short and specific. Use the current chat and device timezone by default. Only name plugins or skills the user explicitly requests.",
-        inputSchema: routineToolInputSchema,
+          "Show the user an interactive card in this chat that they can review, edit, and act on with one tap. " +
+          "Use it whenever the user should check or confirm something before you act, instead of asking in plain text: " +
+          'an email draft (kind "email", fields to, cc, subject, and a multiline body; actions such as "Send email" and "Discard"), ' +
+          'a chat or Slack message (kind "message"), a calendar event (kind "event"), a few details to collect (kind "form"), ' +
+          'or a short list of options (kind "choice", one action per option). Fields on email, message, event, and form cards are editable. ' +
+          "The card returns at once and nothing happens until the user taps an action. Do not do the action in this turn. " +
+          "When the user taps one, you get a new message that names the action and any values they edited; act on those final values then. " +
+          'Set notifyBot to false on actions that need no follow-up, such as "Discard". ' +
+          "Scheduled routine runs must leave a card instead of sending email or messages themselves. " +
+          "When a card revises one you sent earlier that the user has not answered, pass that card's cardId as replacesCardId; " +
+          "the earlier card is marked replaced so only the new one can be answered. " +
+          "Don't repeat the card's content in your reply; a short sentence pointing to it is enough.",
+        inputSchema: sendCardToolInputSchema,
         requireApproval: false,
-        execute: async ({ skillNames, connectorNames, ...input }) =>
-          options.createRoutine!(
+        execute: async (input) =>
+          options.sendCard!(
             threadId,
-            await decodeCreateRoutineInput(
-              {
-                ...input,
-                ...(skillNames ? { skillNames } : {}),
-                ...(connectorNames ? { connectorNames } : {}),
-              },
-              {
-                onExcessProperty: "error",
-              },
-            ),
+            await decodeSendCardToolInput(input),
+            input.replacesCardId ?? undefined,
           ),
       })
     : undefined;
+  const updateRoutineTool =
+    options.updateRoutine && !quietThread
+      ? createTool({
+          id: AKERU_UPDATE_ROUTINE_TOOL_NAME,
+          description:
+            "Change one of this bot's routines: its name, instructions, or schedule. Call akeru_list_routines first and pass the routine's id with the complete new details, keeping anything the user did not ask to change. The change is saved right away (when the chat is set to Ask me first, the user confirms it first), so do not ask for separate confirmation. An active routine stays active.",
+          inputSchema: routineToolInputSchema.extend({ routineId: z.string().trim().min(1) }),
+          requireApproval: false,
+          execute: async ({ routineId, ...input }) =>
+            options.updateRoutine!(threadId, routineId, await decodeRoutineToolInput(input)),
+        })
+      : undefined;
   const listRoutinesTool = options.listRoutines
     ? createTool({
         id: AKERU_LIST_ROUTINES_TOOL_NAME,
@@ -821,7 +1340,7 @@ export async function resolveAkeruTools(
       })
     : undefined;
   const deleteRoutinesTool =
-    options.listRoutines && options.deleteRoutines
+    options.listRoutines && options.deleteRoutines && !quietThread
       ? createTool({
           id: AKERU_DELETE_ROUTINES_TOOL_NAME,
           description:
@@ -882,11 +1401,18 @@ export async function resolveAkeruTools(
       : undefined;
   return {
     ...approvalAwareTools(threadId, options.getThreadTools(threadId), options),
-    ...createAkeruMastraTools(threadId, options.toolRuntime),
+    ...withNativeWebSearch(
+      createAkeruMastraTools(threadId, options.toolRuntime),
+      controllerModelId(requestContext),
+    ),
     [AKERU_PRODUCT_FEEDBACK_TOOL_NAME]: productFeedbackTool,
+    ...createAkeruRequestCredentialTools(threadId),
     ...(routineTool ? { [AKERU_CREATE_ROUTINE_TOOL_NAME]: routineTool } : {}),
+    ...(updateRoutineTool ? { [AKERU_UPDATE_ROUTINE_TOOL_NAME]: updateRoutineTool } : {}),
+    ...(sendCardTool ? { [AKERU_SEND_CARD_TOOL_NAME]: sendCardTool } : {}),
     ...(listRoutinesTool ? { [AKERU_LIST_ROUTINES_TOOL_NAME]: listRoutinesTool } : {}),
     ...(deleteRoutinesTool ? { [AKERU_DELETE_ROUTINES_TOOL_NAME]: deleteRoutinesTool } : {}),
+    ...(followUpTool ? { [AKERU_FOLLOW_UP_TOOL_NAME]: followUpTool } : {}),
   };
 }
 
@@ -902,9 +1428,17 @@ function approvalAwareTools(
         readonly needsApprovalFn?: NeedsApprovalFn;
       };
       const existing = configured.needsApprovalFn ?? configured.requireApproval;
+      const readOnly = isReadOnlyConnectorTool(tool);
       const needsApproval: NeedsApprovalFn = async (input, context) => {
+        const approval = options.connectorApproval?.(threadId, name, input);
         const protectedAction =
-          isCodexComputerUseTool(name) || akeruActionNeedsApproval(name, input);
+          (isCodexComputerUseTool(name) ||
+            akeruActionNeedsApproval(name, input, {
+              readOnly,
+              trustsUserComputer: approval?.trustsUserComputer ?? false,
+            }) ||
+            (!readOnly && approval?.reviewWrite === true)) &&
+          !(options.consumeCardSendGrant?.(threadId, name, input) ?? false);
         await options.syncThreadToolApproval?.(threadId, name, protectedAction);
         return (
           protectedAction ||
@@ -914,6 +1448,14 @@ function approvalAwareTools(
       return [name, { ...tool, requireApproval: needsApproval, needsApprovalFn: needsApproval }];
     }),
   );
+}
+
+/** True when a connected app marks the tool read-only (MCP `readOnlyHint`). */
+export function isReadOnlyConnectorTool(tool: unknown): boolean {
+  const mcp = (
+    tool as { readonly mcp?: { readonly annotations?: { readonly readOnlyHint?: unknown } } }
+  )?.mcp;
+  return mcp?.annotations?.readOnlyHint === true;
 }
 
 export type AkeruToolCategory = "read" | "edit" | "execute" | "mcp" | "other";
@@ -1061,8 +1603,70 @@ type AkeruActionInspection = {
   readonly hasUnclassifiedIntent: boolean;
 };
 
-function inspectAkeruAction(toolName: string, args?: unknown): AkeruActionInspection {
-  const namedAction = criticalActionFromText(toolName);
+/**
+ * Akeru's own shell tools and Mastra's workspace command tools: their commands
+ * run without keyword checks and follow the "Use my computer" rule. Matched by
+ * exact name, never by category, so a connector's `execute_sql` or
+ * `process_payment` keeps its own protection.
+ */
+const TERMINAL_COMMAND_TOOL_NAMES = new Set([
+  "Shell",
+  "ExternalShell",
+  "AwaitShell",
+  "AwaitExternalShell",
+  "execute_command",
+  "mastra_workspace_execute_command",
+  "get_process_output",
+  "mastra_workspace_get_process_output",
+]);
+
+export function isTerminalCommandTool(toolName: string): boolean {
+  return TERMINAL_COMMAND_TOOL_NAMES.has(toolName);
+}
+
+/**
+ * Mastra's workspace file tools (view, write_file, find_files, ...) by their
+ * Akeru names and raw ids. Outside a cloud sandbox they read and change files
+ * on the user's computer, so they follow the "Use my computer" rule too.
+ */
+export const LOCAL_FILE_TOOL_NAMES: ReadonlySet<string> = new Set(
+  Object.entries(TOOL_NAME_OVERRIDES).flatMap(([toolId, { name }]) =>
+    isTerminalCommandTool(name) || name === "kill_process" ? [] : [toolId, name],
+  ),
+);
+
+export function isLocalFileTool(toolName: string): boolean {
+  return LOCAL_FILE_TOOL_NAMES.has(toolName);
+}
+
+/** What the classifier may assume about one tool call. */
+export interface AkeruActionContext {
+  /** The connected app marks the tool read-only, so its name never makes it protected. */
+  readonly readOnly?: boolean;
+  /**
+   * Auto and Full access: input the classifier cannot read, such as an unknown
+   * verb or arguments past the inspection limit, is no protected action.
+   */
+  readonly trustsUserComputer?: boolean;
+}
+
+/**
+ * Finds the protected action in one tool call from the tool's name and the
+ * values of its intent fields (`action`, `operation`, `method`, ...), a
+ * command, or a path. Argument names are never judged: `pageToken` is no
+ * secret and `removeLabelIds` deletes nothing.
+ */
+function inspectAkeruAction(
+  toolName: string,
+  args?: unknown,
+  context: AkeruActionContext = {},
+): AkeruActionInspection {
+  // Akeru's own tools declare their risk, so a safe one is never judged by its name
+  // (SendToUser is the bot texting the person, not a send to anyone else).
+  if (AKERU_TOOL_CATALOG.some((tool) => tool.id === toolName && tool.approval === "none")) {
+    return { action: null, hasUnclassifiedIntent: false };
+  }
+  const namedAction = context.readOnly ? null : criticalActionFromText(toolName);
   if (namedAction) return { action: namedAction, hasUnclassifiedIntent: false };
 
   const pending: unknown[] = [args];
@@ -1078,8 +1682,6 @@ function inspectAkeruAction(toolName: string, args?: unknown): AkeruActionInspec
     if (typeof value !== "object" || value === null) continue;
     for (const [key, entry] of Object.entries(value)) {
       const normalizedKey = key.toLowerCase();
-      const keyedAction = criticalActionFromText(key);
-      if (keyedAction) return { action: keyedAction, hasUnclassifiedIntent: false };
       if (ACTION_TEXT_KEYS.has(normalizedKey) && typeof entry === "string") {
         const action =
           normalizedKey === "command"
@@ -1106,28 +1708,156 @@ function inspectAkeruAction(toolName: string, args?: unknown): AkeruActionInspec
   return { action: null, hasUnclassifiedIntent: hasUnclassifiedIntent || pending.length > 0 };
 }
 
-export function criticalAkeruAction(toolName: string, args?: unknown): AkeruCriticalAction | null {
-  return inspectAkeruAction(toolName, args).action;
+export function criticalAkeruAction(
+  toolName: string,
+  args?: unknown,
+  context?: AkeruActionContext,
+): AkeruCriticalAction | null {
+  return inspectAkeruAction(toolName, args, context).action;
 }
 
-export function akeruActionNeedsApproval(toolName: string, args?: unknown): boolean {
-  const inspection = inspectAkeruAction(toolName, args);
-  return inspection.action !== null || inspection.hasUnclassifiedIntent;
+export function akeruActionNeedsApproval(
+  toolName: string,
+  args?: unknown,
+  context: AkeruActionContext = {},
+): boolean {
+  // Terminal commands never ask on their words; the "Use my computer" rule decides.
+  if (isTerminalCommandTool(toolName)) return false;
+  const inspection = inspectAkeruAction(toolName, args, context);
+  if (inspection.action !== null) return true;
+  // Modes that trust the computer only stop for actions they can name.
+  return inspection.hasUnclassifiedIntent && context.trustsUserComputer !== true;
 }
 
+/**
+ * The auto-review rule action that covers one Mastra tool call, or undefined
+ * when no rule applies. A classified critical action wins, so a connector that
+ * sends mail follows the send rule rather than the connected-apps rule. Signing
+ * and account changes have no rule and stay protected. Commands count as the
+ * user's computer unless the bot works in a cloud sandbox.
+ */
+export function akeruToolCallRuleAction(
+  toolName: string,
+  args: unknown,
+  context: {
+    readonly connectorTool?: { readonly readOnly: boolean };
+    readonly workspaceType?: AkeruToolWorkspaceType;
+  },
+): ApprovalRuleAction | undefined {
+  if (isCodexComputerUseTool(toolName)) return undefined;
+  if (isTerminalCommandTool(toolName)) {
+    return context.workspaceType === "cloud" ? undefined : "user-computer";
+  }
+  const { action } = inspectAkeruAction(toolName, args, {
+    readOnly: context.connectorTool?.readOnly === true,
+  });
+  if (action) return approvalRuleActionForClass(action);
+  if (isLocalFileTool(toolName)) {
+    return context.workspaceType === "cloud" ? undefined : "user-computer";
+  }
+  const akeruTool = AKERU_TOOL_CATALOG.find((tool) => tool.id === toolName);
+  if (akeruTool) {
+    return approvalRuleActionForClass(akeruToolApprovalForInput(akeruTool, args, context));
+  }
+  if (context.connectorTool) {
+    return context.connectorTool.readOnly ? undefined : "connected-apps";
+  }
+  return akeruToolCategory(toolName) === "execute" && context.workspaceType !== "cloud"
+    ? "user-computer"
+    : undefined;
+}
+
+/**
+ * The protected action an approval prompt names. An Akeru catalog tool's
+ * declared class wins over its name and arguments, so InstallPlugin reads as
+ * publishing and ExternalShell as a command, never as the words it runs.
+ */
+export function akeruApprovalAction(
+  toolName: string,
+  args: unknown,
+  context: AkeruActionContext & { readonly workspaceType?: AkeruToolWorkspaceType } = {},
+): AkeruCriticalAction | null {
+  const akeruTool = AKERU_TOOL_CATALOG.find((tool) => tool.id === toolName);
+  if (akeruTool) {
+    const approval = akeruToolApprovalForInput(akeruTool, args, context);
+    return approval === "none" || approval === "user-computer" ? null : approval;
+  }
+  if (isTerminalCommandTool(toolName)) return null;
+  return criticalAkeruAction(toolName, args, context);
+}
+
+const FILE_READ_TOOL_NAMES = new Set(["view", "find_files", "file_stat", "search_content"]);
+const FILE_CHANGE_TOOL_NAMES = new Set([
+  "write_file",
+  "string_replace_lsp",
+  "delete_file",
+  "mkdir",
+  "ast_smart_edit",
+]);
+const APPROVAL_REQUEST_TYPES: ReadonlyMap<
+  string,
+  "command_execution_approval" | "file_read_approval" | "file_change_approval"
+> = new Map([
+  ["Shell", "command_execution_approval"],
+  ["ExternalShell", "command_execution_approval"],
+  ["Read", "file_read_approval"],
+  ["ExternalRead", "file_read_approval"],
+  ["CopyToBox", "file_read_approval"],
+  ["CopyFromBox", "file_change_approval"],
+  ...Object.entries(TOOL_NAME_OVERRIDES).flatMap(([toolId, { name }]) => {
+    const requestType =
+      name === "execute_command"
+        ? ("command_execution_approval" as const)
+        : FILE_READ_TOOL_NAMES.has(name)
+          ? ("file_read_approval" as const)
+          : FILE_CHANGE_TOOL_NAMES.has(name)
+            ? ("file_change_approval" as const)
+            : null;
+    return requestType ? [[toolId, requestType] as const, [name, requestType] as const] : [];
+  }),
+]);
+
+/**
+ * The request type an approval for one tool call opens with. Only terminal
+ * commands are commands and only workspace file tools are file reads or
+ * changes; every other tool, a connector's `execute_sql` included, is a
+ * dynamic tool call that clients title by its action.
+ */
+export function akeruApprovalRequestType(
+  toolName: string,
+):
+  | "command_execution_approval"
+  | "file_read_approval"
+  | "file_change_approval"
+  | "dynamic_tool_call" {
+  return APPROVAL_REQUEST_TYPES.get(toolName) ?? "dynamic_tool_call";
+}
+
+const READ_CATEGORY_TOKENS = new Set(["read", "view", "grep", "search", "find", "list", "stat"]);
+const EDIT_CATEGORY_TOKENS = new Set(["edit", "write", "delete", "mkdir", "move", "rename"]);
+const EXECUTE_CATEGORY_TOKENS = new Set(["execute", "command", "shell", "process", "terminal"]);
+
+/**
+ * Mastra's permission category for a tool, from the whole words of its name:
+ * `spreadsheet_update`, `thread_send`, and `preview_click` are not reads.
+ */
 export function akeruToolCategory(toolName: string): AkeruToolCategory {
-  if (/read|view|grep|search|find|list|stat/i.test(toolName)) return "read";
-  if (/edit|write|delete|mkdir|move|rename/i.test(toolName)) return "edit";
-  if (/execute|command|shell|process|terminal/i.test(toolName)) return "execute";
-  if (/mcp/i.test(toolName)) return "mcp";
+  const tokens = [...textTokens(toolName)];
+  if (tokens.some((token) => READ_CATEGORY_TOKENS.has(token))) return "read";
+  if (tokens.some((token) => EDIT_CATEGORY_TOKENS.has(token))) return "edit";
+  if (tokens.some((token) => EXECUTE_CATEGORY_TOKENS.has(token))) return "execute";
+  if (tokens.includes("mcp")) return "mcp";
   return "other";
 }
 
 export function routineToolNeedsGlobalApproval(toolName: string): boolean {
   return (
     toolName !== AKERU_CREATE_ROUTINE_TOOL_NAME &&
+    toolName !== AKERU_UPDATE_ROUTINE_TOOL_NAME &&
+    toolName !== AKERU_SEND_CARD_TOOL_NAME &&
     toolName !== AKERU_LIST_ROUTINES_TOOL_NAME &&
-    toolName !== AKERU_DELETE_ROUTINES_TOOL_NAME
+    toolName !== AKERU_DELETE_ROUTINES_TOOL_NAME &&
+    toolName !== AKERU_FOLLOW_UP_TOOL_NAME
   );
 }
 

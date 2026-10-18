@@ -18,10 +18,11 @@ answer, the meters keep their last reported values and Akeru tries again after o
 
 ## Cost and tokens
 
-Use the **Cost** and **Tokens** tabs to review activity Akeru recorded through providers connected in
-**Settings > Providers**. Choose the past 24 hours, 7 days, 30 days, or 90 days. The page shows
-provider totals, an hourly or daily chart, processed token totals, estimated cost, and breakdowns by
-model or time.
+Use the **Cost** tab to review activity Akeru recorded through providers connected in
+**Settings > Accounts**. Choose the past 24 hours, 7 days, 30 days, or 90 days. The page shows
+provider totals, an hourly or daily chart, estimated cost, and breakdowns by model or time. Token
+totals sit under **Advanced** below the chart, with **Show token usage** to switch the page to token
+counts. The **Tokens** tab stays in the switcher while it is selected.
 
 Akeru never imports machine-wide Claude, Codex, or other CLI history. Each environment reports only
 its own Akeru provider activity, and disconnected providers stay hidden. A notice identifies
@@ -42,7 +43,7 @@ Web and desktop charts stay still when idle. Hover over a chart to inspect a val
 ## Per-bot usage
 
 On mobile, **Settings > General > Usage** lists the bots in each connected environment below the plan
-limits. Open a bot to see its input, output, Observer, and Reflector tokens, its cap, an estimated
+limits. Open a bot to see its input, output, and memory tokens, its cap, an estimated
 cost, subscription pool use, and reserved tokens. Archived bots remain in the list with an
 **archived** label so you can review their earlier usage.
 

@@ -1,8 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import { buildBranchNamePrompt, buildThreadTitlePrompt } from "./TextGenerationPrompts.ts";
-import { normalizeCliError, sanitizeThreadTitle } from "./TextGenerationUtils.ts";
-import { TextGenerationError } from "@akeru/contracts";
+import { sanitizeThreadTitle } from "./TextGenerationUtils.ts";
 
 describe("buildBranchNamePrompt", () => {
   it("includes the user message in the prompt", () => {
@@ -163,20 +162,5 @@ describe("sanitizeThreadTitle", () => {
         '  "Reconnect failures after restart because the session state does not recover"  ',
       ),
     ).toBe("Reconnect failures after restart because the se...");
-  });
-});
-
-describe("normalizeCliError", () => {
-  it("uses the CLI name from the first argument for codex", () => {
-    const error = normalizeCliError(
-      "codex",
-      "generateBranchName",
-      new Error("Command not found: codex"),
-      "Something went wrong",
-    );
-
-    expect(error).toBeInstanceOf(TextGenerationError);
-    expect(error.detail).toContain("Codex CLI");
-    expect(error.detail).toContain("not available on PATH");
   });
 });

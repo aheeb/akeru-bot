@@ -22,7 +22,24 @@ Mastra providers use this logical order on every turn:
 5. the `<entity-memory>` packet of current entity facts;
 6. thread observations;
 7. up to 30 complete recent turns within an approximate 64,000-token budget;
-8. the current user message.
+8. a time-gap note when the user's previous message in the chat is at least six hours old;
+9. the current user message.
+
+`AkeruPassiveObservationalMemoryProcessor` reads only the newest page of the thread for step 7.
+`loadRecentConversation` starts with 200 stored messages and grows the page fourfold until the
+selection matches the one the whole history would give: every message observations still need is
+inside the page and the 30-turn limit is reached, or no older message is left. A chat where the
+token budget skips large turns can still read its whole history. The time-gap note is a
+`<system-reminder>` such as "The user's last message in this chat was 4 days ago." It lets the bot
+greet the user back. It is rebuilt every turn and never stored.
+
+Turns start at the user's messages. The agent controller stores those as `signal` messages of
+type `user`, and `isUserMessage` treats them like `user` messages.
+
+A stopped turn keeps its user message and partial reply. Mastra runs output processors on
+cancellation, and the processor saves both. The stopped run dates its partial reply while it winds
+down, which can be after the next queued message was created. That turn's messages are re-dated
+to just after the newest stored message. Otherwise the new reply merges into the stopped one.
 
 The file snapshot is read immediately before Mastra admission. Codex, Claude, Grok, Kimi,
 and OpenCode Go use this unified path, including instance-specific model transports. Standard
@@ -54,7 +71,10 @@ Each bot has independent durable cadences for its private scope and every exact 
 private file is `memory/bots/<bot-id>/.memory-review.json`; group cadence files sit beside their
 `GROUP.md`. A terminally successful provider turn atomically increments that scope and appends its
 candidate. There is no lock, reservation, or polling lane held across a foreground model turn.
-Failed, aborted, interrupted, and cancelled turns do not count.
+Failed, aborted, interrupted, and cancelled turns do not count. Neither does a quiet run (a bot's
+follow-up or check-in): its hidden prompt is not something the user said, so the turn is admitted
+with `reviewCadence: false`. It still reads memory and may write it explicitly, but adds no review
+candidate and gets no background observation. See [proactive-bots.md](./proactive-bots.md).
 
 After 10 successful prompts beyond the reviewed cursor, the completed batch is due. A separate short
 claim selects that bounded batch under the file lock without blocking foreground admission. Claims
@@ -235,6 +255,14 @@ user-visible `memory.observation.dropped` activity. Startup drains rows left by 
 so a restart does not silently lose queued work, and `busy_timeout` plus enqueue error handling keep
 queue contention off the reply path. Observer and Reflector calls use the same usage ledger hooks
 for every provider path, including legacy external turns.
+
+Observer and Reflector run on the provider's small text generation model from
+`DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER`: Claude Haiku for Claude chats and `gpt-5.6-luna` at low
+reasoning effort for ChatGPT and OpenAI chats. `akeruObservationModel` resolves the small model
+through the chat's own provider instance, credentials, and transport. It is listed as a Mastra model
+fallback ahead of the chat's model, so a failed small-model call retries on the chat's model and
+never on another provider. Grok, Kimi For Coding, OpenCode Go, and legacy external turns have no
+small model and summarize on the chat's model.
 
 `makeAkeruMastraHarness` is a scoped Effect. It acquires the Mastra memory store and the queue store
 and releases both when its scope closes; the agent controller layer owns that scope. Observation,

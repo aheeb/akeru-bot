@@ -19,11 +19,32 @@ export const CHATGPT_REALTIME_VOICES = [
 export const ChatGptRealtimeVoice = Schema.Literals(CHATGPT_REALTIME_VOICES);
 export type ChatGptRealtimeVoice = typeof ChatGptRealtimeVoice.Type;
 
-export const VOICE_API_PROVIDERS = ["openai", "elevenlabs", "cartesia", "fish"] as const;
+export const VOICE_API_PROVIDERS = [
+  "openai",
+  "elevenlabs",
+  "cartesia",
+  "fish",
+  "xai",
+  "openrouter",
+] as const;
 export const VoiceApiProvider = Schema.Literals(VOICE_API_PROVIDERS);
 export type VoiceApiProvider = typeof VoiceApiProvider.Type;
-export const VoiceTranscriptionProvider = Schema.Literals(["openai", "elevenlabs", "cartesia"]);
+export const VOICE_TRANSCRIPTION_API_PROVIDERS = [
+  "openai",
+  "elevenlabs",
+  "cartesia",
+  "xai",
+  "openrouter",
+] as const;
+export const VoiceTranscriptionProvider = Schema.Literals(VOICE_TRANSCRIPTION_API_PROVIDERS);
 export type VoiceTranscriptionProvider = typeof VoiceTranscriptionProvider.Type;
+export const VOICE_SYNTHESIS_API_PROVIDERS = ["openai", "elevenlabs", "cartesia", "fish"] as const;
+export const VoiceSynthesisProvider = Schema.Literals(VOICE_SYNTHESIS_API_PROVIDERS);
+export type VoiceSynthesisProvider = typeof VoiceSynthesisProvider.Type;
+/** Grok Voice Transcribe, reached with the environment's Grok login or an xAI API key. */
+export const XAI_TRANSCRIPTION_MODEL = "grok-voice-transcribe-2.0";
+/** The OpenRouter transcription model: multilingual and cheap, as OpenAI's default. */
+export const OPENROUTER_TRANSCRIPTION_MODEL = "openai/gpt-4o-mini-transcribe";
 export const VoiceId = TrimmedNonEmptyString.check(Schema.isMaxLength(256));
 export const VoiceSynthesisVoices = Schema.Struct({
   openai: Schema.optionalKey(VoiceId),
@@ -40,7 +61,7 @@ export const VoiceSettings = Schema.Struct({
   voice: ChatGptRealtimeVoice.pipe(Schema.withDecodingDefault(Effect.succeed("alloy" as const))),
   openaiVoice: Schema.optionalKey(ChatGptRealtimeVoice),
   transcriptionProvider: Schema.optionalKey(VoiceTranscriptionProvider),
-  synthesisProvider: Schema.optionalKey(VoiceApiProvider),
+  synthesisProvider: Schema.optionalKey(VoiceSynthesisProvider),
   synthesisVoices: Schema.optionalKey(VoiceSynthesisVoices),
 }).pipe(Schema.withDecodingDefault(Effect.succeed({})));
 export type VoiceSettings = typeof VoiceSettings.Type;
@@ -57,9 +78,25 @@ export const VOICE_PROVIDER_CAPABILITIES: Record<VoiceApiProvider, VoiceCapabili
   elevenlabs: { realtime: false, transcription: true, synthesis: true },
   cartesia: { realtime: false, transcription: true, synthesis: true },
   fish: { realtime: false, transcription: false, synthesis: true },
+  xai: { realtime: false, transcription: true, synthesis: false },
+  openrouter: { realtime: false, transcription: true, synthesis: false },
 };
 
-/** API keys a call needs under these settings. ChatGPT calls use the subscription and need none. */
+/**
+ * Fixed, user-facing Grok transcription failures. Clients show these in place of their generic
+ * wording for the same reason, because a Grok login has no key to replace.
+ */
+export const XAI_TRANSCRIPTION_FAILURES = {
+  credits:
+    "Grok needs credits or a SuperGrok plan for transcription. Add credits or upgrade at grok.com.",
+  auth: "Grok refused the sign-in or API key. Sign in to Grok again in Settings, Providers, or replace the xAI API key.",
+  rateLimit: "Grok is limiting transcription requests. Wait a moment and try again.",
+} as const;
+
+/**
+ * API providers a call needs under these settings. ChatGPT calls use the subscription and need
+ * none. Grok counts as connected when the environment has a Grok login or an xAI API key.
+ */
 export const voiceRequiredApiProviders = (
   settings: VoiceSettings,
 ): ReadonlyArray<VoiceApiProvider> => {
@@ -131,6 +168,8 @@ export const VoiceProviderStatus = Schema.Struct({
   connected: Schema.Boolean,
   /** The provider refused the saved key on its last Test. Cleared when the key changes. */
   keyRejected: Schema.optionalKey(Schema.Boolean),
+  /** Grok only: the environment's Grok login authorizes requests without a voice key. */
+  signedIn: Schema.optionalKey(Schema.Boolean),
 });
 export const VoiceProvidersResult = Schema.Struct({ providers: Schema.Array(VoiceProviderStatus) });
 export const VoiceListVoicesInput = Schema.Struct({

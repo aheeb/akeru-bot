@@ -14,6 +14,7 @@ import {
   type DeleteThreadInput,
   type InterruptThreadTurnInput,
   type RespondToThreadApprovalInput,
+  type RespondToThreadCardInput,
   type RespondToThreadUserInputInput,
   type ResumeThreadTurnInput,
   type SetThreadInteractionModeInput,
@@ -36,6 +37,7 @@ import {
   deleteThread,
   interruptThreadTurn,
   respondToThreadApproval,
+  respondToThreadCard,
   respondToThreadUserInput,
   resumeThreadTurn,
   setThreadInteractionMode,
@@ -61,6 +63,7 @@ export type {
   DeleteThreadInput,
   InterruptThreadTurnInput,
   RespondToThreadApprovalInput,
+  RespondToThreadCardInput,
   RespondToThreadUserInputInput,
   ResumeThreadTurnInput,
   SetThreadInteractionModeInput,
@@ -215,6 +218,12 @@ export function createThreadEnvironmentAtoms<R, E>(
       scheduler,
       concurrency,
     }),
+    respondToCard: createEnvironmentCommand(runtime, {
+      label: "environment-data:commands:thread:respond-to-card",
+      execute: (input: RespondToThreadCardInput) => respondToThreadCard(input),
+      scheduler,
+      concurrency,
+    }),
     stopSession: createEnvironmentCommand(runtime, {
       label: "environment-data:commands:thread:stop-session",
       execute: (input: StopThreadSessionInput) => stopThreadSession(input),
@@ -224,6 +233,13 @@ export function createThreadEnvironmentAtoms<R, E>(
     uploadFeedback: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:commands:thread:upload-feedback",
       tag: WS_METHODS.providerUploadFeedback,
+      scheduler,
+      concurrency,
+    }),
+    /** Saves a credential card's masked values; they never become a chat message. */
+    submitCredential: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:commands:thread:submit-credential",
+      tag: WS_METHODS.credentialSubmit,
       scheduler,
       concurrency,
     }),

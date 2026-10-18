@@ -32,7 +32,7 @@ describe("deriveHomeEmptyState", () => {
         catalogState: workspaceState({ hasLoadedShellSnapshot: false }),
         projectCount: 0,
       }),
-    ).toMatchObject({ title: "Connecting to environment", loading: true });
+    ).toMatchObject({ title: "Connecting to your computer", loading: true });
   });
 
   it("says there are no chats once the snapshot has loaded", () => {
@@ -59,6 +59,21 @@ describe("deriveHomeEmptyState", () => {
     });
   });
 
+  it("asks to connect when no environment is saved, in the app language", () => {
+    const catalogState = workspaceState({ hasConnections: false });
+    expect(deriveHomeEmptyState({ catalogState, projectCount: 0 })).toMatchObject({
+      title: "Connect to your computer",
+      detail: "Connect to Akeru Bot on your computer to chat with your bots.",
+    });
+    expect(
+      deriveHomeEmptyState({
+        catalogState,
+        projectCount: 0,
+        t: (message) => `[${message}]`,
+      }).title,
+    ).toBe("[Connect to your computer]");
+  });
+
   it("offers a retry when the environment is unavailable", () => {
     expect(
       deriveHomeEmptyState({
@@ -70,7 +85,7 @@ describe("deriveHomeEmptyState", () => {
         }),
         projectCount: 0,
       }),
-    ).toMatchObject({ title: "Environment unavailable", loading: false, retry: true });
+    ).toMatchObject({ title: "Your computer is offline", loading: false, retry: true });
   });
 });
 
@@ -86,7 +101,7 @@ describe("deriveHomeEmptyState with several environments", () => {
         }),
         projectCount: 0,
       }),
-    ).toMatchObject({ title: "Connecting to environment", loading: true, retry: false });
+    ).toMatchObject({ title: "Connecting to your computer", loading: true, retry: false });
   });
 });
 

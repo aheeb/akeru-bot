@@ -6,6 +6,7 @@ import { OrchestrationEventStoreLive } from "../persistence/Layers/Orchestration
 import { ProjectionBotRepositoryLive } from "../persistence/Layers/ProjectionBots.ts";
 import { ProjectionGroupRepositoryLive } from "../persistence/Layers/ProjectionGroups.ts";
 import { BotUsageLedgerLive } from "../usage/BotUsageLedger.ts";
+import { BotLibraryQueryLive } from "./BotLibraryQuery.ts";
 import { OrchestrationEngineLive } from "./Layers/OrchestrationEngine.ts";
 import { OrchestrationProjectionPipelineLive } from "./Layers/ProjectionPipeline.ts";
 import { OrchestrationProjectionSnapshotQueryLive } from "./Layers/ProjectionSnapshotQuery.ts";
@@ -34,6 +35,7 @@ export const OrchestrationInfrastructureLayerLive = Layer.mergeAll(
   ProjectionBotRepositoryLive,
   ProjectionGroupRepositoryLive,
   BotUsageLedgerLive,
+  BotLibraryQueryLive,
   ChannelDeliveryStoreLive,
   MemoryRepositoriesLive,
   // Shared background-liveness and plan-progress registries: written by

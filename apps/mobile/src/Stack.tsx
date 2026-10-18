@@ -19,6 +19,7 @@ import { useResolveClassNames } from "uniwind";
 import { AppText as Text } from "./components/AppText";
 import { getCompactBrandHeaderOptions } from "./components/CompactBrandTitle";
 import { ArchivedThreadsRouteScreen } from "./features/archive/ArchivedThreadsRouteScreen";
+import { BotAttentionNotifier } from "./features/agent-awareness/useBotAttentionNotifications";
 import { useAgentNotificationNavigation } from "./features/agent-awareness/notificationNavigation";
 import { AdaptiveWorkspaceLayout } from "./features/layout/AdaptiveWorkspaceLayout";
 import { HardwareKeyboardCommandProvider } from "./features/keyboard/HardwareKeyboardCommandProvider";
@@ -35,22 +36,28 @@ import {
 } from "./features/threads/ThreadSettingsSheet";
 import { NewTaskFlowProvider } from "./features/threads/new-task-flow-provider";
 import { NewTaskRouteScreen } from "./features/threads/NewTaskRouteScreen";
+import { MessageBotRouteScreen } from "./features/home/MessageBotRouteScreen";
 import { SettingsAppearanceRouteScreen } from "./features/settings/SettingsAppearanceRouteScreen";
 import { SettingsClientStorageRouteScreen } from "./features/settings/SettingsClientStorageRouteScreen";
 import { SettingsEnvironmentsRouteScreen } from "./features/settings/SettingsEnvironmentsRouteScreen";
 import { SettingsLegalRouteScreen } from "./features/settings/SettingsLegalRouteScreen";
+import { SettingsMailboxesRouteScreen } from "./features/settings/SettingsMailboxesRouteScreen";
 import { SettingsProjectGroupingRouteScreen } from "./features/settings/SettingsProjectGroupingRouteScreen";
 import { BotUsageRouteScreen } from "./features/usage/BotUsageRouteScreen";
 import { UsageRouteScreen } from "./features/usage/UsageRouteScreen";
 import { SettingsRouteScreen } from "./features/settings/SettingsRouteScreen";
 import { SettingsProviderHealthRouteScreen } from "./features/settings/SettingsProviderHealthRouteScreen";
 import { ShowcaseCaptureCoordinator } from "./features/showcase/ShowcaseCaptureCoordinator";
+import { FeedbackHost } from "./features/feedback/FeedbackHost";
+import { FeedbackChatsRouteScreen } from "./features/feedback/FeedbackChatsRouteScreen";
+import { FeedbackRouteScreen } from "./features/feedback/FeedbackRouteScreen";
 import {
   SettingsLegalDocumentCloseHeaderButton,
   SettingsLegalDocumentExternalHeaderButton,
 } from "./features/settings/components/SettingsLegalDocumentRouteScreen";
 import { useAppShortcuts } from "./features/shortcuts/useAppShortcuts";
 import { useIncomingShare } from "./features/sharing/IncomingShareProvider";
+import { incomingShareEntryRoute } from "./features/sharing/incoming-share-chat";
 import {
   EMPTY_INCOMING_SHARE_PRESENTATION_STATE,
   transitionIncomingSharePresentation,
@@ -59,6 +66,11 @@ import { NATIVE_LIQUID_GLASS_SUPPORTED } from "./native/native-glass";
 import { nativeHeaderScrollEdgeEffects } from "./native/StackHeader";
 import { FORM_SHEET_PRESENTATION_OPTIONS } from "./native/sheet-surface";
 import { useThreadOutboxDrain } from "./state/use-thread-outbox-drain";
+import {
+  checkForAppUpdateOnLaunch,
+  startAppUpdateForegroundRecheck,
+} from "./features/updates/app-updates";
+import { useResumeAfterUpdate } from "./features/updates/resume-after-update";
 
 const HEADER_SCROLL_EDGE_EFFECTS = nativeHeaderScrollEdgeEffects(Platform.OS, Platform.Version);
 
@@ -115,7 +127,8 @@ const SHEET_GLASS_HEADER_OPTIONS: AppScreenOptions = {
 const LEGAL_DOCUMENT_HEADER_OPTIONS: AppScreenOptions = {
   ...SHEET_SOLID_HEADER_OPTIONS,
   headerBackVisible: false,
-  headerLeft: SettingsLegalDocumentCloseHeaderButton,
+  // Rendered as an element: called as a plain function its hooks would belong to the header.
+  headerLeft: () => <SettingsLegalDocumentCloseHeaderButton />,
   headerRight: () => <SettingsLegalDocumentExternalHeaderButton />,
   presentation: "fullScreenModal",
 };
@@ -130,15 +143,17 @@ function SettingsNavigationLayout({
   const { t } = useMobileI18n();
   const titles: Readonly<Record<string, string | undefined>> = {
     Settings: t("Settings"),
-    SettingsEnvironments: t("Environments"),
-    SettingsEnvironmentNew: t("Add Environment"),
+    SettingsEnvironments: t("Computers"),
+    SettingsEnvironmentNew: t("Add Computer"),
     SettingsArchive: t("Archived chats"),
     SettingsAppearance: t("Appearance"),
-    SettingsProjectGrouping: t("Project Grouping"),
-    SettingsClientStorage: t("Client Storage"),
+    SettingsProjectGrouping: t("Group chats by project"),
+    SettingsClientStorage: t("Storage"),
     SettingsUsage: t("Usage"),
     SettingsBotUsage: t("Bot usage"),
     SettingsProviderHealth: undefined,
+    SettingsMailboxes: t("Mailboxes"),
+    SettingsFeedbackChats: t("Feedback chats"),
   };
   const title = titles[routeName];
   return (
@@ -199,14 +214,14 @@ const SettingsContentStack = createNativeStackNavigator({
       screen: SettingsProjectGroupingRouteScreen,
       linking: "project-grouping",
       options: {
-        title: "Project Grouping",
+        title: "Group chats by project",
       },
     }),
     SettingsClientStorage: createNativeStackScreen({
       screen: SettingsClientStorageRouteScreen,
       linking: "client-storage",
       options: {
-        title: "Client Storage",
+        title: "Storage",
       },
     }),
     SettingsUsage: createNativeStackScreen({
@@ -228,6 +243,20 @@ const SettingsContentStack = createNativeStackNavigator({
       linking: "provider-health",
       options: {
         title: "Settings",
+      },
+    }),
+    SettingsMailboxes: createNativeStackScreen({
+      screen: SettingsMailboxesRouteScreen,
+      linking: "mailboxes",
+      options: {
+        title: "Mailboxes",
+      },
+    }),
+    SettingsFeedbackChats: createNativeStackScreen({
+      screen: FeedbackChatsRouteScreen,
+      linking: "feedback-chats",
+      options: {
+        title: "Feedback chats",
       },
     }),
   },
@@ -277,7 +306,7 @@ const NewTaskSheetStack = createNativeStackNavigator({
       screen: NewTaskRouteScreen,
       linking: "",
       options: {
-        title: "Choose project",
+        title: "New project chat",
       },
     }),
     NewTaskDraft: createNativeStackScreen({
@@ -313,12 +342,30 @@ const NewTaskSheetStack = createNativeStackNavigator({
   },
 });
 
+// App feedback (shake, screenshot, or Settings). A root route rather than an
+// RN Modal so it presents over whatever sheet is showing; the nested stack
+// supplies the native header with its glass ✕ and prominent ✓.
+const FeedbackSheetStack = createNativeStackNavigator({
+  initialRouteName: "Feedback",
+  screenOptions: SHEET_GLASS_HEADER_OPTIONS,
+  screens: {
+    Feedback: createNativeStackScreen({
+      screen: FeedbackRouteScreen,
+      options: {
+        title: "Send feedback",
+      },
+    }),
+  },
+});
+
 // Routes presented as sheets/overlays ON TOP of the workspace. They must not
 // influence the adaptive workspace layout: opening Settings over Home should
 // not flip the sidebar in or change the active thread.
 const WORKSPACE_OVERLAY_ROUTES = new Set([
   "Connections",
   "ConnectionsNew",
+  "FeedbackSheet",
+  "MessageBotSheet",
   "NewTaskSheet",
   "SettingsLegal",
   "SettingsSheet",
@@ -356,38 +403,61 @@ function RootStackLayout(props: {
   const { pendingShare } = useIncomingShare();
   const sharePresentationRef = useRef(EMPTY_INCOMING_SHARE_PRESENTATION_STATE);
   useAgentNotificationNavigation();
+  // At the root, not on Home: a cold start into a chat (a notification tap or
+  // a link) never mounts Home. Both calls run once per app session.
+  useEffect(() => {
+    void checkForAppUpdateOnLaunch();
+    startAppUpdateForegroundRecheck();
+  }, []);
   // Launcher app shortcuts: routes shortcut taps and tracks opened threads.
   useAppShortcuts(props.state);
   useEffect(() => {
     const topRouteName = props.state.routes[props.state.index]?.name;
     const transition = transitionIncomingSharePresentation(sharePresentationRef.current, {
-      isShareSheetPresented: topRouteName === "NewTaskSheet",
+      isShareSheetPresented: topRouteName === "NewTaskSheet" || topRouteName === "MessageBotSheet",
       pendingShareId: pendingShare?.id ?? null,
     });
-    sharePresentationRef.current = transition.state;
     if (!transition.shareIdToPresent) {
+      sharePresentationRef.current = transition.state;
       return;
     }
-    navigation.navigate("NewTaskSheet", {
-      screen: "NewTask",
-      params: { incomingShareId: transition.shareIdToPresent },
+    const shareId = transition.shareIdToPresent;
+    // A share that cold-starts the app arrives before the navigator can take a
+    // route; navigating then is dropped silently and the share would be lost.
+    // Present it on the next frame and only then record it as shown.
+    const frame = requestAnimationFrame(() => {
+      sharePresentationRef.current = transition.state;
+      // Shares start with the bot picker; one a project draft already reserved
+      // resumes in that project chat.
+      if (pendingShare && incomingShareEntryRoute(pendingShare) === "bot-picker") {
+        navigation.navigate("MessageBotSheet", { incomingShareId: shareId });
+        return;
+      }
+      navigation.navigate("NewTaskSheet", {
+        screen: "NewTask",
+        params: { incomingShareId: shareId },
+      });
     });
+    return () => cancelAnimationFrame(frame);
   }, [navigation, pendingShare, props.state]);
   // Full pathname (sheets included) for keyboard-command scoping; the
   // workspace layout only reacts to the underlying non-overlay route.
   const path = getPathFromState(props.state, navigationPathConfig);
   const pathname = path.startsWith("/") ? path : `/${path}`;
   const workspacePathname = workspacePathFromState(props.state);
+  useResumeAfterUpdate(workspacePathname);
 
   return (
     <HardwareKeyboardCommandProvider pathname={pathname}>
       <ThreadOutboxDrainWorker />
+      <BotAttentionNotifier pathname={pathname} />
       <ShowcaseCaptureCoordinator pathname={pathname} />
       <ExistingThreadSettingsRouteProvider>
         <AdaptiveWorkspaceLayout pathname={workspacePathname}>
           {props.children}
         </AdaptiveWorkspaceLayout>
       </ExistingThreadSettingsRouteProvider>
+      <FeedbackHost pathname={pathname} />
     </HardwareKeyboardCommandProvider>
   );
 }
@@ -539,6 +609,37 @@ export const RootStack = createNativeStackNavigator({
               ...FORM_SHEET_PRESENTATION_OPTIONS,
               sheetAllowedDetents: [0.92],
               sheetGrabberVisible: true,
+            }),
+      },
+    }),
+    // "Message a bot" picker: open or start a bot's chat, and the first stop
+    // for content shared from other apps.
+    MessageBotSheet: createNativeStackScreen({
+      screen: MessageBotRouteScreen,
+      linking: "message",
+      options: {
+        gestureEnabled: true,
+        headerShown: false,
+        ...(Platform.OS === "android"
+          ? { presentation: "card" as const }
+          : {
+              ...FORM_SHEET_PRESENTATION_OPTIONS,
+              sheetAllowedDetents: [0.6, 0.92],
+              sheetGrabberVisible: true,
+            }),
+      },
+    }),
+    FeedbackSheet: createNativeStackScreen({
+      screen: FeedbackSheetStack,
+      options: {
+        gestureEnabled: true,
+        headerShown: false,
+        ...(Platform.OS === "android"
+          ? { presentation: "card" as const }
+          : {
+              ...FORM_SHEET_PRESENTATION_OPTIONS,
+              sheetAllowedDetents: [1],
+              sheetGrabberVisible: false,
             }),
       },
     }),

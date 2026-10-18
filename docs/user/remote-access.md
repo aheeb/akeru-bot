@@ -197,8 +197,8 @@ A new install reports storage and update state as not created yet until the serv
 them. That warning clears on its own.
 
 The section does not appear on environments that are not Akeru Remote installs, or for devices
-paired with standard access. The mobile app does not show remote health yet. Run
-`akeru remote doctor` on the server machine instead.
+paired with standard access. On iPhone, the same checks are under **Settings > Advanced >
+Connection check**. You can also run `akeru remote doctor` on the server machine.
 
 ## Connect through SSH
 
@@ -363,8 +363,8 @@ admin-scoped clients, and `akeru auth --help` covers the same operations from th
   than posting it somewhere persistent.
 - The client connects directly to the server. No Akeru service relays the session.
 
-Web and desktop show saved servers under **Connections > Remote environments**. Mobile shows them
-under **Environments**. Removing a saved environment deletes it from that client. Revoke the server
+Web and desktop show saved servers under **Connections > Remote environments**. The iPhone app
+calls them computers and shows them under **Settings > Computers**. Removing a saved environment deletes it from that client. Revoke the server
 session under **Connections > Authorized clients** when the device must lose access. That section
 appears when the current environment is reachable remotely and this client can manage access.
 

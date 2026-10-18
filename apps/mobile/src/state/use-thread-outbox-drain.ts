@@ -11,12 +11,15 @@ import { buildTemporaryWorktreeBranchName } from "@akeru/shared/git";
 import * as Cause from "effect/Cause";
 import { AsyncResult, Atom } from "effect/unstable/reactivity";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { Alert } from "react-native";
 
 import { scopedThreadKey } from "../lib/scopedEntities";
 import { buildProjectThreadStartTurnInput } from "../lib/projectThreadStartTurn";
 import { toUploadChatImageAttachments } from "../lib/composerImages";
+import { useMobileI18n } from "../lib/i18n";
 import { randomHex } from "../lib/uuid";
 import { appAtomRegistry } from "./atom-registry";
+import { environmentBotsAtom } from "./bots";
 import { useProjects, useThreadShells } from "./entities";
 import {
   confirmThreadOutboxMessageQueued,
@@ -29,16 +32,19 @@ import {
   resolveThreadOutboxDeliveryAction,
   resolveThreadOutboxFailureAction,
   resolveQueuedThreadSettings,
+  restoredQueuedMessageDraft,
   threadOutboxHydrationRetryDelayMs,
   threadOutboxRetryDelayMs,
   type QueuedThreadCreation,
   type QueuedThreadMessage,
   type ThreadOutboxCommandStage,
 } from "./thread-outbox-model";
+import { restoreUnsentMessageToDraft } from "./thread-reply-target";
 import { threadEnvironment } from "./threads";
 import { useAtomCommand } from "./use-atom-command";
 import {
   editingQueuedMessageIdsAtom,
+  markQueuedMessageDiscarded,
   useThreadOutboxMessages,
   useThreadOutboxShellStatuses,
 } from "./use-thread-outbox";
@@ -79,11 +85,20 @@ function findCreationProject(
   );
 }
 
+/** The name of the bot a chat talks to, when it has one. */
+function queuedMessageBotName(thread: EnvironmentThreadShell | undefined): string | null {
+  const botId = thread?.botId;
+  if (!thread || !botId) return null;
+  const bots = appAtomRegistry.get(environmentBotsAtom(thread.environmentId));
+  return bots.find((bot) => bot.id === botId)?.name ?? null;
+}
+
 function settingsCommandId(message: QueuedThreadMessage, setting: string): CommandId {
   return CommandId.make(`${message.commandId}:${setting}`);
 }
 
 export function useThreadOutboxDrain(): void {
+  const { t } = useMobileI18n();
   const startTurn = useAtomCommand(threadEnvironment.startTurn, { reportFailure: false });
   const updateThreadMetadata = useAtomCommand(threadEnvironment.updateMetadata, {
     reportFailure: false,
@@ -144,57 +159,90 @@ export function useThreadOutboxDrain(): void {
     };
   }, [connectedEnvironmentKey]);
 
-  const makeDeliveryHelpers = useCallback((queuedMessage: QueuedThreadMessage) => {
-    const reportFailure = (
-      commandResult: AtomCommandResult<unknown, unknown>,
-      stage: ThreadOutboxCommandStage,
-    ): boolean => {
-      if (!AsyncResult.isFailure(commandResult)) {
-        return false;
-      }
-      const action = resolveThreadOutboxFailureAction({
-        stage,
-        error: Cause.squash(commandResult.cause),
-        interrupted: Cause.hasInterruptsOnly(commandResult.cause),
-      });
-      const retry = action === "retry";
-      console.warn("[thread-outbox] queued message delivery failed", {
-        environmentId: queuedMessage.environmentId,
-        threadId: queuedMessage.threadId,
-        messageId: queuedMessage.messageId,
-        stage,
-        cause: commandResult.cause,
-        retry,
-      });
-      return retry;
-    };
-    const completeDelivery = async (
-      deliveryResult: AtomCommandResult<unknown, unknown>,
-    ): Promise<boolean> => {
-      if (reportFailure(deliveryResult, "start-turn")) {
-        return false;
-      }
-
-      try {
-        await removeThreadOutboxMessage(queuedMessage);
-        return true;
-      } catch (error) {
-        console.warn("[thread-outbox] failed to remove delivered queued message", {
+  const makeDeliveryHelpers = useCallback(
+    (queuedMessage: QueuedThreadMessage, thread: EnvironmentThreadShell | undefined) => {
+      const reportFailure = (
+        commandResult: AtomCommandResult<unknown, unknown>,
+        stage: ThreadOutboxCommandStage,
+      ) => {
+        if (!AsyncResult.isFailure(commandResult)) {
+          return null;
+        }
+        const action = resolveThreadOutboxFailureAction({
+          stage,
+          error: Cause.squash(commandResult.cause),
+          interrupted: Cause.hasInterruptsOnly(commandResult.cause),
+        });
+        console.warn("[thread-outbox] queued message delivery failed", {
           environmentId: queuedMessage.environmentId,
           threadId: queuedMessage.threadId,
           messageId: queuedMessage.messageId,
-          error,
+          stage,
+          cause: commandResult.cause,
+          retry: action === "retry",
         });
-        return false;
-      }
-    };
-    return { reportFailure, completeDelivery };
-  }, []);
+        return action;
+      };
+      const removeQueuedMessage = async (): Promise<boolean> => {
+        try {
+          await removeThreadOutboxMessage(queuedMessage);
+          return true;
+        } catch (error) {
+          console.warn("[thread-outbox] failed to remove delivered queued message", {
+            environmentId: queuedMessage.environmentId,
+            threadId: queuedMessage.threadId,
+            messageId: queuedMessage.messageId,
+            error,
+          });
+          return false;
+        }
+      };
+      /**
+       * Settles a failed command. A transport failure retries (false). A
+       * refusal is final: the message leaves the queue, goes back into its
+       * message box, and the person is told (true, nothing left to retry).
+       */
+      const settleFailure = async (
+        commandResult: AtomCommandResult<unknown, unknown>,
+        stage: ThreadOutboxCommandStage,
+      ): Promise<boolean> => {
+        if (reportFailure(commandResult, stage) !== "discard") {
+          return false;
+        }
+        if (!(await removeQueuedMessage())) {
+          return false;
+        }
+        markQueuedMessageDiscarded(queuedMessage.messageId);
+        const restored = restoredQueuedMessageDraft(queuedMessage);
+        restoreUnsentMessageToDraft(restored.draftKey, restored);
+        const botName = queuedMessageBotName(thread);
+        Alert.alert(
+          t("Message not sent"),
+          botName
+            ? t("Your message to {name} couldn't be sent. It's back in the message box.", {
+                name: botName,
+              })
+            : t("Your message couldn't be sent. It's back in the message box."),
+        );
+        return true;
+      };
+      const completeDelivery = async (
+        deliveryResult: AtomCommandResult<unknown, unknown>,
+      ): Promise<boolean> => {
+        if (AsyncResult.isFailure(deliveryResult)) {
+          return settleFailure(deliveryResult, "start-turn");
+        }
+        return removeQueuedMessage();
+      };
+      return { settleFailure, completeDelivery };
+    },
+    [t],
+  );
 
   const sendQueuedMessage = useCallback(
     async (queuedMessage: QueuedThreadMessage, thread: EnvironmentThreadShell) => {
       const settings = resolveQueuedThreadSettings(queuedMessage, thread);
-      const { reportFailure, completeDelivery } = makeDeliveryHelpers(queuedMessage);
+      const { settleFailure, completeDelivery } = makeDeliveryHelpers(queuedMessage, thread);
 
       if (!modelSelectionsEqual(settings.modelSelection, thread.modelSelection)) {
         const updateResult = await updateThreadMetadata({
@@ -206,8 +254,7 @@ export function useThreadOutboxDrain(): void {
           },
         });
         if (AsyncResult.isFailure(updateResult)) {
-          reportFailure(updateResult, "settings-sync");
-          return false;
+          return settleFailure(updateResult, "settings-sync");
         }
       }
 
@@ -222,8 +269,7 @@ export function useThreadOutboxDrain(): void {
           },
         });
         if (AsyncResult.isFailure(runtimeResult)) {
-          reportFailure(runtimeResult, "settings-sync");
-          return false;
+          return settleFailure(runtimeResult, "settings-sync");
         }
       }
 
@@ -238,8 +284,7 @@ export function useThreadOutboxDrain(): void {
           },
         });
         if (AsyncResult.isFailure(interactionResult)) {
-          reportFailure(interactionResult, "settings-sync");
-          return false;
+          return settleFailure(interactionResult, "settings-sync");
         }
       }
 
@@ -281,7 +326,7 @@ export function useThreadOutboxDrain(): void {
       if (modelSelection === undefined) {
         return false;
       }
-      const { completeDelivery } = makeDeliveryHelpers(queuedMessage);
+      const { completeDelivery } = makeDeliveryHelpers(queuedMessage, undefined);
       const deliveryResult = await startTurn({
         environmentId: queuedMessage.environmentId,
         input: buildProjectThreadStartTurnInput({

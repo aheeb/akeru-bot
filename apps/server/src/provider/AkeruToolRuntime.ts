@@ -2,6 +2,7 @@
 import { RequestContext } from "@mastra/core/request-context";
 import { createWorkspaceTools, type Workspace } from "@mastra/core/workspace";
 import {
+  type ApprovalRule,
   type AkeruDelegationAccessGrant,
   type AkeruMemoryTargetScope,
   AkeruToolInputSchemas,
@@ -17,6 +18,7 @@ import {
   akeruToolRequiresApproval,
   decodeAkeruToolInput,
   filterAkeruTools,
+  runtimeModeTrustsUserComputer,
   AkeruDelegationContextTooLongError,
   AkeruDelegationProviderUnsupportedError,
 } from "@akeru/contracts";
@@ -101,6 +103,11 @@ export interface AkeruToolSession {
   readonly sendToUser?: (
     input: (typeof AkeruToolInputSchemas.SendToUser)["Type"],
   ) => Promise<AkeruToolReceipt>;
+  /**
+   * Set in a quiet run's hidden thread. SendToUser then posts into the run's
+   * chat without approval, under the quiet-run limits; see QuietRunTools.ts.
+   */
+  readonly quietRun?: true;
   readonly botState?: Pick<AkeruBotStateRuntime, "updateProfile">;
   readonly reactToMessage?: (
     input: (typeof AkeruToolInputSchemas.ReactToMessage)["Type"],
@@ -124,6 +131,47 @@ export interface AkeruToolRuntimeOptions {
   readonly now?: () => string;
   readonly onToolStart?: (input: AkeruToolExecution, session: AkeruToolSession) => Promise<void>;
   readonly onToolFinish?: (input: AkeruToolExecution, session: AkeruToolSession) => Promise<void>;
+  /** The environment's current auto-review rules, read on every approval check. */
+  readonly approvalRules?: () => ReadonlyArray<ApprovalRule>;
+  /** How long AwaitShell waits before it reports a command as still running. For tests. */
+  readonly awaitCommandTimeoutMs?: number;
+}
+
+/** How long one AwaitShell call waits for a background command. */
+export const AWAIT_COMMAND_TIMEOUT_MS = 120_000;
+
+/**
+ * Waits for a background command, but not forever: after the limit the call
+ * returns the output so far and the command keeps running for a later await.
+ */
+async function awaitBackgroundCommand(
+  waiting: Promise<unknown>,
+  readOutput: () => Promise<unknown>,
+  timeoutMs: number,
+): Promise<unknown> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const stillRunning = Symbol("stillRunning");
+  try {
+    const outcome = await Promise.race([
+      waiting,
+      new Promise<typeof stillRunning>((resolve) => {
+        timer = setTimeout(() => resolve(stillRunning), timeoutMs);
+      }),
+    ]);
+    if (outcome !== stillRunning) return outcome;
+  } finally {
+    clearTimeout(timer);
+  }
+  // The abandoned wait settles when the command ends; nothing reads it.
+  waiting.catch(() => undefined);
+  const output = await readOutput();
+  const seconds = Math.max(1, Math.round(timeoutMs / 1_000));
+  const waited =
+    seconds % 60 === 0
+      ? `${seconds / 60} minute${seconds === 60 ? "" : "s"}`
+      : `${seconds} second${seconds === 1 ? "" : "s"}`;
+  const note = `The command is still running after ${waited}. Await it again to keep waiting.`;
+  return typeof output === "string" && output.length > 0 ? `${output}\n\n${note}` : note;
 }
 
 export interface AkeruToolExecution {
@@ -132,6 +180,8 @@ export interface AkeruToolExecution {
   readonly toolCallId: string;
   readonly input: unknown;
   readonly approvalMode: "require-grant";
+  /** Fires when the user stops the turn; a running command is killed. */
+  readonly abortSignal?: AbortSignal;
 }
 
 export interface AkeruToolRuntime {
@@ -186,6 +236,13 @@ const BACKEND_NAMES: Record<
     | "RemoveMcpAccount"
     | "RenameMcpAccount"
     | "SetMcpInstructions"
+    | "ManageBots"
+    | "ManageGroups"
+    | "ManageRoutines"
+    | "ManageChannels"
+    | "ConnectApp"
+    | "ManageSettings"
+    | "ManageChat"
   >,
   ReadonlyArray<string>
 > = {
@@ -440,7 +497,7 @@ export function createAkeruToolRuntime(options?: AkeruToolRuntimeOptions): Akeru
       capabilities: new Set(["bot-workspace", "user-computer"]),
       workspaceType: session.workspaceType,
       hasUserComputer: Boolean(session.userComputerWorkspace),
-      localFullAccess: session.runtimeMode === "full-access",
+      trustsUserComputer: runtimeModeTrustsUserComputer(session.runtimeMode),
       implementedTools: implemented,
       ...(session.delegation
         ? {
@@ -472,12 +529,19 @@ export function createAkeruToolRuntime(options?: AkeruToolRuntimeOptions): Akeru
             : input,
         );
 
+  // Rules never widen a delegated or worker chat's grant: there only "ask" rules apply.
+  const approvalRulesFor = (session: AkeruToolSession) => {
+    const rules = options?.approvalRules?.() ?? [];
+    return session.delegation ? rules.filter((rule) => rule.decision === "ask") : rules;
+  };
+
   const requiresApproval = async (
     session: AkeruToolSession,
     tool: AkeruRuntimeToolDefinition,
     input: unknown,
   ) => {
     if (tool.id === "memory") return false;
+    if (tool.id === "SendToUser" && session.quietRun) return false;
     const akeruTool = tool as AkeruToolDefinition;
     ensureWorkspaceCwd(akeruTool.id, input);
     const ceiling = session.delegation?.access.approvalCeiling;
@@ -492,8 +556,9 @@ export function createAkeruToolRuntime(options?: AkeruToolRuntimeOptions): Akeru
     return akeruToolRequiresApproval(
       akeruTool,
       {
-        localFullAccess: session.runtimeMode === "full-access",
+        trustsUserComputer: runtimeModeTrustsUserComputer(session.runtimeMode),
         workspaceType: session.workspaceType,
+        approvalRules: approvalRulesFor(session),
       },
       input,
     );
@@ -820,19 +885,29 @@ export function createAkeruToolRuntime(options?: AkeruToolRuntimeOptions): Akeru
           const backendName = backendNames.find((name) => executable(backends[name]));
           const backend = backendName ? backends[backendName] : undefined;
           if (!executable(backend)) throw new Error(`Tool '${input.toolId}' has no backend.`);
-          const backendInput =
-            input.toolId === "AwaitShell" || input.toolId === "AwaitExternalShell"
-              ? { pid: requiredString(decoded, "handleId"), wait: true }
-              : decoded;
+          const awaitsCommand =
+            input.toolId === "AwaitShell" || input.toolId === "AwaitExternalShell";
+          const backendInput = awaitsCommand
+            ? { pid: requiredString(decoded, "handleId"), wait: true }
+            : decoded;
           failureCode = "internal";
-          result = await backend.execute(backendInput, {
-            workspace,
-            requestContext: new RequestContext(),
-            observe: {
-              span: async <A>(_name: string, run: () => A | Promise<A>) => run(),
-              log: () => undefined,
-            },
-          });
+          const run = (runInput: unknown) =>
+            backend.execute(runInput, {
+              workspace,
+              requestContext: new RequestContext(),
+              ...(input.abortSignal ? { abortSignal: input.abortSignal } : {}),
+              observe: {
+                span: async <A>(_name: string, run: () => A | Promise<A>) => run(),
+                log: () => undefined,
+              },
+            });
+          result = awaitsCommand
+            ? await awaitBackgroundCommand(
+                run(backendInput),
+                () => run({ pid: requiredString(decoded, "handleId") }),
+                options?.awaitCommandTimeoutMs ?? AWAIT_COMMAND_TIMEOUT_MS,
+              )
+            : await run(backendInput);
         }
         if (input.toolId === "Screenshot") {
           const mediaType = field(result, "mediaType");

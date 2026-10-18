@@ -113,8 +113,9 @@ The registry lives in the controller layer's scope. When the layer shuts down,
 its finalizer fails every outstanding waiter with `PendingWaiterClosedError`
 ("The agent controller stopped.").
 
-Routine reviews use the same registry type. `createRoutine` opens a
-`dynamic_tool_call` request and waits up to `AKERU_ROUTINE_REVIEW_TIMEOUT`
+Routine reviews use the same registry type. `createRoutine` and `updateRoutine`
+(`akeru_update_routine`, whose review args carry the `routineId`) open a
+`dynamic_tool_call` request and wait up to `AKERU_ROUTINE_REVIEW_TIMEOUT`
 (1 hour) for the user's answer. An answer claims the review before the routine
 is created, which stops the timeout, so an answer that arrives in time decides
 the outcome even when creation finishes after the limit. The tool call then
@@ -267,6 +268,12 @@ temporary worker inside the parent's own turn. The worker is a copy of the
 bot under a narrower grant, not a delegation to another bot, so it is not
 covered by this document's acknowledgement and delivery rules. See
 [Temporary workers](providers.md#temporary-workers) in providers.md.
+
+A quiet run's hidden thread (a bot's follow-up or check-in) is also not a delegation. It is a
+parent-linked child of the chat like a worker, but it is started by the routine runtime, gets no
+`SendToAgent`, workers, or approvals, and reaches the chat only through rerouted `SendToUser` and
+cards. Startup recovery skips it the same way it skips delegated children. See
+[proactive-bots.md](./proactive-bots.md).
 
 ## Reverse states
 

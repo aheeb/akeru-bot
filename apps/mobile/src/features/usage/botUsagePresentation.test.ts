@@ -94,8 +94,7 @@ describe("botUsageView", () => {
     expect(view.rows.map((row) => row.key)).toEqual([
       "input",
       "output",
-      "observer",
-      "reflector",
+      "memory",
       "cap",
       "estimated-cost",
       "subscription-pool",
@@ -133,7 +132,7 @@ describe("botUsageView", () => {
 
     expect(rowValue(view, "input")).toMatchObject({ value: "Unavailable", unavailable: true });
     expect(rowValue(view, "output")).toMatchObject({ value: "1,250+", unavailable: true });
-    expect(rowValue(view, "observer")).toMatchObject({ value: "300", unavailable: false });
+    expect(rowValue(view, "memory")).toMatchObject({ value: "400", unavailable: false });
     expect(rowValue(view, "estimated-cost")).toMatchObject({
       value: "Unavailable",
       unavailable: true,

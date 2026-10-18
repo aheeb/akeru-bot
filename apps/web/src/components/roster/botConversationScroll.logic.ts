@@ -53,3 +53,55 @@ export function didScrollAwayFromEnd(
     next.clientHeight === previous.clientHeight
   );
 }
+
+export interface ConversationRowBounds {
+  readonly top: number;
+  readonly bottom: number;
+}
+
+/**
+ * Indexes of the rows on screen, top first. While older messages load above them,
+ * the first of these that is still rendered is held in place, so what the reader
+ * was looking at does not move. Later rows are fallbacks for a row that goes away,
+ * such as a date separator that moves to the older messages.
+ */
+export function visibleRowIndexes(
+  rows: ReadonlyArray<ConversationRowBounds>,
+  viewportTop: number,
+  viewportBottom: number,
+): number[] {
+  const indexes: number[] = [];
+  for (const [index, row] of rows.entries()) {
+    if (row.bottom <= viewportTop) continue;
+    if (row.top >= viewportBottom) break;
+    indexes.push(index);
+  }
+  return indexes;
+}
+
+/** Where a jump to a message stands while it pages in earlier history. */
+export interface FocusHistoryProgress {
+  /** Rows rendered when the last page was requested; null before the first request. */
+  readonly rowsAtRequest: number | null;
+  /** The last request was seen loading, so its result has landed or failed. */
+  readonly sawLoading: boolean;
+}
+
+export type FocusHistoryStep = "load" | "wait" | "stalled" | "give-up";
+
+/**
+ * The next move for a jump to a message that is not rendered yet. It requests
+ * another earlier page only after the last one added rows; a page that comes
+ * back with nothing new (a failed request) stalls the jump instead of asking
+ * again, so the chat can offer a retry rather than looping.
+ */
+export function nextFocusHistoryStep(
+  status: "complete" | "available" | "loading" | undefined,
+  rows: number,
+  progress: FocusHistoryProgress,
+): FocusHistoryStep {
+  if (status === "loading") return "wait";
+  if (status !== "available") return "give-up";
+  if (progress.rowsAtRequest === null || rows > progress.rowsAtRequest) return "load";
+  return progress.sawLoading ? "stalled" : "wait";
+}

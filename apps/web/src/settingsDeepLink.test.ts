@@ -7,12 +7,13 @@ import { SETTINGS_SECTIONS } from "./settingsDialogStore";
 describe("settings deep links", () => {
   it.each([
     ["general", "general", null, "General"],
-    ["local-execution", "sandbox", "local-execution", "Sandbox > Local execution"],
+    ["local-execution", "sandbox", "local-execution", "Sandbox > Permissions"],
+    ["auto-review", "sandbox", "auto-review-rules", "Sandbox > Auto-review rules"],
     ["appearance", "appearance", null, "Appearance"],
     ["keybindings", "keybindings", null, "Keyboard"],
-    ["providers", "providers", null, "Providers"],
+    ["providers", "providers", null, "Accounts"],
     ["channels", "channels", null, "Channels"],
-    ["voice", "providers", "voice", "Providers > Voice"],
+    ["voice", "providers", "voice", "Accounts > Voice"],
     ["image-generation", "image-generation", null, "Image generation"],
     ["browser", "browser", "browser", "Browser"],
     ["plugins", "plugins", null, "Plugins"],

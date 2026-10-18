@@ -5,6 +5,7 @@ import {
 
 export type MobileSettingsHealthTarget =
   | "local-execution"
+  | "auto-review"
   | "bot-inbox"
   | "providers"
   | "image-generation";
@@ -27,6 +28,7 @@ const HOME: MobileSettingsDestination = { kind: "home" };
 const destinations: Readonly<Record<SettingsDeepLinkId, MobileSettingsDestination>> = {
   general: HOME,
   "local-execution": { kind: "health", target: "local-execution" },
+  "auto-review": { kind: "health", target: "auto-review" },
   appearance: { kind: "screen", screen: "SettingsAppearance" },
   keybindings: HOME,
   providers: { kind: "health", target: "providers" },

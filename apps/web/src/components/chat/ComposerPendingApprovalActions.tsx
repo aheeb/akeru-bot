@@ -4,8 +4,8 @@ import {
   type ApprovalRequestId,
   type ProviderApprovalDecision,
   type ProviderApprovalOption,
-  type ProviderRequestKind,
 } from "@akeru/contracts";
+import type { PendingApprovalKind } from "@akeru/client-runtime/pending-requests";
 import { ShieldCheckIcon } from "lucide-react";
 import { memo } from "react";
 import { useI18n } from "~/i18n";
@@ -13,7 +13,7 @@ import { Button } from "../ui/button";
 
 interface ComposerPendingApprovalActionsProps {
   requestId: ApprovalRequestId;
-  requestKind?: ProviderRequestKind | undefined;
+  requestKind?: PendingApprovalKind | undefined;
   toolName?: string | undefined;
   isResponding: boolean;
   options?: ReadonlyArray<ProviderApprovalOption> | undefined;
@@ -30,7 +30,7 @@ function defaultApprovalOptions(t: Translate): ReadonlyArray<ProviderApprovalOpt
   return [
     { decision: "cancel", label: t("Cancel") },
     { decision: "decline", label: t("Decline") },
-    { decision: "acceptForSession", label: t("Always allow this session") },
+    { decision: "acceptForSession", label: t("Always allow in this chat") },
     { decision: "accept", label: t("Approve") },
   ];
 }

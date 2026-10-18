@@ -46,7 +46,6 @@ vi.mock("motion/react", () => ({
 }));
 vi.mock("@effect/atom-react", () => ({ useAtomValue: () => [] }));
 vi.mock("../../state/server", () => ({ primaryServerKeybindingsAtom: Symbol("keybindings") }));
-vi.mock("./BotPromptCommandMenu", () => ({ BotPromptCommandMenu: () => null }));
 vi.mock("../../composerDraftStore", () => ({ hydrateImagesFromPersisted: () => [] }));
 vi.mock("../../lib/imageCompression", () => ({ compressImageForStash: vi.fn() }));
 vi.mock("../../promptStashStore", () => ({
@@ -63,7 +62,6 @@ vi.mock("../../promptStashStore", () => ({
 vi.mock("./rosterStore", () => ({
   useRosterStore: (selector: (store: { bots: [] }) => unknown) => selector({ bots: [] }),
 }));
-vi.mock("./BotComposerModelControl", () => ({ BotComposerModelControl: () => null }));
 vi.mock("./BotPromptMentions", () => ({
   BotPromptMentionChips: () => null,
   BotPromptMentionMenu: () => null,

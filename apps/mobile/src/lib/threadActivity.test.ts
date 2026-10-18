@@ -22,6 +22,7 @@ import {
   createThreadFeedBuilder,
   deriveGroupSpeakerLabels,
   derivePendingApprovals,
+  groupSpeakerLabelsEqual,
   deriveThreadFeedPresentation,
   isPendingUserInputOptionSelected,
   setPendingUserInputCustomAnswer,
@@ -318,7 +319,33 @@ describe("buildThreadFeed", () => {
     expect(byId.get("assistant-telegram")?.message.channelDelivery).toBe("sent");
   });
 
-  it("attaches bot step usage to its assistant message without a duplicate work row", () => {
+  it("shows every settled message a bot posted outside a turn, such as check-ins", () => {
+    const message = (id: string, createdAt: string, role: "user" | "assistant") => ({
+      id: MessageId.make(id),
+      role,
+      text: id,
+      turnId: null,
+      streaming: false,
+      createdAt,
+      updatedAt: createdAt,
+    });
+    const thread = makeThread({
+      id: ThreadId.make("thread-check-ins"),
+      projectId: ProjectId.make("project-1"),
+      title: "Check-ins",
+      messages: [
+        message("user-1", "2026-10-16T09:00:00.000Z", "user"),
+        message("quiet:run-1:message", "2026-10-16T13:00:00.000Z", "assistant"),
+        message("quiet:run-2:message", "2026-10-16T17:00:00.000Z", "assistant"),
+      ],
+    });
+
+    expect(
+      buildThreadFeed(thread).flatMap((entry) => (entry.type === "message" ? [entry.id] : [])),
+    ).toEqual(["user-1", "quiet:run-1:message", "quiet:run-2:message"]);
+  });
+
+  it("shows no work row or meter for bot step usage", () => {
     const turnId = TurnId.make("turn-bot");
     const thread = makeThread({
       id: ThreadId.make("thread-bot"),
@@ -352,13 +379,9 @@ describe("buildThreadFeed", () => {
       ],
     });
 
-    expect(buildThreadFeed(thread)).toEqual([
-      expect.objectContaining({
-        type: "message",
-        id: "assistant-bot",
-        botStepMeter: expect.objectContaining({ tokens: 1_200, costUsd: 0.42 }),
-      }),
-    ]);
+    const feed = buildThreadFeed(thread);
+    expect(feed).toEqual([expect.objectContaining({ type: "message", id: "assistant-bot" })]);
+    expect(feed[0]).not.toHaveProperty("botStepMeter");
   });
 
   it("keeps the selected feed stable across metadata and unrelated feedback updates", () => {
@@ -384,54 +407,6 @@ describe("buildThreadFeed", () => {
         },
       ),
     ).not.toBe(first);
-  });
-
-  it("reuses activity-derived step meters across message deltas and invalidates new activity", () => {
-    const turnId = TurnId.make("turn-meter-cache");
-    const payload = {
-      botId: BotId.make("bot-meter-cache"),
-      engine: { provider: "codex", model: "gpt-5.4" },
-      tokens: 10,
-      estimatedCost: { status: "available", usd: 0.01 },
-    };
-    const activity = makeActivity({
-      id: EventId.make("meter-cache"),
-      kind: "bot.step-usage.updated",
-      summary: "Step usage",
-      createdAt: "2026-08-31T00:00:01.000Z",
-      turnId,
-      payload,
-    });
-    const activities = [activity];
-    const base = {
-      id: ThreadId.make("thread-meter-cache"),
-      projectId: ProjectId.make("project-1"),
-      title: "Meter cache",
-    };
-    const message = {
-      id: MessageId.make("meter-cache-reply"),
-      role: "assistant" as const,
-      text: "Working",
-      turnId,
-      streaming: true,
-      createdAt: "2026-08-31T00:00:02.000Z",
-      updatedAt: "2026-08-31T00:00:02.000Z",
-    };
-    const first = buildThreadFeed(makeThread({ ...base, activities, messages: [message] }));
-    const delta = { ...message, text: "Working on it" };
-    const second = buildThreadFeed(makeThread({ ...base, activities, messages: [delta] }));
-    const firstReply = first.find((entry) => entry.type === "message");
-    const secondReply = second.find((entry) => entry.type === "message");
-    expect(firstReply?.botStepMeter).toBeDefined();
-    expect(secondReply?.botStepMeter).toBe(firstReply?.botStepMeter);
-
-    const updated = { ...activity, payload: { ...payload, tokens: 20 } };
-    const third = buildThreadFeed(
-      makeThread({ ...base, activities: [updated], messages: [delta] }),
-    );
-    expect(third.find((entry) => entry.type === "message")?.botStepMeter).not.toBe(
-      secondReply?.botStepMeter,
-    );
   });
 
   it("keeps unchanged rows referentially stable while a turn streams", () => {
@@ -842,6 +817,49 @@ describe("buildThreadFeed", () => {
       "tool-completed",
       "assistant-final",
     ]);
+
+    // A turn that just finished at the live edge stays unfolded, with no fold row.
+    const held = deriveThreadFeedPresentation(
+      feed,
+      thread.latestTurn,
+      new Set(),
+      new Set(),
+      null,
+      false,
+      turnId,
+    );
+    expect(held.map((entry) => entry.id)).toEqual([
+      "assistant-first",
+      "tool-completed",
+      "assistant-final",
+    ]);
+
+    // Bot and group chats read like a conversation: no fold, no tool rows.
+    const conversation = deriveThreadFeedPresentation(
+      feed,
+      thread.latestTurn,
+      new Set(),
+      new Set(),
+      null,
+      true,
+    );
+    expect(conversation.map((entry) => entry.id)).toEqual(["assistant-first", "assistant-final"]);
+
+    // The same sentence before and after a tool call shows once.
+    const stutter = buildThreadFeed({
+      ...thread,
+      messages: thread.messages.map((message) => ({ ...message, text: "Done." })),
+    });
+    expect(
+      deriveThreadFeedPresentation(
+        stutter,
+        thread.latestTurn,
+        new Set(),
+        new Set(),
+        null,
+        true,
+      ).map((entry) => entry.id),
+    ).toEqual(["assistant-final"]);
   });
 
   it("folds assistant messages between the first and terminal messages", () => {
@@ -894,6 +912,80 @@ describe("buildThreadFeed", () => {
 
     expect(rows.map((entry) => entry.id)).toEqual([
       "assistant-first",
+      "turn-fold:turn-1",
+      "assistant-final",
+    ]);
+  });
+
+  it("never folds a chat card into the turn's work", () => {
+    const turnId = TurnId.make("turn-1");
+    const thread = makeThread({
+      id: ThreadId.make("thread-card"),
+      projectId: ProjectId.make("project-1"),
+      title: "Card",
+      latestTurn: {
+        turnId,
+        state: "completed",
+        requestedAt: "2026-04-01T00:00:00.000Z",
+        startedAt: "2026-04-01T00:00:01.000Z",
+        completedAt: "2026-04-01T00:00:06.000Z",
+        assistantMessageId: MessageId.make("assistant-final"),
+      },
+      messages: [
+        {
+          id: MessageId.make("assistant-first"),
+          role: "assistant",
+          text: "I'll draft it.",
+          turnId,
+          streaming: false,
+          createdAt: "2026-04-01T00:00:01.000Z",
+          updatedAt: "2026-04-01T00:00:02.000Z",
+        },
+        {
+          id: MessageId.make("card"),
+          role: "assistant",
+          text: "**New Email**",
+          turnId,
+          card: {
+            kind: "email",
+            title: "New Email",
+            fields: [],
+            actions: [{ id: "send", label: "Send email" }],
+          },
+          streaming: false,
+          createdAt: "2026-04-01T00:00:03.000Z",
+          updatedAt: "2026-04-01T00:00:03.000Z",
+        },
+        {
+          id: MessageId.make("assistant-middle"),
+          role: "assistant",
+          text: "Checking the address.",
+          turnId,
+          streaming: false,
+          createdAt: "2026-04-01T00:00:04.000Z",
+          updatedAt: "2026-04-01T00:00:04.000Z",
+        },
+        {
+          id: MessageId.make("assistant-final"),
+          role: "assistant",
+          text: "The draft is ready.",
+          turnId,
+          streaming: false,
+          createdAt: "2026-04-01T00:00:05.000Z",
+          updatedAt: "2026-04-01T00:00:06.000Z",
+        },
+      ],
+    });
+
+    const rows = deriveThreadFeedPresentation(
+      buildThreadFeed(thread),
+      thread.latestTurn,
+      new Set(),
+    );
+
+    expect(rows.map((entry) => entry.id)).toEqual([
+      "assistant-first",
+      "card",
       "turn-fold:turn-1",
       "assistant-final",
     ]);
@@ -1548,6 +1640,48 @@ describe("delegation cards in the feed", () => {
   });
 });
 
+describe("work log row keys", () => {
+  const at = "2026-10-17T10:00:00.000Z";
+  const activity = (id: string, status: "success" | "neutral" = "success") => ({
+    id,
+    createdAt: at,
+    turnId: null,
+    summary: id,
+    detail: null,
+    canExpand: false,
+    getFullDetail: () => null,
+    getCopyText: () => id,
+    icon: "command" as const,
+    toolLike: true,
+    status,
+  });
+  const group = (...activities: ReturnType<typeof activity>[]) => ({
+    type: "activity-group" as const,
+    id: activities[0]!.id,
+    createdAt: at,
+    turnId: null,
+    activities,
+  });
+
+  it("keys a one-row log by the activity it shows, as split rows are keyed", () => {
+    // The group's first activity is a neutral tool row the log hides.
+    const single = deriveThreadFeedPresentation(
+      [group(activity("started", "neutral"), activity("read"))],
+      null,
+      new Set(),
+    );
+    expect(single.map((entry) => entry.id)).toEqual(["read"]);
+
+    const grown = deriveThreadFeedPresentation(
+      [group(activity("started", "neutral"), activity("read"), activity("edit"))],
+      null,
+      new Set(),
+      new Set(["started"]),
+    );
+    expect(grown.map((entry) => entry.id)).toEqual(["read", "edit", "work-toggle:started"]);
+  });
+});
+
 describe("deriveGroupSpeakerLabels", () => {
   const at = (second: number) => `2026-09-25T11:00:${String(second).padStart(2, "0")}.000Z`;
   const mira = BotId.make("bot-mira");
@@ -1594,6 +1728,21 @@ describe("deriveGroupSpeakerLabels", () => {
       "boss-1": mira,
       "ren-1": ren,
     });
+  });
+
+  it("compares labels by speaker so streaming keeps the previous map", () => {
+    const messages = [message("user-1", 1, "user"), message("mira-1", 2, "assistant", mira)];
+    const before = deriveGroupSpeakerLabels(feedOf(messages), { bossBotId: null });
+    const streamed = deriveGroupSpeakerLabels(
+      feedOf([messages[0]!, { ...messages[1]!, text: "mira-1 and more", streaming: true }]),
+      { bossBotId: null },
+    );
+    expect(groupSpeakerLabelsEqual(before, streamed)).toBe(true);
+    const renJoined = deriveGroupSpeakerLabels(
+      feedOf([...messages, message("ren-1", 3, "assistant", ren)]),
+      { bossBotId: null },
+    );
+    expect(groupSpeakerLabelsEqual(before, renJoined)).toBe(false);
   });
 
   it("labels nothing outside a group chat", () => {

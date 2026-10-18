@@ -25,19 +25,40 @@ export const DICTATION_RECORDING: RecordingOptions = {
 const PERMISSION_DENIED =
   "Microphone permission was denied. Allow it for Akeru Bot in your device settings.";
 
+/** Voice chat meters its recording to hear when the speaker stops. */
+const METERED_RECORDING: RecordingOptions = { ...DICTATION_RECORDING, isMeteringEnabled: true };
+
+/** Asks for the microphone, with the reason iOS shows from the app's usage description. */
+export async function requestExpoMicrophone(): Promise<void> {
+  const permission = await requestRecordingPermissionsAsync();
+  if (!permission.granted) throw new Error(PERMISSION_DENIED);
+}
+
+export interface ExpoRecordingCapture extends DictationCapture {
+  /** The latest average input level in dBFS, or undefined without metering. */
+  level(): number | undefined;
+}
+
 /**
  * Records one dictation to a temporary file, returns its bytes on stop, and always deletes the file.
  * Backgrounding the app or a recorder failure ends the capture through `onError`.
  */
-export const startExpoDictationCapture: DictationDependencies["capture"] = async ({
+export const startExpoDictationCapture: DictationDependencies["capture"] = (input) =>
+  startExpoRecording(input);
+
+/** The dictation recorder; `metering` also reports input levels while it records. */
+export async function startExpoRecording({
   signal,
   limits,
   onError,
-}) => {
+  metering = false,
+}: Parameters<DictationDependencies["capture"]>[0] & {
+  readonly metering?: boolean;
+}): Promise<ExpoRecordingCapture> {
+  const options = metering ? METERED_RECORDING : DICTATION_RECORDING;
   signal.throwIfAborted();
-  const permission = await requestRecordingPermissionsAsync();
+  await requestExpoMicrophone();
   signal.throwIfAborted();
-  if (!permission.granted) throw new Error(PERMISSION_DENIED);
   await setAudioModeAsync({ allowsRecording: true, playsInSilentMode: true });
   // Until dispose exists, a setup failure must hand the audio session back itself.
   const leaveRecordingMode = (cause: unknown, release?: () => void): never => {
@@ -48,7 +69,7 @@ export const startExpoDictationCapture: DictationDependencies["capture"] = async
 
   let recorder: InstanceType<typeof AudioModule.AudioRecorder>;
   try {
-    recorder = new AudioModule.AudioRecorder(DICTATION_RECORDING);
+    recorder = new AudioModule.AudioRecorder(options);
   } catch (cause) {
     return leaveRecordingMode(cause);
   }
@@ -100,7 +121,7 @@ export const startExpoDictationCapture: DictationDependencies["capture"] = async
   signal.addEventListener("abort", dispose, { once: true });
 
   try {
-    await recorder.prepareToRecordAsync(DICTATION_RECORDING);
+    await recorder.prepareToRecordAsync(options);
     signal.throwIfAborted();
     recorder.record();
     startedAt = Date.now();
@@ -109,7 +130,8 @@ export const startExpoDictationCapture: DictationDependencies["capture"] = async
     throw error;
   }
 
-  const capture: DictationCapture = {
+  const capture: ExpoRecordingCapture = {
+    level: () => (metering && !disposed ? recorder.getStatus().metering : undefined),
     async stop() {
       if (disposed) throw new Error("Dictation capture was released.");
       stopping = true;
@@ -125,4 +147,4 @@ export const startExpoDictationCapture: DictationDependencies["capture"] = async
     dispose,
   };
   return capture;
-};
+}

@@ -1,3 +1,4 @@
+import { XAI_TRANSCRIPTION_FAILURES } from "@akeru/contracts";
 import { Cause } from "effect";
 import { describe, expect, it, vi } from "vite-plus/test";
 
@@ -38,6 +39,28 @@ describe("dictationTranscriptionCapability", () => {
         providers: [{ provider: "openai", connected: true }],
       }),
     ).toEqual({ available: true, provider: "openai" });
+  });
+
+  it("treats Grok as available through the Grok login alone, and names both ways in", () => {
+    const voice = { enabled: true, transcriptionProvider: "xai" };
+    expect(
+      dictationTranscriptionCapability({
+        voice,
+        providers: [{ provider: "xai", connected: false, signedIn: true }],
+      }),
+    ).toEqual({ available: true, provider: "xai" });
+    expect(
+      dictationTranscriptionCapability({
+        voice,
+        providers: [{ provider: "xai", connected: true, signedIn: false }],
+      }),
+    ).toEqual({ available: true, provider: "xai" });
+    expect(
+      dictationTranscriptionCapability({
+        voice,
+        providers: [{ provider: "xai", connected: false, signedIn: false }],
+      }),
+    ).toEqual({ available: false, reason: DICTATION_TRANSCRIPTION_UNAVAILABLE.noGrok });
   });
 });
 
@@ -102,6 +125,24 @@ describe("createVoiceDictationTranscriber", () => {
     await expect(
       transcriber({ audio, signal: new AbortController().signal, identity }),
     ).rejects.toThrow(DICTATION_TRANSCRIPTION_UNAVAILABLE.disabled);
+  });
+
+  it("shows Grok's credit message instead of the generic quota wording", async () => {
+    const transcriber = createVoiceDictationTranscriber({
+      transcribe: async () => ({
+        _tag: "Failure" as const,
+        cause: Cause.fail({
+          _tag: "VoiceCallError",
+          reason: "provider-quota",
+          message: XAI_TRANSCRIPTION_FAILURES.credits,
+        }),
+      }),
+      cancel: async () => undefined,
+      nextOperationId: () => "op-grok",
+    });
+    await expect(
+      transcriber({ audio, signal: new AbortController().signal, identity }),
+    ).rejects.toThrow(XAI_TRANSCRIPTION_FAILURES.credits);
   });
 
   it.each([

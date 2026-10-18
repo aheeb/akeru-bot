@@ -214,6 +214,8 @@ describe("ProviderCommandReactor", () => {
     readonly titleRegenerationCompletionDispatchFailures?: number;
     readonly titleRegenerationBeforeStart?: "one" | "two";
     readonly turnStartBeforeReactor?: boolean;
+    /** The user's timezone on the turn start dispatched before the reactor. */
+    readonly turnStartTimezone?: string;
     readonly runningTurnBeforeReactor?: boolean;
     readonly resumeBeforeReactor?: boolean;
     readonly delegatedChild?: boolean;
@@ -222,6 +224,8 @@ describe("ProviderCommandReactor", () => {
     readonly titleUpdatesBeforeStartupCommit?: number;
     readonly failStartupReplay?: boolean;
     readonly pendingRequestBeforeReactor?: "approval" | "user-input";
+    /** Turn of the pending request; defaults to the running turn. */
+    readonly pendingRequestTurnId?: string;
     readonly interruptTurnEffect?: (
       input?: unknown,
     ) => Effect.Effect<void, ProviderAdapterRequestError>;
@@ -234,7 +238,7 @@ describe("ProviderCommandReactor", () => {
       session: ProviderSession,
     ) => Effect.Effect<ProviderSession, ProviderAdapterRequestError>;
     readonly sendTurnEffect?: () => Effect.Effect<
-      { readonly threadId: ThreadId; readonly turnId: TurnId },
+      { readonly threadId: ThreadId; readonly turnId: TurnId; readonly steered?: true },
       ProviderAdapterRequestError
     >;
     readonly botEngine?: { readonly provider: string; readonly model: string } | null;
@@ -808,6 +812,7 @@ describe("ProviderCommandReactor", () => {
             },
             interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
             runtimeMode: "approval-required",
+            ...(input.turnStartTimezone ? { timezone: input.turnStartTimezone } : {}),
             createdAt: now,
           });
         }
@@ -860,7 +865,7 @@ describe("ProviderCommandReactor", () => {
                           },
                         ],
                       },
-                turnId: asTurnId("turn-before-reactor"),
+                turnId: asTurnId(input.pendingRequestTurnId ?? "turn-before-reactor"),
                 createdAt: now,
               },
               createdAt: now,
@@ -939,6 +944,7 @@ describe("ProviderCommandReactor", () => {
     return {
       engine,
       readModel: () => Effect.runPromise(snapshotQuery.getSnapshot()),
+      shellSnapshot: () => Effect.runPromise(snapshotQuery.getShellSnapshot()),
       resolveEngine,
       failDelegation,
       startSession,
@@ -1278,7 +1284,7 @@ describe("ProviderCommandReactor", () => {
   });
 
   it.each(["approval", "user-input"] as const)(
-    "expires a stale pending %s before automatic restart recovery",
+    "ends a turn waiting on a %s at restart once instead of resuming it",
     async (requestKind) => {
       const harness = await createHarness({
         runningTurnBeforeReactor: true,
@@ -1287,22 +1293,106 @@ describe("ProviderCommandReactor", () => {
 
       await harness.drain();
 
+      const expiredText = "This request expired when Akeru restarted. Ask again.";
+      const requestId = `${requestKind}-before-restart`;
       const readModel = await harness.readModel();
       const thread = readModel.threads.find((entry) => entry.id === ThreadId.make("thread-1"));
       expect(thread?.activities).toContainEqual(
         expect.objectContaining({
           kind: requestKind === "approval" ? "approval.resolved" : "user-input.resolved",
           payload: expect.objectContaining({
-            requestId: `${requestKind}-before-restart`,
+            requestId,
             outcome: "interrupted",
+            detail: expiredText,
           }),
         }),
       );
-      expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({
-        input: expect.stringContaining("server restarted"),
+      expect(thread?.messages.filter((message) => message.text === expiredText)).toEqual([
+        expect.objectContaining({ role: "assistant", streaming: false }),
+      ]);
+      expect(thread?.session).toMatchObject({ status: "interrupted", activeTurnId: null });
+      expect(thread?.latestTurn?.state).toBe("interrupted");
+      expect(harness.startSession).not.toHaveBeenCalled();
+      expect(harness.sendTurn).not.toHaveBeenCalled();
+
+      // The expiry, the reply, and the turn's end commit as one command, so a
+      // crash cannot close the request yet leave the turn to auto-resume.
+      const events = Array.from(
+        await harness.runEffect(
+          Stream.runCollect(
+            harness.engine.readThreadEvents({
+              threadId: ThreadId.make("thread-1"),
+              fromSequenceExclusive: 0,
+              toSequenceInclusive: Number.MAX_SAFE_INTEGER,
+              limit: 1_000,
+            }),
+          ),
+        ),
+      );
+      const expiry = events.filter((event) =>
+        String(event.commandId).startsWith("server:restart-requests-expire"),
+      );
+      expect(expiry.map((event) => event.type)).toEqual([
+        "thread.activity-appended",
+        "thread.message-sent",
+        "thread.message-sent",
+        "thread.session-set",
+      ]);
+      expect(new Set(expiry.map((event) => event.commandId)).size).toBe(1);
+
+      const shell = await harness.shellSnapshot();
+      expect(shell.threads.find((entry) => entry.id === ThreadId.make("thread-1"))).toMatchObject({
+        hasPendingApprovals: false,
+        hasPendingUserInput: false,
       });
+
+      // Another restart finds nothing left to expire and leaves the chat as it was.
+      const secondScope = await Effect.runPromise(Scope.make("sequential"));
+      try {
+        const second = await harness.startReactor(secondScope);
+        await Effect.runPromise(second.drain);
+      } finally {
+        await Effect.runPromise(Scope.close(secondScope, Exit.void));
+      }
+      const afterSecondRestart = (await harness.readModel()).threads.find(
+        (entry) => entry.id === ThreadId.make("thread-1"),
+      );
+      expect(
+        afterSecondRestart?.messages.filter((message) => message.text === expiredText),
+      ).toHaveLength(1);
+      expect(
+        afterSecondRestart?.activities.filter(
+          (activity) =>
+            (activity.kind === "approval.resolved" || activity.kind === "user-input.resolved") &&
+            (activity.payload as { requestId?: unknown }).requestId === requestId,
+        ),
+      ).toHaveLength(1);
+      expect(harness.sendTurn).not.toHaveBeenCalled();
     },
   );
+
+  it("still continues a running turn when only an earlier turn left a request open", async () => {
+    const harness = await createHarness({
+      runningTurnBeforeReactor: true,
+      pendingRequestBeforeReactor: "approval",
+      pendingRequestTurnId: "turn-earlier",
+    });
+
+    await harness.drain();
+
+    const readModel = await harness.readModel();
+    const thread = readModel.threads.find((entry) => entry.id === ThreadId.make("thread-1"));
+    expect(thread?.activities).toContainEqual(
+      expect.objectContaining({
+        kind: "approval.resolved",
+        payload: expect.objectContaining({ requestId: "approval-before-restart" }),
+      }),
+    );
+    expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+    expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({
+      input: expect.stringContaining("server restarted"),
+    });
+  });
 
   it("resumes an errored turn without adding or replaying a user message", async () => {
     const harness = await createHarness();
@@ -1605,6 +1695,44 @@ describe("ProviderCommandReactor", () => {
       expect(usage.consumedTokens).toBe(0);
       expect(usage.reservedTokens).toBe(0);
       expect(usage.entries[0]?.state).toBe("released");
+    }),
+  );
+
+  effectIt.effect("releases the usage reservation of a message steered into a running turn", () =>
+    Effect.gen(function* () {
+      const harness = yield* Effect.promise(() =>
+        createHarness({
+          botEngine: { provider: "codex", model: "gpt-5-codex" },
+          botUsageCap: { unit: "tokens", limit: 1_000 },
+          sendTurnEffect: () =>
+            Effect.succeed({
+              threadId: ThreadId.make("thread-1"),
+              turnId: TurnId.make("turn-running"),
+              steered: true as const,
+            }),
+        }),
+      );
+
+      yield* harness.engine.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make("cmd-turn-start-steered"),
+        threadId: ThreadId.make("thread-1"),
+        message: {
+          messageId: asMessageId("user-message-steered"),
+          role: "user",
+          text: "one more thing",
+          attachments: [],
+        },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt: "2026-01-01T00:00:00.000Z",
+      });
+      yield* Effect.promise(() => harness.drain());
+
+      const usage = yield* Effect.promise(() => harness.summarizeBotUsage());
+      expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+      expect(usage.reservedTokens).toBe(0);
+      expect(usage.entries[0]).toMatchObject({ state: "released", turnId: null });
     }),
   );
 
@@ -4143,7 +4271,7 @@ describe("ProviderCommandReactor", () => {
     const harness = await createHarness();
     const now = "2026-01-01T00:00:00.000Z";
 
-    await Effect.runPromise(
+    await harness.runEffect(
       harness.engine.dispatch({
         type: "thread.session.set",
         commandId: CommandId.make("cmd-session-set-stopped-provider-switch"),
@@ -4162,7 +4290,7 @@ describe("ProviderCommandReactor", () => {
       }),
     );
 
-    await Effect.runPromise(
+    await harness.runEffect(
       harness.engine.dispatch({
         type: "thread.turn.start",
         commandId: CommandId.make("cmd-turn-start-stopped-provider-switch"),
@@ -4203,7 +4331,7 @@ describe("ProviderCommandReactor", () => {
     const harness = await createHarness();
     const now = "2026-01-01T00:00:00.000Z";
 
-    await Effect.runPromise(
+    await harness.runEffect(
       harness.engine.dispatch({
         type: "thread.session.set",
         commandId: CommandId.make("cmd-session-set"),
@@ -4221,7 +4349,7 @@ describe("ProviderCommandReactor", () => {
       }),
     );
 
-    await Effect.runPromise(
+    await harness.runEffect(
       harness.engine.dispatch({
         type: "thread.turn.interrupt",
         commandId: CommandId.make("cmd-turn-interrupt"),
@@ -4234,7 +4362,48 @@ describe("ProviderCommandReactor", () => {
     await waitFor(() => harness.interruptTurn.mock.calls.length === 1);
     expect(harness.interruptTurn.mock.calls[0]?.[0]).toEqual({
       threadId: "thread-1",
+      turnId: "turn-1",
+      runUnreadMessages: true,
     });
+  });
+
+  it("ignores a stop sent for a turn that already ended", async () => {
+    const harness = await createHarness();
+    const now = "2026-01-01T00:00:00.000Z";
+
+    await harness.runEffect(
+      harness.engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("cmd-session-set-newer-turn"),
+        threadId: ThreadId.make("thread-1"),
+        session: {
+          threadId: ThreadId.make("thread-1"),
+          status: "running",
+          providerName: "codex",
+          runtimeMode: "approval-required",
+          activeTurnId: asTurnId("turn-newer"),
+          lastError: null,
+          updatedAt: now,
+        },
+        createdAt: now,
+      }),
+    );
+    await harness.runEffect(
+      harness.engine.dispatch({
+        type: "thread.turn.interrupt",
+        commandId: CommandId.make("cmd-stale-turn-interrupt"),
+        threadId: ThreadId.make("thread-1"),
+        turnId: asTurnId("turn-older"),
+        createdAt: now,
+      }),
+    );
+    await harness.drain();
+
+    expect(harness.interruptTurn).not.toHaveBeenCalled();
+    const thread = (await harness.readModel()).threads.find(
+      (entry) => entry.id === ThreadId.make("thread-1"),
+    );
+    expect(thread?.session).toMatchObject({ status: "running", activeTurnId: "turn-newer" });
   });
 
   effectIt.effect("hands delegated results back when the parent turn fails to start", () =>
@@ -6211,6 +6380,72 @@ describe("ProviderCommandReactor", () => {
     expect(thread?.session?.threadId).toBe("thread-1");
     expect(thread?.session?.providerInstanceId).toBe(ProviderInstanceId.make("codex_work"));
     expect(thread?.session?.activeTurnId).toBeNull();
+  });
+
+  it("stops the provider session of a chat that was archived first", async () => {
+    const harness = await createHarness();
+    const now = "2026-01-01T00:00:00.000Z";
+
+    await harness.runEffect(
+      harness.engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("cmd-session-set-before-archive"),
+        threadId: ThreadId.make("thread-1"),
+        session: {
+          threadId: ThreadId.make("thread-1"),
+          status: "running",
+          providerName: "codex",
+          runtimeMode: "approval-required",
+          activeTurnId: asTurnId("turn-hidden"),
+          lastError: null,
+          updatedAt: now,
+        },
+        createdAt: now,
+      }),
+    );
+    // The same order the archive request uses: archive, then stop.
+    await harness.runEffect(
+      harness.engine.dispatch({
+        type: "thread.archive",
+        commandId: CommandId.make("cmd-archive-running"),
+        threadId: ThreadId.make("thread-1"),
+      }),
+    );
+    await harness.runEffect(
+      harness.engine.dispatch({
+        type: "thread.session.stop",
+        commandId: CommandId.make("cmd-session-stop-after-archive"),
+        threadId: ThreadId.make("thread-1"),
+        createdAt: now,
+      }),
+    );
+    await harness.drain();
+
+    expect(harness.stopSession).toHaveBeenCalledTimes(1);
+    const archived = (await harness.readModel()).threads.find(
+      (entry) => entry.id === ThreadId.make("thread-1"),
+    );
+    expect(archived?.archivedAt).not.toBeNull();
+    expect(archived?.session).toMatchObject({
+      status: "stopped",
+      activeTurnId: null,
+    });
+  });
+
+  it("resumes a turn after restart in the timezone of its turn start", async () => {
+    const harness = await createHarness({
+      turnStartBeforeReactor: true,
+      turnStartTimezone: "Europe/Zurich",
+      resumeBeforeReactor: true,
+    });
+
+    await harness.drain();
+
+    expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+    expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({
+      threadId: "thread-1",
+      timezone: "Europe/Zurich",
+    });
   });
 
   it("routes two bots on the same provider instance to their own saved models", async () => {

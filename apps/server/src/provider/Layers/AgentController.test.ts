@@ -42,6 +42,7 @@ import {
   type OrchestrationReadModel,
   type ProviderRuntimeEvent,
   type ProviderSession,
+  type RuntimeMode,
   type ServerSettings,
 } from "@akeru/contracts";
 import type { AkeruUsageEntry } from "@akeru/contracts";
@@ -585,6 +586,22 @@ function makeMastraHarness() {
       rejectSends.push(reject);
     });
   });
+  // The model run Session.sendSignal checks before delivering onto it.
+  const run = { runId: null as string | null, running: false, abortRequested: false };
+  let signalCount = 0;
+  let nextSignalAction: "deliver" | "discard" | Error = "deliver";
+  const sendSignal = vi.fn((_input: unknown, _options?: unknown) => {
+    signalCount += 1;
+    const action = nextSignalAction;
+    return {
+      id: `signal-${signalCount}`,
+      type: "user" as const,
+      accepted:
+        action instanceof Error
+          ? Promise.reject(action)
+          : Promise.resolve({ accepted: true as const, action }),
+    };
+  });
   const session = {
     state: {
       get: () => state,
@@ -592,6 +609,13 @@ function makeMastraHarness() {
         state = next;
       }),
     },
+    run: {
+      getRunId: () => run.runId,
+      isRunning: () => run.running,
+      isAbortRequested: () => run.abortRequested,
+    },
+    stream: { activeRunId: () => (run.running ? run.runId : null) },
+    sendSignal,
     mode: {
       get: () => modeId,
       switch: vi.fn(async ({ modeId: next }: { readonly modeId: string }) => {
@@ -614,7 +638,11 @@ function makeMastraHarness() {
       return () => listeners.delete(listener);
     }),
     sendMessage,
-    abort: vi.fn(),
+    abort: vi.fn(() => {
+      if (run.runId === null) return;
+      run.running = false;
+      run.abortRequested = true;
+    }),
     respondToToolApproval: vi.fn(),
     respondToToolSuspension: vi.fn(async () => undefined),
   } as unknown as Session<Record<string, unknown>>;
@@ -652,6 +680,25 @@ function makeMastraHarness() {
     finishSend: () => resolveSend?.(),
     rejectSend: (index: number, cause: unknown) => rejectSends[index]?.(cause),
     failSend: (cause: unknown) => rejectSends.at(-1)?.(cause),
+    sendSignal,
+    /** How Mastra settles the next sendSignal: onto the run, discarded, or rejected. */
+    setNextSignalAction: (action: "deliver" | "discard" | Error) => {
+      nextSignalAction = action;
+    },
+    /** Starts a model run the way a Mastra thread stream does. */
+    startRun: (runId = "run-1") => {
+      run.runId = runId;
+      run.running = true;
+      run.abortRequested = false;
+      emit({ type: "agent_start" });
+    },
+    /** Ends the model run; Mastra resets run state after agent_end. */
+    endRun: (reason: "complete" | "aborted" | "error" = "complete") => {
+      emit({ type: "agent_end", reason });
+      run.runId = null;
+      run.running = false;
+      run.abortRequested = false;
+    },
   };
 }
 
@@ -2311,6 +2358,92 @@ describe("AgentControllerLive", () => {
     }).pipe(Effect.provide(NodeServices.layer));
   });
 
+  it.effect("denies group memory once the bot leaves the group mid-session", () => {
+    const bridge = makeBridge();
+    const mastra = makeMastraHarness();
+    const memoryDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "akeru-group-revoked-"));
+    const botMemoryStore = new BotMemoryStore(memoryDir);
+    const botId = BotId.make("bot-group-revoked");
+    const groupId = GroupId.make("group-revoked");
+    let memberBotIds: ReadonlyArray<BotId> = [botId];
+    const access = {
+      tenantId: AkeruMemoryTenantId.make("local"),
+      userId: AkeruMemoryUserId.make("owner"),
+      threadId: codexThreadId,
+      projectId: ProjectId.make("project-group-revoked"),
+      workspaceRoot: "/workspace/group-revoked",
+      botId,
+      groupId,
+      respondingBotId: botId,
+      groupMemberBotIds: [botId],
+    } as const;
+    const writeGroupNote = (toolCallId: string) => ({
+      threadId: String(codexThreadId),
+      toolId: "memory" as const,
+      toolCallId,
+      input: {
+        target: "group",
+        operations: [{ action: "add", content: `Note from ${toolCallId}.` }],
+      },
+      approvalMode: "require-grant" as const,
+    });
+
+    return provideController(
+      Effect.gen(function* () {
+        const controller = yield* AgentController;
+        yield* resolveCodex(controller);
+        yield* controller.startSession(codexThreadId, {
+          threadId: codexThreadId,
+          provider: ProviderDriverKind.make("codex"),
+          providerInstanceId: codexInstanceId,
+          modelSelection: codexSelection,
+          runtimeMode: "full-access",
+          memoryAccess: access,
+        });
+        const runtime = mastra.harnessOptions[0]?.toolRuntime;
+        assert.isDefined(runtime);
+
+        yield* Effect.promise(() => runtime.execute(writeGroupNote("while-member")));
+        memberBotIds = [];
+        const denied = yield* Effect.promise(() =>
+          runtime.execute(writeGroupNote("after-removal")).then(
+            () => undefined,
+            (cause: unknown) => cause,
+          ),
+        );
+        expect(String(denied)).toContain("no longer a member of this group");
+        const document = yield* Effect.promise(() => botMemoryStore.readDocument(access, "group"));
+        expect(document.content).toContain("Note from while-member.");
+        expect(document.content).not.toContain("Note from after-removal.");
+      }),
+      bridge.service,
+      mastra.factory,
+      undefined,
+      undefined,
+      undefined,
+      { botMemoryStore },
+    ).pipe(
+      Effect.provideService(
+        ProjectionSnapshotQuery.ProjectionSnapshotQuery,
+        ProjectionSnapshotQuery.ProjectionSnapshotQuery.of({
+          getThreadRuntimeContext: () => Effect.succeed(Option.none()),
+          getBotById: () => Effect.succeed(Option.none()),
+          getGroupById: () =>
+            Effect.sync(() =>
+              Option.some({
+                id: groupId,
+                members: memberBotIds.map((memberBotId) => ({ kind: "bot", botId: memberBotId })),
+              }),
+            ),
+          listThreadDelegations: () => Effect.succeed([]),
+        } as unknown as ProjectionSnapshotQuery.ProjectionSnapshotQuery["Service"]),
+      ),
+      Effect.ensuring(
+        Effect.sync(() => NodeFS.rmSync(memoryDir, { recursive: true, force: true })),
+      ),
+    );
+  });
+
   it.effect("keeps group memory tools bound to the admitted responding bot", () => {
     const bridge = makeBridge();
     const mastra = makeMastraHarness();
@@ -3815,6 +3948,337 @@ describe("AgentControllerLive", () => {
     );
   });
 
+  describe("steering a running Mastra turn", () => {
+    const signalEcho = (id: string) =>
+      ({
+        type: "message_end",
+        message: {
+          id,
+          role: "signal",
+          createdAt: new Date("2026-01-01T00:00:00.000Z"),
+          content: { format: 2, parts: [] },
+        },
+      }) as unknown as AgentControllerEvent;
+
+    // Starts a Codex session that records every runtime event it publishes.
+    const startRecordedSession = Effect.gen(function* () {
+      const controller = yield* AgentController;
+      yield* resolveCodex(controller);
+      yield* controller.startSession(codexThreadId, {
+        threadId: codexThreadId,
+        provider: ProviderDriverKind.make("codex"),
+        providerInstanceId: codexInstanceId,
+        modelSelection: codexSelection,
+        runtimeMode: "full-access",
+      });
+      const events: ProviderRuntimeEvent[] = [];
+      yield* controller.streamEvents.pipe(
+        Stream.runForEach((event) => Effect.sync(() => events.push(event))),
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* Effect.yieldNow;
+      const ofType = (type: ProviderRuntimeEvent["type"]) =>
+        events.filter((event) => event.type === type);
+      return { controller, events, ofType };
+    });
+
+    it.effect("delivers a mid-run message into the running turn", () => {
+      const mastra = makeMastraHarness();
+      return provideController(
+        Effect.gen(function* () {
+          const { controller, ofType } = yield* startRecordedSession;
+          const first = yield* controller.sendTurn({
+            threadId: codexThreadId,
+            input: "Plan a trip.",
+          });
+          mastra.startRun();
+
+          const steered = yield* controller.sendTurn({
+            threadId: codexThreadId,
+            input: "Make it two days.",
+          });
+
+          assert.strictEqual(steered.turnId, first.turnId);
+          assert.strictEqual(steered.steered, true);
+          expect(mastra.sendSignal).toHaveBeenCalledWith(
+            { content: "Make it two days.", ifIdle: { attributes: {}, behavior: "discard" } },
+            { requireDelivery: true },
+          );
+          expect(mastra.sendMessage).toHaveBeenCalledTimes(1);
+          yield* Effect.yieldNow;
+          // The running turn is announced again so orchestration adopts the
+          // message's pending turn start into it.
+          assert.deepStrictEqual(
+            ofType("session.state.changed").map((event) => [
+              event.turnId,
+              event.type === "session.state.changed" ? event.payload.state : undefined,
+            ]),
+            [
+              [first.turnId, "running"],
+              [first.turnId, "running"],
+            ],
+          );
+
+          mastra.emit(signalEcho("signal-1"));
+          mastra.endRun("complete");
+          yield* Effect.yieldNow;
+          assert.deepStrictEqual(
+            ofType("turn.started").map((event) => event.turnId),
+            [first.turnId],
+          );
+          assert.deepStrictEqual(
+            ofType("turn.completed").map((event) => [event.turnId, event.payload]),
+            [[first.turnId, { state: "completed" }]],
+          );
+          expect(mastra.sendMessage).toHaveBeenCalledTimes(1);
+        }),
+        makeBridge().service,
+        mastra.factory,
+      );
+    });
+
+    it.effect("keeps system wakes, routine runs, and turns waiting on the user queued", () => {
+      const mastra = makeMastraHarness();
+      return provideController(
+        Effect.gen(function* () {
+          const { controller } = yield* startRecordedSession;
+          const first = yield* controller.sendTurn({ threadId: codexThreadId, input: "Start." });
+          mastra.startRun();
+          const wake = yield* controller.sendTurn({
+            threadId: codexThreadId,
+            input: "Delegated work finished.",
+            hiddenWake: true,
+          });
+          assert.notStrictEqual(wake.turnId, first.turnId);
+          assert.isUndefined(wake.steered);
+
+          // A routine run's reply decides whether it stays silent, so it gets its own turn.
+          const routine = yield* controller.sendTurn({
+            threadId: codexThreadId,
+            input: "Run the routine.",
+            routineRun: true,
+          });
+          assert.isUndefined(routine.steered);
+
+          const delegated = yield* controller.sendTurn({
+            threadId: codexThreadId,
+            input: "Use the results.",
+            delegationResults: "<results />",
+          });
+          assert.isUndefined(delegated.steered);
+          expect(mastra.sendSignal).not.toHaveBeenCalled();
+        }),
+        makeBridge().service,
+        mastra.factory,
+      );
+    });
+
+    it.effect("does not steer while the turn waits on an approval", () => {
+      const mastra = makeMastraHarness();
+      return provideController(
+        Effect.gen(function* () {
+          const { controller } = yield* startRecordedSession;
+          const first = yield* controller.sendTurn({ threadId: codexThreadId, input: "Start." });
+          mastra.startRun();
+          mastra.emit({
+            type: "tool_approval_required",
+            toolCallId: "restart-tool-1",
+            toolName: "RestartMcpServers",
+            args: {},
+          } as AgentControllerEvent);
+          yield* Effect.yieldNow;
+
+          const next = yield* controller.sendTurn({ threadId: codexThreadId, input: "Hurry." });
+          assert.notStrictEqual(next.turnId, first.turnId);
+          expect(mastra.sendSignal).not.toHaveBeenCalled();
+          expect(mastra.session.respondToToolApproval).not.toHaveBeenCalled();
+        }),
+        makeBridge().service,
+        mastra.factory,
+      );
+    });
+
+    for (const [label, action] of [
+      ["discards", "discard"],
+      ["rejects", new Error("routing failed")],
+    ] as const) {
+      it.effect(`queues the message as its own turn when Mastra ${label} it`, () => {
+        const mastra = makeMastraHarness();
+        return provideController(
+          Effect.gen(function* () {
+            const { controller, ofType } = yield* startRecordedSession;
+            const first = yield* controller.sendTurn({ threadId: codexThreadId, input: "Start." });
+            mastra.startRun();
+            mastra.setNextSignalAction(action);
+
+            const queued = yield* controller.sendTurn({
+              threadId: codexThreadId,
+              input: "Then this.",
+            });
+            assert.notStrictEqual(queued.turnId, first.turnId);
+            assert.isUndefined(queued.steered);
+
+            mastra.endRun("complete");
+            yield* Effect.promise(() => mastra.waitForSendMessageCount(2));
+            yield* Effect.yieldNow;
+            expect(mastra.sendMessage).toHaveBeenNthCalledWith(2, { content: "Then this." });
+            assert.deepStrictEqual(
+              ofType("turn.started").map((event) => event.turnId),
+              [first.turnId, queued.turnId],
+            );
+          }),
+          makeBridge().service,
+          mastra.factory,
+        );
+      });
+    }
+
+    it.effect("continues the turn into Mastra's follow-up run for a late steer", () => {
+      const mastra = makeMastraHarness();
+      return provideController(
+        Effect.gen(function* () {
+          const { controller, ofType } = yield* startRecordedSession;
+          const first = yield* controller.sendTurn({ threadId: codexThreadId, input: "Start." });
+          mastra.startRun("run-1");
+          yield* controller.sendTurn({ threadId: codexThreadId, input: "One more thing." });
+
+          // The message missed the run's last step: Mastra ends the run, then
+          // answers it in a follow-up run on the same thread.
+          mastra.endRun("complete");
+          mastra.finishSend();
+          yield* Effect.yieldNow;
+          yield* Effect.yieldNow;
+          assert.deepStrictEqual(ofType("turn.completed"), []);
+
+          mastra.startRun("run-2");
+          mastra.emit(signalEcho("signal-1"));
+          mastra.endRun("complete");
+          yield* Effect.yieldNow;
+          assert.deepStrictEqual(
+            ofType("turn.completed").map((event) => event.turnId),
+            [first.turnId],
+          );
+          expect(mastra.sendMessage).toHaveBeenCalledTimes(1);
+        }),
+        makeBridge().service,
+        mastra.factory,
+      );
+    });
+
+    it.effect("runs queued user messages after Stop and drops queued wakes", () => {
+      const mastra = makeMastraHarness();
+      return provideController(
+        Effect.gen(function* () {
+          const { controller, ofType } = yield* startRecordedSession;
+          const first = yield* controller.sendTurn({ threadId: codexThreadId, input: "Start." });
+          // Admission has not reached the model yet, so these queue.
+          const queued = yield* controller.sendTurn({
+            threadId: codexThreadId,
+            input: "Queued question.",
+          });
+          yield* controller.sendTurn({
+            threadId: codexThreadId,
+            input: "A worker finished.",
+            hiddenWake: true,
+          });
+
+          yield* controller.interruptTurn({
+            threadId: codexThreadId,
+            turnId: first.turnId,
+            runUnreadMessages: true,
+          });
+          yield* Effect.promise(() => mastra.waitForSendMessageCount(2));
+          yield* Effect.yieldNow;
+          expect(mastra.sendMessage).toHaveBeenNthCalledWith(2, { content: "Queued question." });
+          assert.deepStrictEqual(
+            ofType("turn.completed").map((event) => [
+              event.turnId,
+              event.type === "turn.completed" ? event.payload.state : undefined,
+            ]),
+            [[first.turnId, "interrupted"]],
+          );
+
+          mastra.finishSend();
+          yield* Effect.yieldNow;
+          yield* Effect.yieldNow;
+          assert.deepStrictEqual(
+            ofType("turn.started").map((event) => event.turnId),
+            [first.turnId, queued.turnId],
+          );
+          expect(mastra.sendMessage).toHaveBeenCalledTimes(2);
+        }),
+        makeBridge().service,
+        mastra.factory,
+      );
+    });
+
+    it.effect("drops queued messages when an interrupt is not the user's Stop", () => {
+      const mastra = makeMastraHarness();
+      return provideController(
+        Effect.gen(function* () {
+          const { controller, ofType } = yield* startRecordedSession;
+          const first = yield* controller.sendTurn({ threadId: codexThreadId, input: "Start." });
+          yield* controller.sendTurn({ threadId: codexThreadId, input: "Queued question." });
+
+          yield* controller.interruptTurn({ threadId: codexThreadId, turnId: first.turnId });
+          yield* Effect.yieldNow;
+          yield* Effect.yieldNow;
+          expect(mastra.sendMessage).toHaveBeenCalledTimes(1);
+          assert.deepStrictEqual(
+            ofType("turn.started").map((event) => event.turnId),
+            [first.turnId],
+          );
+        }),
+        makeBridge().service,
+        mastra.factory,
+      );
+    });
+
+    it.effect("runs an unread steer after Stop once the stopped run ends", () => {
+      const mastra = makeMastraHarness();
+      return provideController(
+        Effect.gen(function* () {
+          const { controller, ofType } = yield* startRecordedSession;
+          const first = yield* controller.sendTurn({ threadId: codexThreadId, input: "Start." });
+          mastra.startRun();
+          yield* controller.sendTurn({
+            threadId: codexThreadId,
+            input: "Actually, stop and do this.",
+          });
+
+          yield* controller.interruptTurn({
+            threadId: codexThreadId,
+            turnId: first.turnId,
+            runUnreadMessages: true,
+          });
+          yield* Effect.yieldNow;
+          yield* Effect.yieldNow;
+          // The stopped run has not ended yet; starting now would take its
+          // agent_end as the new turn's ending.
+          expect(mastra.sendMessage).toHaveBeenCalledTimes(1);
+
+          mastra.endRun("aborted");
+          yield* Effect.promise(() => mastra.waitForSendMessageCount(2));
+          expect(mastra.sendMessage).toHaveBeenNthCalledWith(2, {
+            content: "Actually, stop and do this.",
+          });
+          const started = ofType("turn.started").map((event) => event.turnId);
+          assert.strictEqual(started.length, 2);
+          assert.notStrictEqual(started[1], first.turnId);
+          assert.deepStrictEqual(
+            ofType("turn.completed").map((event) => [
+              event.turnId,
+              event.type === "turn.completed" ? event.payload.state : undefined,
+            ]),
+            [[first.turnId, "interrupted"]],
+          );
+        }),
+        makeBridge().service,
+        mastra.factory,
+      );
+    });
+  });
+
   it.effect("rejects a queued Mastra turn when its provider is disabled", () => {
     const bridge = makeBridge();
     const mastra = makeMastraHarness();
@@ -4046,11 +4510,14 @@ describe("AgentControllerLive", () => {
       yield* resolveCodex(controller);
       yield* controller.startSession(codexThreadId, sessionInput);
       holdNextGetSettings = true;
-      yield* controller.sendTurn({ threadId: codexThreadId, input: "Interrupt me." });
+      const interrupted = yield* controller.sendTurn({
+        threadId: codexThreadId,
+        input: "Interrupt me.",
+      });
       yield* Deferred.await(reached);
 
       // Collect turn.started events for the rest of the test so we can prove
-      // the cancelled admission never begins a turn.
+      // the cancelled admission begins no turn after its stop.
       const startedEvents: TurnId[] = [];
       const startedFiber = yield* controller.streamEvents.pipe(
         Stream.filter((event) => event.type === "turn.started"),
@@ -4061,8 +4528,22 @@ describe("AgentControllerLive", () => {
         ),
         Effect.forkChild({ startImmediately: true }),
       );
+      // The stopped admission still ends, so the chat leaves "starting" and a
+      // restart does not replay the request.
+      const interruptedEnd = yield* controller.streamEvents.pipe(
+        Stream.filter(
+          (event) => event.type === "turn.completed" && event.turnId === interrupted.turnId,
+        ),
+        Stream.runHead,
+        Effect.forkChild({ startImmediately: true }),
+      );
       yield* Effect.yieldNow;
       yield* controller.interruptTurn({ threadId: codexThreadId });
+      const ended = yield* Fiber.join(interruptedEnd);
+      assert.equal(ended._tag, "Some");
+      if (ended._tag === "Some" && ended.value.type === "turn.completed") {
+        assert.equal(ended.value.payload.state, "interrupted");
+      }
       const next = yield* controller.sendTurn({
         threadId: codexThreadId,
         input: "Replacement turn.",
@@ -4085,7 +4566,7 @@ describe("AgentControllerLive", () => {
       );
       yield* Effect.yieldNow;
       yield* Fiber.interrupt(startedFiber);
-      assert.deepEqual(startedEvents, [next.turnId] as TurnId[]);
+      assert.deepEqual(startedEvents, [interrupted.turnId, next.turnId] as TurnId[]);
     }).pipe(
       Effect.provide(
         makeLayer(
@@ -4846,10 +5327,11 @@ describe("AgentControllerLive", () => {
       schedule: { kind: "daily", time: "09:00" },
     } as const;
 
-    // Opens a routine review on a running Codex turn and returns the pending tool call.
-    const openRoutineReview = (
-      mastra: ReturnType<typeof makeMastraHarness>,
+    // Starts a running Codex turn in a chat with the given runtime mode.
+    const startRoutineTurn = (
       events: Array<ProviderRuntimeEvent>,
+      runtimeMode: RuntimeMode,
+      onOpened?: (requestId: string) => void,
     ) =>
       Effect.gen(function* () {
         const controller = yield* AgentController;
@@ -4859,20 +5341,14 @@ describe("AgentControllerLive", () => {
           provider: ProviderDriverKind.make("codex"),
           providerInstanceId: codexInstanceId,
           modelSelection: codexSelection,
-          runtimeMode: "full-access",
+          runtimeMode,
         });
-        const opened = yield* Deferred.make<string>();
-        const nextOpened = yield* Deferred.make<string>();
-        let openedCount = 0;
         yield* controller.streamEvents.pipe(
           Stream.runForEach((event) =>
             Effect.sync(() => {
               events.push(event);
               if (event.type === "request.opened" && event.requestId) {
-                Deferred.doneUnsafe(
-                  openedCount++ === 0 ? opened : nextOpened,
-                  Exit.succeed(String(event.requestId)),
-                );
+                onOpened?.(String(event.requestId));
               }
             }),
           ),
@@ -4883,6 +5359,21 @@ describe("AgentControllerLive", () => {
           threadId: codexThreadId,
           input: "Make a routine.",
           timezone: "UTC",
+        });
+        return controller;
+      });
+
+    // Opens a routine review on a running "Ask me first" turn and returns the pending tool call.
+    const openRoutineReview = (
+      mastra: ReturnType<typeof makeMastraHarness>,
+      events: Array<ProviderRuntimeEvent>,
+    ) =>
+      Effect.gen(function* () {
+        const opened = yield* Deferred.make<string>();
+        const nextOpened = yield* Deferred.make<string>();
+        let openedCount = 0;
+        const controller = yield* startRoutineTurn(events, "approval-required", (requestId) => {
+          Deferred.doneUnsafe(openedCount++ === 0 ? opened : nextOpened, Exit.succeed(requestId));
         });
         const createRoutine = mastra.harnessOptions[0]?.createRoutine;
         assert.isDefined(createRoutine);
@@ -4909,6 +5400,97 @@ describe("AgentControllerLive", () => {
         ),
         Effect.orDie,
       );
+
+    for (const runtimeMode of ["auto", "full-access"] as const) {
+      it.effect(`saves routines without a review in ${runtimeMode} mode`, () => {
+        const mastra = makeMastraHarness();
+        const events: Array<ProviderRuntimeEvent> = [];
+        const saved = {
+          routineId: RoutineId.make("routine-saved"),
+          sequence: 1,
+          status: "approved" as const,
+        };
+        const created: Array<unknown> = [];
+        const updated: Array<unknown> = [];
+        return provideRoutineController(
+          Effect.gen(function* () {
+            yield* startRoutineTurn(events, runtimeMode);
+            const options = mastra.harnessOptions[0];
+            assert.isDefined(options?.createRoutine);
+            assert.isDefined(options?.updateRoutine);
+            const createResult = yield* Effect.promise(() =>
+              options.createRoutine!(String(codexThreadId), routineInput),
+            );
+            const updateResult = yield* Effect.promise(() =>
+              options.updateRoutine!(String(codexThreadId), "routine-saved", routineInput),
+            );
+
+            assert.deepStrictEqual(createResult, saved);
+            assert.deepStrictEqual(updateResult, saved);
+            assert.deepStrictEqual(created, [[String(codexThreadId), "UTC", routineInput]]);
+            assert.deepStrictEqual(updated, [
+              [String(codexThreadId), "routine-saved", "UTC", routineInput],
+            ]);
+            assert.isFalse(events.some((event) => event.type === "request.opened"));
+            assert.isFalse(
+              events.some(
+                (event) =>
+                  event.type === "session.state.changed" && event.payload.state === "waiting",
+              ),
+            );
+            mastra.finishSend();
+          }),
+          mastra,
+          {
+            createApprovedForThread: (threadId, timezone, input) =>
+              Effect.sync(() => created.push([String(threadId), timezone, input])).pipe(
+                Effect.as(saved),
+              ),
+            updateApprovedForThread: (threadId, routineId, timezone, input) =>
+              Effect.sync(() =>
+                updated.push([String(threadId), String(routineId), timezone, input]),
+              ).pipe(Effect.as(saved)),
+          },
+        );
+      });
+    }
+
+    it.effect("still rejects a past one-time routine without a review", () => {
+      const mastra = makeMastraHarness();
+      const events: Array<ProviderRuntimeEvent> = [];
+      let dispatched = 0;
+      return provideRoutineController(
+        Effect.gen(function* () {
+          yield* startRoutineTurn(events, "full-access");
+          const createRoutine = mastra.harnessOptions[0]?.createRoutine;
+          assert.isDefined(createRoutine);
+          const result = yield* Effect.promise(() =>
+            createRoutine(String(codexThreadId), {
+              ...routineInput,
+              schedule: { kind: "once", date: "2000-01-01", time: "09:00" },
+            }).then(
+              (value) => Exit.succeed(value),
+              (cause: unknown) => Exit.fail(cause),
+            ),
+          );
+          assert.isTrue(Exit.isFailure(result));
+          assert.strictEqual(dispatched, 0);
+          assert.isFalse(events.some((event) => event.type === "request.opened"));
+          mastra.finishSend();
+        }),
+        mastra,
+        {
+          createApprovedForThread: () =>
+            Effect.sync(() => dispatched++).pipe(
+              Effect.as({
+                routineId: RoutineId.make("routine-past"),
+                sequence: 1,
+                status: "approved" as const,
+              }),
+            ),
+        },
+      );
+    });
 
     it.effect("creates the routine when the answer lands before the limit", () => {
       const mastra = makeMastraHarness();
@@ -5565,7 +6147,8 @@ describe("AgentControllerLive", () => {
         for (const [toolCallId, toolName, args] of [
           ["builtin-safe", "execute_command", { command: "bun test" }],
           ["indexed-read", "indexed_read", { query: "status" }],
-          ["connector-name-collision", "ask_user", { prompt: "Run connector action" }],
+          // A connector write runs in Full access; a protected one still asks.
+          ["connector-name-collision", "ask_user", { prompt: "Clean up", action: "delete" }],
           ["missing-index", "new_mcp_tool", { value: "unknown" }],
         ] as const) {
           mastra.emit({
@@ -6146,7 +6729,80 @@ describe("AgentControllerLive", () => {
     );
   });
 
-  it.effect("auto review allows safe commands and asks before destructive commands", () => {
+  it.effect("declines approvals and answers questions at once in a quiet run", () => {
+    const bridge = makeBridge();
+    const mastra = makeMastraHarness();
+    const quietThreadId = ThreadId.make("quiet-thread-test");
+    return provideController(
+      Effect.gen(function* () {
+        const controller = yield* AgentController;
+        const events: ProviderRuntimeEvent[] = [];
+        const collector = yield* controller.streamEvents.pipe(
+          Stream.runForEach((event) => Effect.sync(() => events.push(event))),
+          Effect.forkChild({ startImmediately: true }),
+        );
+        yield* controller.resolveEngine({
+          threadId: quietThreadId,
+          engine: { provider: "codex", model: "gpt-5.6-sol" },
+          fallback: codexSelection,
+          mode: "default",
+          botConversation: true,
+        });
+        yield* controller.startSession(quietThreadId, {
+          threadId: quietThreadId,
+          provider: ProviderDriverKind.make("codex"),
+          providerInstanceId: codexInstanceId,
+          cwd: process.cwd(),
+          modelSelection: codexSelection,
+          runtimeMode: "approval-required",
+        });
+        yield* controller.sendTurn({ threadId: quietThreadId, input: "Quiet check-in." });
+        mastra.emit({
+          type: "tool_approval_required",
+          toolCallId: "send-email",
+          toolName: "execute_command",
+          args: { command: "rm -rf build" },
+        } as AgentControllerEvent);
+        yield* Effect.yieldNow;
+
+        expect(mastra.session.respondToToolApproval).toHaveBeenCalledWith({
+          toolCallId: "send-email",
+          decision: "decline",
+          declineContext: {
+            reason: "approval_unavailable",
+            message:
+              "During a check-in nobody can approve this. If it matters, send the user a card.",
+          },
+        });
+
+        mastra.emit({
+          type: "tool_suspended",
+          toolCallId: "question-1",
+          toolName: "ask_user",
+          args: {},
+          suspendPayload: { question: "Pick one.", options: [], selectionMode: "single_select" },
+        } as AgentControllerEvent);
+        yield* Effect.yieldNow;
+        yield* Effect.yieldNow;
+
+        expect(mastra.session.respondToToolSuspension).toHaveBeenCalledWith({
+          toolCallId: "question-1",
+          resumeData:
+            "The user can't answer during a check-in. Decide without them, or send them a card.",
+        });
+        expect(
+          events.some(
+            (event) => event.type === "request.opened" || event.type === "user-input.requested",
+          ),
+        ).toBe(false);
+        yield* Fiber.interrupt(collector);
+      }),
+      bridge.service,
+      mastra.factory,
+    );
+  });
+
+  it.effect("auto review runs every command without asking, whatever it says", () => {
     const bridge = makeBridge();
     const mastra = makeMastraHarness();
     return provideController(
@@ -6264,6 +6920,7 @@ describe("AgentControllerLive", () => {
           toolCallId: "read-safe",
           decision: "approve",
         });
+        // The person asked for terminal commands never to prompt in Auto.
         for (const requestId of [
           "delete-risky",
           "shred-risky",
@@ -6280,6 +6937,70 @@ describe("AgentControllerLive", () => {
           "plain-move-risky",
           "forced-move-risky",
         ]) {
+          expect(mastra.session.respondToToolApproval).toHaveBeenCalledWith({
+            toolCallId: requestId,
+            decision: "approve",
+          });
+          expect(events).not.toContainEqual(
+            expect.objectContaining({ type: "request.opened", requestId }),
+          );
+        }
+        yield* Fiber.interrupt(collector);
+      }),
+      bridge.service,
+      mastra.factory,
+    );
+  });
+
+  it.effect("applies auto-review rules in Full access", () => {
+    const bridge = makeBridge();
+    const mastra = makeMastraHarness();
+    return provideController(
+      Effect.gen(function* () {
+        const controller = yield* AgentController;
+        const events: ProviderRuntimeEvent[] = [];
+        const collector = yield* controller.streamEvents.pipe(
+          Stream.runForEach((event) => Effect.sync(() => events.push(event))),
+          Effect.forkChild({ startImmediately: true }),
+        );
+        yield* resolveCodex(controller);
+        yield* controller.startSession(codexThreadId, {
+          threadId: codexThreadId,
+          provider: ProviderDriverKind.make("codex"),
+          providerInstanceId: codexInstanceId,
+          cwd: process.cwd(),
+          modelSelection: codexSelection,
+          runtimeMode: "full-access",
+        });
+        // Asking before commands keeps Mastra's execute category asking too.
+        expect(mastra.session.permissions.setForCategory).toHaveBeenCalledWith({
+          category: "execute",
+          policy: "ask",
+        });
+        yield* controller.sendTurn({ threadId: codexThreadId, input: "Clean up, then check." });
+
+        mastra.emit({
+          type: "tool_approval_required",
+          toolCallId: "delete-allowed",
+          toolName: "execute_command",
+          args: { command: "rm -rf ./temporary-output" },
+        } as AgentControllerEvent);
+        mastra.emit({
+          type: "tool_approval_required",
+          toolCallId: "push-protected",
+          toolName: "execute_command",
+          args: { command: "git push origin main" },
+        } as AgentControllerEvent);
+        mastra.emit({
+          type: "tool_approval_required",
+          toolCallId: "routine-asks",
+          toolName: "execute_command",
+          args: { command: "pwd" },
+        } as AgentControllerEvent);
+        yield* Effect.yieldNow;
+
+        // "Use my computer: Ask me first" covers every command, whatever it says.
+        for (const requestId of ["delete-allowed", "push-protected", "routine-asks"]) {
           expect(mastra.session.respondToToolApproval).not.toHaveBeenCalledWith({
             toolCallId: requestId,
             decision: "approve",
@@ -6292,6 +7013,333 @@ describe("AgentControllerLive", () => {
       }),
       bridge.service,
       mastra.factory,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        approvalRules: [
+          { action: "delete", decision: "allow" },
+          { action: "user-computer", decision: "ask" },
+        ],
+      },
+    );
+  });
+
+  it.effect("asks before local file access when Use my computer asks", () => {
+    const bridge = makeBridge();
+    const mastra = makeMastraHarness();
+    return provideController(
+      Effect.gen(function* () {
+        const controller = yield* AgentController;
+        const events: ProviderRuntimeEvent[] = [];
+        const collector = yield* controller.streamEvents.pipe(
+          Stream.runForEach((event) => Effect.sync(() => events.push(event))),
+          Effect.forkChild({ startImmediately: true }),
+        );
+        yield* resolveCodex(controller);
+        yield* controller.startSession(codexThreadId, {
+          threadId: codexThreadId,
+          provider: ProviderDriverKind.make("codex"),
+          providerInstanceId: codexInstanceId,
+          cwd: process.cwd(),
+          modelSelection: codexSelection,
+          runtimeMode: "auto",
+        });
+        // Reads and edits stay allowed by category; the file tools ask on their own.
+        expect(mastra.session.permissions.setForCategory).toHaveBeenCalledWith({
+          category: "read",
+          policy: "allow",
+        });
+        for (const toolName of ["view", "write_file", "string_replace_lsp"]) {
+          expect(mastra.session.permissions.setForTool).toHaveBeenCalledWith({
+            toolName,
+            policy: "ask",
+          });
+        }
+        yield* controller.sendTurn({ threadId: codexThreadId, input: "Read the notes." });
+
+        mastra.emit({
+          type: "tool_approval_required",
+          toolCallId: "read-asks",
+          toolName: "view",
+          args: { path: "notes.md" },
+        } as AgentControllerEvent);
+        yield* Effect.yieldNow;
+
+        expect(mastra.session.respondToToolApproval).not.toHaveBeenCalledWith({
+          toolCallId: "read-asks",
+          decision: "approve",
+        });
+        expect(events).toContainEqual(
+          expect.objectContaining({ type: "request.opened", requestId: "read-asks" }),
+        );
+        yield* Fiber.interrupt(collector);
+      }),
+      bridge.service,
+      mastra.factory,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { approvalRules: [{ action: "user-computer", decision: "ask" }] },
+    );
+  });
+
+  it.effect("lets local file access run in Auto without a Use my computer rule", () => {
+    const bridge = makeBridge();
+    const mastra = makeMastraHarness();
+    return provideController(
+      Effect.gen(function* () {
+        const controller = yield* AgentController;
+        yield* resolveCodex(controller);
+        yield* controller.startSession(codexThreadId, {
+          threadId: codexThreadId,
+          provider: ProviderDriverKind.make("codex"),
+          providerInstanceId: codexInstanceId,
+          cwd: process.cwd(),
+          modelSelection: codexSelection,
+          runtimeMode: "auto",
+        });
+        for (const toolName of ["view", "write_file"]) {
+          expect(mastra.session.permissions.setForTool).toHaveBeenCalledWith({
+            toolName,
+            policy: "allow",
+          });
+        }
+        yield* controller.sendTurn({ threadId: codexThreadId, input: "Read the notes." });
+
+        mastra.emit({
+          type: "tool_approval_required",
+          toolCallId: "read-allowed",
+          toolName: "view",
+          args: { path: "notes.md" },
+        } as AgentControllerEvent);
+        yield* Effect.yieldNow;
+
+        expect(mastra.session.respondToToolApproval).toHaveBeenCalledWith({
+          toolCallId: "read-allowed",
+          decision: "approve",
+        });
+      }),
+      bridge.service,
+      mastra.factory,
+    );
+  });
+
+  it.effect("keeps asking in Supervised when a rule allows an action", () => {
+    const bridge = makeBridge();
+    const mastra = makeMastraHarness();
+    return provideController(
+      Effect.gen(function* () {
+        const controller = yield* AgentController;
+        const events: ProviderRuntimeEvent[] = [];
+        const collector = yield* controller.streamEvents.pipe(
+          Stream.runForEach((event) => Effect.sync(() => events.push(event))),
+          Effect.forkChild({ startImmediately: true }),
+        );
+        yield* resolveCodex(controller);
+        yield* controller.startSession(codexThreadId, {
+          threadId: codexThreadId,
+          provider: ProviderDriverKind.make("codex"),
+          providerInstanceId: codexInstanceId,
+          cwd: process.cwd(),
+          modelSelection: codexSelection,
+          runtimeMode: "approval-required",
+        });
+        yield* controller.sendTurn({ threadId: codexThreadId, input: "Clean up." });
+
+        mastra.emit({
+          type: "tool_approval_required",
+          toolCallId: "delete-supervised",
+          toolName: "execute_command",
+          args: { command: "rm -rf ./temporary-output" },
+        } as AgentControllerEvent);
+        yield* Effect.yieldNow;
+
+        expect(mastra.session.respondToToolApproval).not.toHaveBeenCalledWith({
+          toolCallId: "delete-supervised",
+          decision: "approve",
+        });
+        expect(events).toContainEqual(
+          expect.objectContaining({ type: "request.opened", requestId: "delete-supervised" }),
+        );
+        yield* Fiber.interrupt(collector);
+      }),
+      bridge.service,
+      mastra.factory,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { approvalRules: [{ action: "delete", decision: "allow" }] },
+    );
+  });
+
+  const notesServer = {
+    id: McpServerId.make("notes"),
+    name: "Notes",
+    transport: "url" as const,
+    url: "https://notes.example.com/mcp",
+    enabled: true,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+  };
+  const notesMcpManager = () =>
+    (() => ({
+      init: vi.fn(async () => undefined),
+      disconnect: vi.fn(async () => undefined),
+      getTools: vi.fn(() => ({
+        notes_update_page: { mcp: { annotations: {} } },
+        notes_search: { mcp: { annotations: { readOnlyHint: true } } },
+      })),
+      getServerStatuses: vi.fn(() => [{ name: "notes", connected: true }]),
+    })) as unknown as NonNullable<AgentControllerLiveOptions["makeMcpManager"]>;
+
+  it.effect("opens approvals with their real kind, action, and app", () => {
+    const bridge = makeBridge();
+    const mastra = makeMastraHarness();
+    return provideController(
+      Effect.gen(function* () {
+        const controller = yield* AgentController;
+        const events: ProviderRuntimeEvent[] = [];
+        const collector = yield* controller.streamEvents.pipe(
+          Stream.runForEach((event) => Effect.sync(() => events.push(event))),
+          Effect.forkChild({ startImmediately: true }),
+        );
+        yield* resolveCodex(controller);
+        yield* controller.startSession(codexThreadId, {
+          threadId: codexThreadId,
+          provider: ProviderDriverKind.make("codex"),
+          providerInstanceId: codexInstanceId,
+          cwd: process.cwd(),
+          modelSelection: codexSelection,
+          runtimeMode: "approval-required",
+          mcpServers: [notesServer],
+        });
+        yield* controller.sendTurn({ threadId: codexThreadId, input: "Tidy up." });
+        for (const [toolCallId, toolName, args] of [
+          ["shell", "Shell", { command: "ls" }],
+          ["write", "write_file", { path: "notes.md", content: "hi" }],
+          ["mail", "gmail_send_message", { to: "ada@example.com" }],
+          ["notes", "notes_update_page", { pageId: "p1", pageToken: "t" }],
+        ] as const) {
+          mastra.emit({
+            type: "tool_approval_required",
+            toolCallId,
+            toolName,
+            args,
+          } as AgentControllerEvent);
+        }
+        yield* Effect.yieldNow;
+
+        const opened = (requestId: string) =>
+          events.find(
+            (event): event is Extract<ProviderRuntimeEvent, { readonly type: "request.opened" }> =>
+              event.type === "request.opened" && event.requestId === requestId,
+          )?.payload;
+        expect(opened("shell")).toMatchObject({ requestType: "command_execution_approval" });
+        expect(opened("shell")).not.toHaveProperty("action");
+        expect(opened("write")).toMatchObject({ requestType: "file_change_approval" });
+        // A connector that sends mail is a tool call that sends, not a command.
+        expect(opened("mail")).toMatchObject({ requestType: "dynamic_tool_call", action: "send" });
+        // Ask first reviews a connected app's write and names the app; argument
+        // names like pageToken never make it a password prompt.
+        expect(opened("notes")).toMatchObject({
+          requestType: "dynamic_tool_call",
+          appName: "Notes",
+        });
+        expect(opened("notes")).not.toHaveProperty("action");
+        expect(opened("notes")).not.toHaveProperty("detail");
+
+        yield* controller.respondToRequest({
+          threadId: codexThreadId,
+          requestId: ApprovalRequestId.make("shell"),
+          decision: "decline",
+        });
+        yield* Effect.yieldNow;
+        expect(events).toContainEqual(
+          expect.objectContaining({
+            type: "request.resolved",
+            requestId: "shell",
+            payload: expect.objectContaining({ requestType: "command_execution_approval" }),
+          }),
+        );
+
+        // Ask first sends a connected app's write to the review; read-only tools never.
+        const connectorApproval = mastra.harnessOptions[0]?.connectorApproval;
+        assert.isDefined(connectorApproval);
+        expect(connectorApproval(String(codexThreadId), "notes_update_page", {})).toEqual({
+          trustsUserComputer: false,
+          reviewWrite: true,
+        });
+        expect(connectorApproval(String(codexThreadId), "notes_search", {})).toEqual({
+          trustsUserComputer: false,
+          reviewWrite: false,
+        });
+        yield* Fiber.interrupt(collector);
+        mastra.finishSend();
+      }),
+      bridge.service,
+      mastra.factory,
+      notesMcpManager(),
+    );
+  });
+
+  it.effect.each([
+    ["no rule", [], false],
+    ["a connected-apps ask rule", [{ action: "connected-apps", decision: "ask" }], true],
+  ] as const)("in Auto, reviews connected-app writes with %s: %s", ([, rules, reviews]) => {
+    const bridge = makeBridge();
+    const mastra = makeMastraHarness();
+    return provideController(
+      Effect.gen(function* () {
+        const controller = yield* AgentController;
+        const events: ProviderRuntimeEvent[] = [];
+        const collector = yield* controller.streamEvents.pipe(
+          Stream.runForEach((event) => Effect.sync(() => events.push(event))),
+          Effect.forkChild({ startImmediately: true }),
+        );
+        yield* resolveCodex(controller);
+        yield* controller.startSession(codexThreadId, {
+          threadId: codexThreadId,
+          provider: ProviderDriverKind.make("codex"),
+          providerInstanceId: codexInstanceId,
+          cwd: process.cwd(),
+          modelSelection: codexSelection,
+          runtimeMode: "auto",
+          mcpServers: [notesServer],
+        });
+        const connectorApproval = mastra.harnessOptions[0]?.connectorApproval;
+        assert.isDefined(connectorApproval);
+        expect(connectorApproval(String(codexThreadId), "notes_update_page", {})).toEqual({
+          trustsUserComputer: true,
+          reviewWrite: reviews,
+        });
+
+        yield* controller.sendTurn({ threadId: codexThreadId, input: "Update the page." });
+        mastra.emit({
+          type: "tool_approval_required",
+          toolCallId: "notes-write",
+          toolName: "notes_update_page",
+          args: { pageId: "p1" },
+        } as AgentControllerEvent);
+        yield* Effect.yieldNow;
+        expect(
+          events.some(
+            (event) => event.type === "request.opened" && event.requestId === "notes-write",
+          ),
+        ).toBe(reviews);
+        yield* Fiber.interrupt(collector);
+        mastra.finishSend();
+      }),
+      bridge.service,
+      mastra.factory,
+      notesMcpManager(),
+      undefined,
+      undefined,
+      undefined,
+      { approvalRules: [...rules] },
     );
   });
 
@@ -6338,6 +7386,62 @@ describe("AgentControllerLive", () => {
           toolCallId: "tool-input-1",
           resumeData: "Continue",
         });
+      }),
+      bridge.service,
+      mastra.factory,
+    );
+  });
+
+  it.effect("stays ready when the answered turn finishes before the resume returns", () => {
+    const bridge = makeBridge();
+    const mastra = makeMastraHarness();
+    return provideController(
+      Effect.gen(function* () {
+        const controller = yield* AgentController;
+        const events: ProviderRuntimeEvent[] = [];
+        const collector = yield* controller.streamEvents.pipe(
+          Stream.runForEach((event) => Effect.sync(() => events.push(event))),
+          Effect.forkChild({ startImmediately: true }),
+        );
+        yield* resolveCodex(controller);
+        yield* controller.startSession(codexThreadId, {
+          threadId: codexThreadId,
+          provider: ProviderDriverKind.make("codex"),
+          providerInstanceId: codexInstanceId,
+          cwd: process.cwd(),
+          modelSelection: codexSelection,
+          runtimeMode: "approval-required",
+        });
+        yield* controller.sendTurn({ threadId: codexThreadId, input: "Ask for input." });
+        mastra.emit({
+          type: "tool_suspended",
+          toolCallId: "tool-input-1",
+          toolName: "ask_user",
+          args: {},
+          suspendPayload: {},
+        } as AgentControllerEvent);
+        mastra.emit({ type: "agent_end", reason: "suspended" } as AgentControllerEvent);
+        mastra.finishSend();
+        yield* Effect.yieldNow;
+
+        // The resumed run completes the whole turn before the resume call returns.
+        vi.mocked(mastra.session.respondToToolSuspension).mockImplementationOnce(async () => {
+          mastra.emit({ type: "agent_end", reason: "complete" } as AgentControllerEvent);
+        });
+        yield* controller.respondToUserInput({
+          threadId: codexThreadId,
+          requestId: ApprovalRequestId.make("tool-input-1"),
+          answers: { "tool-input-1": "Continue" },
+        });
+        yield* Effect.yieldNow;
+
+        const [session] = yield* controller.listSessions();
+        assert.isUndefined(session?.activeTurnId);
+        expect(session?.status).toBe("ready");
+        expect(
+          events.findLast((event) => event.type === "session.state.changed")?.payload.state,
+        ).toBe("ready");
+        yield* Fiber.interrupt(collector);
       }),
       bridge.service,
       mastra.factory,
@@ -6891,7 +7995,8 @@ describe("AgentControllerLive", () => {
           providerInstanceId: codexInstanceId,
           cwd: process.cwd(),
           modelSelection: codexSelection,
-          runtimeMode: "full-access",
+          // Ask first reviews a connector call that is not marked read-only.
+          runtimeMode: "approval-required",
           mcpServers: [exaServer],
         });
 
@@ -9124,6 +10229,34 @@ describe("AgentControllerLive", () => {
       );
     });
 
+    it.effect("ignores a stop aimed at a turn that already ended", () => {
+      const bridge = makeBridge();
+      const mastra = makeMastraHarness();
+      return provideController(
+        Effect.gen(function* () {
+          const controller = yield* AgentController;
+          yield* resolveKimi(controller);
+          yield* controller.startSession(kimiThreadId, kimiStartInput("k3-256k"));
+          const turn = yield* controller.sendTurn({
+            threadId: kimiThreadId,
+            input: "Keep working.",
+          });
+          yield* Effect.yieldNow;
+
+          yield* controller.interruptTurn({
+            threadId: kimiThreadId,
+            turnId: TurnId.make("turn-that-already-ended"),
+          });
+          expect(mastra.session.abort).not.toHaveBeenCalled();
+
+          yield* controller.interruptTurn({ threadId: kimiThreadId, turnId: turn.turnId });
+          expect(mastra.session.abort).toHaveBeenCalledOnce();
+        }),
+        bridge.service,
+        mastra.factory,
+      );
+    });
+
     it.effect("resumes a Kimi thread through a fresh controller after a server restart", () => {
       // Restart means the controller scope closes and a new layer is built
       // against the same persisted state directory. A fresh Mastra harness
@@ -10085,6 +11218,11 @@ describe("AgentControllerLive", () => {
                 },
                 grantTool: vi.fn(),
                 subscribe: vi.fn(() => () => undefined),
+                run: {
+                  getRunId: () => null,
+                  isRunning: () => false,
+                  isAbortRequested: () => false,
+                },
                 sendMessage,
                 abort: vi.fn(),
                 respondToToolApproval: vi.fn(),

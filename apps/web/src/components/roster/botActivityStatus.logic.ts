@@ -1,3 +1,4 @@
+import type { MessageKey } from "@akeru/client-runtime/i18n";
 import {
   derivePendingApprovals,
   derivePendingUserInputs,
@@ -10,21 +11,24 @@ import {
 } from "@akeru/contracts";
 
 export interface BotActivity {
-  /** Short present-tense update for what the bot is doing, without trailing dots. */
-  readonly label: string;
+  /**
+   * Short present-tense update for what the bot is doing, without trailing dots.
+   * A catalog key, so the view translates it; never a raw tool or command name.
+   */
+  readonly label: MessageKey;
 }
 
 // Keyed by the tool name the runtime reports. Names come from the Akeru tool
 // catalog, the routine and feedback contracts, and the memory tool.
-const TOOL_LABELS: Readonly<Record<string, string>> = {
+const TOOL_LABELS: Readonly<Record<string, MessageKey>> = {
   [AKERU_CREATE_ROUTINE_TOOL_NAME]: "Adding a routine",
   akeru_list_routines: "Checking routines",
   akeru_delete_routines: "Removing routines",
   [AKERU_PRODUCT_FEEDBACK_TOOL_NAME]: "Drafting feedback",
-  Shell: "Running a command",
-  ExternalShell: "Running a command",
-  AwaitShell: "Waiting on a command",
-  AwaitExternalShell: "Waiting on a command",
+  Shell: "Working on it",
+  ExternalShell: "Working on it",
+  AwaitShell: "Working on it",
+  AwaitExternalShell: "Working on it",
   Read: "Reading files",
   ExternalRead: "Reading files",
   Screenshot: "Taking a screenshot",
@@ -53,9 +57,9 @@ const TOOL_LABELS: Readonly<Record<string, string>> = {
   "Computer Use": "Using the computer",
 };
 
-const ITEM_TYPE_LABELS: Readonly<Record<string, string>> = {
-  command_execution: "Running a command",
-  file_change: "Editing files",
+const ITEM_TYPE_LABELS: Readonly<Record<string, MessageKey>> = {
+  command_execution: "Working on it",
+  file_change: "Updating files",
   web_search: "Searching the web",
   image_view: "Looking at an image",
   collab_agent_tool_call: "Starting a helper",
@@ -86,13 +90,13 @@ function toolName(activity: OrchestrationThreadActivity): string {
 // Task-list tools only update the bot's plan, so they never change the label.
 const TASK_LIST_TOOLS = new Set(["task_write", "task_update", "TodoWrite"]);
 
-function memoryLabel(activity: OrchestrationThreadActivity): string {
+function memoryLabel(activity: OrchestrationThreadActivity): MessageKey {
   const count = asRecord(payloadRecord(activity)?.data)?.memoryOperationCount;
   return typeof count === "number" && count > 0 ? "Saving to memory" : "Reading memory";
 }
 
 /** Maps a `tool.started` activity to the label shown while that tool runs. */
-export function botToolActivityLabel(activity: OrchestrationThreadActivity): string {
+export function botToolActivityLabel(activity: OrchestrationThreadActivity): MessageKey {
   const name = toolName(activity);
   if (name === "memory") return memoryLabel(activity);
   if (name.startsWith("preview_")) return "Using the browser";

@@ -316,8 +316,10 @@ export function usePrimarySettings<T = UnifiedSettings>(
 /**
  * Returns an updater that routes each key to the correct backing store.
  *
- * Server keys are optimistically patched in atom-backed server state, then
- * persisted via RPC. Client keys go through client persistence.
+ * Server keys are persisted via RPC, and the server's settings push updates
+ * the atom-backed state. Client keys go through client persistence. The
+ * returned promise resolves to whether the server keys saved (true when there
+ * were none), for callers that keep an optimistic draft.
  */
 function useUpdateSettingsTarget(environmentId: EnvironmentId | null) {
   const persistServerSettings = useAtomCommand(
@@ -325,16 +327,17 @@ function useUpdateSettingsTarget(environmentId: EnvironmentId | null) {
     "server settings update",
   );
   const updateSettings = useCallback(
-    (patch: UnifiedSettingsPatch) => {
+    (patch: UnifiedSettingsPatch): Promise<boolean> => {
       const { serverPatch, clientPatch } = splitPatch(patch);
 
+      let saved: Promise<boolean> = Promise.resolve(true);
       if (Object.keys(serverPatch).length > 0) {
-        if (environmentId) {
-          void persistServerSettings({
-            environmentId,
-            input: { patch: serverPatch },
-          });
-        }
+        saved = environmentId
+          ? persistServerSettings({
+              environmentId,
+              input: { patch: serverPatch },
+            }).then((result) => result._tag === "Success")
+          : Promise.resolve(false);
       }
       if (Object.keys(clientPatch).length > 0) {
         persistClientSettings({
@@ -342,6 +345,7 @@ function useUpdateSettingsTarget(environmentId: EnvironmentId | null) {
           ...clientPatch,
         });
       }
+      return saved;
     },
     [environmentId, persistServerSettings],
   );

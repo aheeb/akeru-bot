@@ -44,6 +44,14 @@ export interface Preferences {
   readonly threadListV2SettledShelfExpanded?: boolean;
   /** Undefined preserves the default collapsed Snoozed shelf. */
   readonly threadListV2SnoozedShelfExpanded?: boolean;
+  /** `environmentId:botId` keys of bots whose notifications are off on this device. */
+  readonly mutedBotKeys?: ReadonlyArray<string>;
+  /** `environmentId:botId` keys of the bots pinned above the Home chat list, in the order added. */
+  readonly favoriteBotKeys?: ReadonlyArray<string>;
+  /** Undefined keeps shake-to-send-feedback on. */
+  readonly feedbackShakeEnabled?: boolean;
+  /** `environmentId:projectId` of the project app feedback was last sent to. */
+  readonly feedbackProjectKey?: string;
 }
 
 export class MobilePreferencesLoadError extends Schema.TaggedErrorClass<MobilePreferencesLoadError>()(
@@ -99,6 +107,10 @@ function sanitizePreferences(parsed: Preferences): Preferences {
     projectGroupingMode?: SidebarProjectGroupingMode;
     threadListV2SettledShelfExpanded?: boolean;
     threadListV2SnoozedShelfExpanded?: boolean;
+    mutedBotKeys?: ReadonlyArray<string>;
+    favoriteBotKeys?: ReadonlyArray<string>;
+    feedbackShakeEnabled?: boolean;
+    feedbackProjectKey?: string;
   } = {};
 
   if (typeof parsed.language === "string") preferences.language = parsed.language;
@@ -148,6 +160,22 @@ function sanitizePreferences(parsed: Preferences): Preferences {
   }
   if (typeof parsed.threadListV2SnoozedShelfExpanded === "boolean") {
     preferences.threadListV2SnoozedShelfExpanded = parsed.threadListV2SnoozedShelfExpanded;
+  }
+  if (Array.isArray(parsed.mutedBotKeys)) {
+    preferences.mutedBotKeys = parsed.mutedBotKeys.filter(
+      (key): key is string => typeof key === "string",
+    );
+  }
+  if (Array.isArray(parsed.favoriteBotKeys)) {
+    preferences.favoriteBotKeys = parsed.favoriteBotKeys.filter(
+      (key): key is string => typeof key === "string",
+    );
+  }
+  if (typeof parsed.feedbackShakeEnabled === "boolean") {
+    preferences.feedbackShakeEnabled = parsed.feedbackShakeEnabled;
+  }
+  if (typeof parsed.feedbackProjectKey === "string") {
+    preferences.feedbackProjectKey = parsed.feedbackProjectKey;
   }
   return preferences;
 }

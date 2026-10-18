@@ -17,6 +17,7 @@ export function ComposerEditor({
   textStyle,
   contentInsetVertical = 0,
   singleLineCentered: _singleLineCentered,
+  onContentHeightChange,
   ...props
 }: ComposerEditorProps) {
   const inputRef = useRef<RNTextInput>(null);
@@ -44,6 +45,9 @@ export function ComposerEditor({
         {...props}
         selection={selection}
         onSelectionChange={(event) => props.onSelectionChange?.(event.nativeEvent.selection)}
+        onContentSizeChange={(event) =>
+          onContentHeightChange?.(event.nativeEvent.contentSize.height)
+        }
         multiline={props.multiline ?? true}
         placeholderTextColor={placeholderColor}
         style={[

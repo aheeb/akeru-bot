@@ -305,6 +305,7 @@ T3MarkdownOutsideTapCoordinatorForWindow(UIWindow *window)
   const auto attrString = _state->getData().attributedString;
   NSMutableAttributedString *convertedAttrString =
       [RCTNSAttributedStringFromAttributedString(attrString) mutableCopy];
+  T3MarkdownTextApplySyntheticItalics(convertedAttrString, attrString);
   T3MarkdownTextApplyParagraphStyles(
       convertedAttrString,
       _state->getData().paragraphStyleRanges);

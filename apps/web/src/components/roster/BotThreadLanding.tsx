@@ -18,9 +18,10 @@ import { cn } from "~/lib/utils";
 
 import { selectOpenBotInboxItems } from "../../botInbox";
 import { canManageChannels, connectedChannelBinding } from "../../channelAccess";
+import { useClientSettings } from "../../hooks/useSettings";
 import { useI18n } from "../../i18n";
 import { usePrimaryEnvironmentId } from "../../state/environments";
-import { useThreadActivities } from "../../state/entities";
+import { useThreadActivities, useThreadOlderTurns } from "../../state/entities";
 import { serverEnvironment } from "../../state/server";
 import { environmentSnapshotAtom } from "../../state/shell";
 import { useEnvironmentQuery } from "../../state/query";
@@ -37,6 +38,11 @@ import { MemoryApprovalPrompt } from "./MemoryApprovalPrompt";
 import { BotInboxAlertStack } from "./BotInboxAlertStack";
 import { BotAvatarView } from "./BotAvatarView";
 import { BotConversationScrollArea } from "./BotConversationScrollArea";
+import {
+  ChatHeaderPill,
+  FLOATING_CHAT_HEADER_ACTIONS_CLASS_NAME,
+  FLOATING_CHAT_HEADER_CLASS_NAME,
+} from "./ChatHeaderPill";
 import { useBotDetailsOpen } from "./detailsPanelOpen";
 import { DelegationCard } from "./DelegationCard";
 import {
@@ -74,7 +80,9 @@ import { useReplyPlaybackThread } from "~/lib/replyPlaybackThread";
 import { BotVoiceCallButton, useVoiceCall } from "../voice/VoiceCall";
 import { useBotPresence } from "./botPresence";
 import { useMessageArrivals } from "./messageArrival";
+import { useMessageFocusStore } from "./messageFocusStore";
 import { useRosterStore } from "./rosterStore";
+import { useBotModelSettingsEntry } from "./useBotModelSettingsEntry";
 import { useBotThreadRuntime } from "./useBotThreadRuntime";
 import { useLocalDay } from "./useLocalDay";
 import { useRosterPendingApproval } from "./useRosterPendingApproval";
@@ -85,12 +93,16 @@ import { activeThreadRuntimeWarning } from "./threadRuntimeWarning.logic";
 import {
   deriveRoutineReceipts,
   mergeRoutineRunHistory,
+  needsOlderRoutineRuns,
+  receiptsWithinLoadedHistory,
   routineReceiptLabelText,
   type RoutineReceipt,
 } from "./routineReceipts";
 import { resolveRoutedBot } from "./rosterRouteSelection";
 import { ThreadRuntimeWarningBanner } from "./ThreadRuntimeWarningBanner";
 import { ChatActionsMenu, useMarkChatVisited } from "../chat/ChatActionsMenu";
+import { botAccentColor } from "@akeru/client-runtime/bot-accent";
+import { chatAccentAttributes } from "./chatAccent";
 
 function RoutineReceiptRow({
   receipt,
@@ -133,7 +145,10 @@ function RoutineReceiptRow({
       <span className="min-w-0 flex-1 whitespace-normal break-words text-left leading-5">
         {receipt.text}
       </span>
-      <time className="shrink-0 text-[11px] text-muted-foreground/60" dateTime={receipt.createdAt}>
+      <time
+        className="shrink-0 text-xs leading-5 tabular-nums text-muted-foreground"
+        dateTime={receipt.createdAt}
+      >
         {formatDate(new Date(receipt.createdAt), { hour: "numeric", minute: "2-digit" })}
       </time>
       {opensRoutines ? (
@@ -173,6 +188,7 @@ export function BotThreadLanding({
   } = useBotEngineAvailability(bot?.engine ?? null);
   const runtime = useBotThreadRuntime(botId, stickyEngine);
   useMarkChatVisited(runtime.linkedThreadRef);
+  useBotModelSettingsEntry(botId, bot?.archivedAt === null);
   const newChat = useMemo(
     () => ({ canStart: runtime.canStartNewChat, start: runtime.startNewChat }),
     [runtime.canStartNewChat, runtime.startNewChat],
@@ -181,7 +197,6 @@ export function BotThreadLanding({
     environmentId,
     threadRef: runtime.linkedThreadRef,
     projectId: runtime.defaultProject?.id,
-    cwd: runtime.defaultProject?.workspaceRoot,
   });
   const engineNoticeId = useId();
   const failureContext = botEngineFailureContext(
@@ -263,9 +278,10 @@ export function BotThreadLanding({
   );
   const today = useLocalDay();
   const todayLabel = t("Today");
+  const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
   const entries = useMemo(
-    () => buildBotConversationEntries(messages, today, todayLabel, locale),
-    [messages, today, todayLabel, locale],
+    () => buildBotConversationEntries(messages, today, todayLabel, locale, timestampFormat),
+    [messages, today, todayLabel, locale, timestampFormat],
   );
   const routineRunHistory = useEnvironmentQuery(
     runtime.linkedThreadRef
@@ -375,17 +391,53 @@ export function BotThreadLanding({
       routineRunHistory.refresh();
     }
   }, [runtime.linkedThreadRef?.threadId, routineRunRevision, routineRunHistory.refresh]);
+  const olderTurns = useThreadOlderTurns(runtime.linkedThreadRef);
+  const hasOlderTurns = olderTurns.status !== "complete";
+  // A message opened from the bot's Library, taken once this chat's messages load.
+  const focusRequest = useMessageFocusStore((state) => state.request);
+  const settleMessageFocus = useMessageFocusStore((state) => state.settle);
+  const messageFocus =
+    focusRequest !== null &&
+    focusRequest.threadId === runtime.linkedThreadRef?.threadId &&
+    runtime.messages.length > 0
+      ? focusRequest
+      : null;
+  const onMessageFocusSettled = useCallback(() => {
+    if (messageFocus) settleMessageFocus(messageFocus);
+  }, [messageFocus, settleMessageFocus]);
+  const oldestMessageAt = messages[0]?.createdAt;
+  // Loading earlier messages widens the range receipts may fill, so fetch older
+  // routine runs until they reach back past the oldest loaded message.
+  const routineRunsMissLoadedHistory = needsOlderRoutineRuns(
+    currentHistory.runs,
+    nextRoutineCursor,
+    oldestMessageAt,
+  );
+  useEffect(() => {
+    if (!routineRunsMissLoadedHistory || nextRoutineCursor === null) return;
+    setRoutineHistory((previous) =>
+      previous.threadId === threadId && previous.requestedCursor !== nextRoutineCursor
+        ? { ...previous, requestedCursor: nextRoutineCursor }
+        : previous,
+    );
+  }, [nextRoutineCursor, routineRunsMissLoadedHistory, threadId]);
   const routineReceipts = useMemo(
     () =>
       runtime.linkedThreadRef
-        ? deriveRoutineReceipts(
-            runtime.linkedThreadRef.threadId,
-            [...(snapshot?.routines ?? []), ...(snapshot?.routineReceiptSources ?? [])],
-            mergeRoutineRunHistory(currentHistory.runs, snapshot?.routineRuns ?? []),
-            { t },
+        ? receiptsWithinLoadedHistory(
+            deriveRoutineReceipts(
+              runtime.linkedThreadRef.threadId,
+              [...(snapshot?.routines ?? []), ...(snapshot?.routineReceiptSources ?? [])],
+              mergeRoutineRunHistory(currentHistory.runs, snapshot?.routineRuns ?? []),
+              { t },
+            ),
+            oldestMessageAt,
+            hasOlderTurns,
           )
         : [],
     [
+      hasOlderTurns,
+      oldestMessageAt,
       runtime.linkedThreadRef,
       snapshot?.routines,
       snapshot?.routineReceiptSources,
@@ -512,17 +564,21 @@ export function BotThreadLanding({
       className="h-dvh min-h-0 overflow-hidden bg-background text-foreground"
       data-testid="bot-thread-landing"
     >
-      <div className="flex min-h-0 min-w-0 flex-1">
-        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <div
+        className="flex min-h-0 min-w-0 flex-1"
+        {...chatAccentAttributes(botAccentColor(bot.avatar))}
+      >
+        <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
           <WorkspacePageHeader
-            className="border-b border-border"
+            className={FLOATING_CHAT_HEADER_CLASS_NAME}
             detailsPanelOpen={detailsPanelOpen}
           >
-            <div className="flex min-w-0 items-center gap-2">
-              <BotAvatarView avatar={bot.avatar} name={bot.name} className="size-6" />
-              <span className="truncate text-sm font-medium">{bot.name}</span>
-            </div>
-            <div data-chat-header-actions className="ml-auto flex items-center">
+            <ChatHeaderPill
+              avatar={<BotAvatarView avatar={bot.avatar} name={bot.name} className="size-6" />}
+              name={bot.name}
+              label={t("{name} details", { name: bot.name })}
+            />
+            <div data-chat-header-actions className={FLOATING_CHAT_HEADER_ACTIONS_CLASS_NAME}>
               <BotVoiceCallButton
                 bot={bot}
                 disabled={runtime.sending || runtime.latestTurn?.state === "running"}
@@ -534,8 +590,14 @@ export function BotThreadLanding({
           </WorkspacePageHeader>
           <BotConversationScrollArea
             followKey={messages.findLast((message) => message.role === "user")?.id}
+            olderMessages={olderTurns}
+            focusMessageId={messageFocus?.messageId ?? null}
+            onMessageFocusSettled={onMessageFocusSettled}
+            underHeader
           >
-            {nextRoutineCursor ? (
+            {/* Receipts older than the loaded messages stay hidden until the start
+                of the chat is loaded, so older notes are offered only then. */}
+            {nextRoutineCursor && !hasOlderTurns ? (
               <button
                 type="button"
                 className="mx-auto my-3 block rounded-md px-3 py-1.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
@@ -589,6 +651,7 @@ export function BotThreadLanding({
                           {separator ? <ConversationSeparator label={separator} /> : null}
                           {message.role === "assistant" ? (
                             <AssistantMessageRow
+                              showAuthor={false}
                               message={message}
                               arrived={arrivedMessageIds.has(message.id)}
                               author={bot}
@@ -712,7 +775,6 @@ export function BotThreadLanding({
           />
           <BotPromptComposer
             mentionScope={mentionScope}
-            commandCatalog={engineCatalog}
             botName={bot.name}
             draftKey={bot.id}
             busy={working && pendingApproval === null}
@@ -730,6 +792,7 @@ export function BotThreadLanding({
               pendingApproval ? (
                 <BotApprovalPrompt
                   approval={pendingApproval}
+                  botName={bot?.name ?? null}
                   pendingCount={approvalState.pendingCount}
                   responding={approvalState.responding}
                   error={approvalState.responseError}

@@ -3102,3 +3102,16 @@ code {
     display: none;
   }
 }
+
+/* A bot's chat carries its accent (see components/roster/chatAccent.ts). */
+[data-chat-accent] .chat-user-bubble {
+  background-color: var(--chat-accent);
+  color: #fff;
+}
+[data-chat-accent] .chat-user-bubble .text-muted-foreground {
+  color: rgb(255 255 255 / 0.75);
+}
+[data-chat-accent] .chat-accent-fill {
+  background-color: var(--chat-accent);
+  color: #fff;
+}

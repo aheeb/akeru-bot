@@ -1,37 +1,27 @@
 import { useAtomValue } from "@effect/atom-react";
 import { MoreHorizontalIcon } from "@hugeicons/core-free-icons";
 import { scopedThreadKey } from "@akeru/client-runtime/environment";
-import {
-  resolveSnoozePresets,
-  type SnoozePresetId,
-} from "@akeru/client-runtime/state/thread-settled";
+import { threadReplyAt } from "@akeru/client-runtime/state/thread-unread";
 import type { ScopedThreadRef } from "@akeru/contracts";
 import {
-  AlarmClockIcon,
   ArchiveIcon,
-  CheckCheckIcon,
   CircleDotIcon,
   PencilIcon,
   PinIcon,
   PinOffIcon,
   RefreshCwIcon,
   SquarePenIcon,
-  SunIcon,
   Trash2Icon,
-  UndoIcon,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { registerChatPaletteActions, type ChatPaletteAction } from "../../chatActionsRegistry";
 import { type ChatActions, useChatActions } from "../../hooks/useChatActions";
-import { useNowMinute } from "../../hooks/useNowMinute";
 import { useI18n } from "../../i18n";
 import { resolveShortcutCommand } from "../../keybindings";
 import { isModelPickerOpen } from "../../modelPickerVisibility";
 import {
   readEnvironmentSupportsPinning,
-  readEnvironmentSupportsSettlement,
-  readEnvironmentSupportsSnooze,
   readEnvironmentSupportsTitleRegeneration,
   useThreadShell,
 } from "../../state/entities";
@@ -48,16 +38,7 @@ import {
   DialogTitle,
 } from "../ui/dialog";
 import { Input } from "../ui/input";
-import {
-  Menu,
-  MenuItem,
-  MenuPopup,
-  MenuSeparator,
-  MenuSub,
-  MenuSubPopup,
-  MenuSubTrigger,
-  MenuTrigger,
-} from "../ui/menu";
+import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { resolveChatMenuState, type ChatMenuState, watchChatVisits } from "./chatActions.logic";
 
@@ -75,7 +56,7 @@ export interface NewChatControl {
  */
 export function useMarkChatVisited(threadRef: ScopedThreadRef | null): void {
   const shell = useThreadShell(threadRef);
-  const completedAt = shell?.latestTurn?.completedAt ?? null;
+  const completedAt = shell ? threadReplyAt(shell) : null;
   const markThreadVisited = useUiStateStore((state) => state.markThreadVisited);
   const threadKey = threadRef ? scopedThreadKey(threadRef) : null;
   useEffect(() => {
@@ -90,32 +71,13 @@ export function useMarkChatVisited(threadRef: ScopedThreadRef | null): void {
   }, [completedAt, markThreadVisited, threadKey]);
 }
 
-function snoozePresetLabel(id: SnoozePresetId, t: ReturnType<typeof useI18n>["t"]) {
-  switch (id) {
-    case "hour":
-      return t("In 1 hour");
-    case "three-hours":
-      return t("In 3 hours");
-    case "evening":
-      return t("This evening");
-    case "tomorrow":
-      return t("Tomorrow");
-    case "next-week":
-      return t("Next week");
-  }
-}
-
-/**
- * The open chat's palette rows, in the order its header menu lists them. Snooze
- * presets are resolved against `now`; running one re-resolves it at run time.
- */
+/** The open chat's palette rows, in the order its header menu lists them. */
 export function buildChatPaletteActions({
   threadRef,
   state,
   newChat,
   actions,
   t,
-  now,
   openRename,
 }: {
   readonly threadRef: ScopedThreadRef | null;
@@ -123,7 +85,6 @@ export function buildChatPaletteActions({
   readonly newChat: NewChatControl | null;
   readonly actions: ChatActions;
   readonly t: ReturnType<typeof useI18n>["t"];
-  readonly now: Date;
   readonly openRename: () => void;
 }): ChatPaletteAction[] {
   const list: ChatPaletteAction[] = [];
@@ -184,57 +145,6 @@ export function buildChatPaletteActions({
       run: () => actions.markUnread(threadRef),
     });
   }
-  if (state.supports.settlement) {
-    if (state.isSettled) {
-      list.push({
-        id: "unsettle",
-        title: t("Un-settle chat"),
-        searchTerms: ["unsettle", "reopen"],
-        run: async () => {
-          await actions.unsettle(threadRef);
-        },
-      });
-    } else if (state.canSettle) {
-      list.push({
-        id: "settle",
-        title: t("Settle chat"),
-        searchTerms: ["settle", "done"],
-        shortcutCommand: "thread.settle",
-        run: async () => {
-          await actions.settle(threadRef);
-        },
-      });
-    }
-  }
-  if (state.supports.snooze) {
-    if (state.isSnoozed) {
-      list.push({
-        id: "unsnooze",
-        title: t("Wake chat"),
-        searchTerms: ["wake", "unsnooze"],
-        run: async () => {
-          await actions.unsnooze(threadRef);
-        },
-      });
-    } else if (state.canSnooze) {
-      for (const preset of resolveSnoozePresets(now)) {
-        const when = snoozePresetLabel(preset.id, t);
-        list.push({
-          id: `snooze:${preset.id}`,
-          title: t("Snooze chat: {when}", { when }),
-          description: preset.whenLabel,
-          searchTerms: ["snooze", "later", "remind", preset.label],
-          run: async () => {
-            // Re-resolve so a palette left open still snoozes relative to now.
-            const current = resolveSnoozePresets(new Date()).find(
-              (candidate) => candidate.id === preset.id,
-            );
-            if (current) await actions.snooze(threadRef, current.snoozedUntil);
-          },
-        });
-      }
-    }
-  }
   if (state.canArchive) {
     list.push({
       id: "archive",
@@ -258,9 +168,9 @@ export function buildChatPaletteActions({
 
 /**
  * The open chat's state and its menu in the chat header: rename, regenerate
- * the title, pin, mark unread, settle, snooze, archive, and delete. The same
- * actions are published to the command palette, and `chat.new` and
- * `thread.settle` shortcuts run here while the chat is open.
+ * the title, pin, mark unread, archive, and delete. The same actions are
+ * published to the command palette, and the `chat.new` shortcut runs here
+ * while the chat is open.
  */
 export function ChatActionsMenu({
   threadRef,
@@ -269,12 +179,9 @@ export function ChatActionsMenu({
   readonly threadRef: ScopedThreadRef | null;
   readonly newChat?: NewChatControl | null;
 }) {
-  const { t, formatDate } = useI18n();
+  const { t } = useI18n();
   const actions = useChatActions();
   const shell = useThreadShell(threadRef);
-  // Minute-quantized UTC, so the menu re-reads settle and snooze state once a minute.
-  const nowMinute = useNowMinute();
-  const now = `${nowMinute}:00.000Z`;
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const lastVisitedAt = useUiStateStore((state) =>
     threadRef ? state.threadLastVisitedAtById[scopedThreadKey(threadRef)] : undefined,
@@ -288,19 +195,14 @@ export function ChatActionsMenu({
         ? resolveChatMenuState({
             shell,
             lastVisitedAt,
-            now,
             supports: {
-              settlement: readEnvironmentSupportsSettlement(threadRef.environmentId),
-              snooze: readEnvironmentSupportsSnooze(threadRef.environmentId),
               pinning: readEnvironmentSupportsPinning(threadRef.environmentId),
               titleRegeneration: readEnvironmentSupportsTitleRegeneration(threadRef.environmentId),
             },
           })
         : null,
-    [lastVisitedAt, now, shell, threadRef],
+    [lastVisitedAt, shell, threadRef],
   );
-
-  const snoozeLabel = (id: SnoozePresetId) => snoozePresetLabel(id, t);
 
   const openRename = useCallback(() => {
     if (!shell) return;
@@ -316,7 +218,6 @@ export function ChatActionsMenu({
         newChat,
         actions,
         t,
-        now: new Date(),
         openRename,
       }),
     [actions, newChat, openRename, state, t, threadRef],
@@ -328,15 +229,8 @@ export function ChatActionsMenu({
     [paletteActions],
   );
 
-  const shortcutTargets = useRef({ newChat, settle: () => {} });
-  shortcutTargets.current = {
-    newChat,
-    settle: () => {
-      if (threadRef && state?.supports.settlement && state.canSettle && !state.isSettled) {
-        void actions.settle(threadRef);
-      }
-    },
-  };
+  const newChatTarget = useRef(newChat);
+  newChatTarget.current = newChat;
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.repeat) return;
@@ -351,19 +245,12 @@ export function ChatActionsMenu({
       const command = resolveShortcutCommand(event, keybindings, {
         context: { modelPickerOpen: isModelPickerOpen() },
       });
-      if (command === "chat.new") {
-        const control = shortcutTargets.current.newChat;
-        if (!control) return;
-        event.preventDefault();
-        event.stopPropagation();
-        if (control.canStart) void control.start();
-        return;
-      }
-      if (command === "thread.settle") {
-        event.preventDefault();
-        event.stopPropagation();
-        shortcutTargets.current.settle();
-      }
+      if (command !== "chat.new") return;
+      const control = newChatTarget.current;
+      if (!control) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (control.canStart) void control.start();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -371,15 +258,6 @@ export function ChatActionsMenu({
 
   // A bot with no chat yet has nothing to act on; its first message starts one.
   if (!threadRef || !shell || !state) return null;
-
-  const snoozePresets = resolveSnoozePresets(new Date());
-  const snoozedUntilLabel = state.snoozedUntil
-    ? formatDate(new Date(state.snoozedUntil), {
-        weekday: "short",
-        hour: "numeric",
-        minute: "2-digit",
-      })
-    : null;
 
   return (
     <>
@@ -398,21 +276,6 @@ export function ChatActionsMenu({
           </TooltipTrigger>
           <TooltipPopup side="bottom">{t("Pinned")}</TooltipPopup>
         </Tooltip>
-      ) : null}
-      {snoozedUntilLabel ? (
-        <span
-          data-testid="chat-state-snoozed"
-          className="me-1 rounded-md border border-border px-1.5 py-px text-xs text-muted-foreground"
-        >
-          {t("Snoozed until {time}", { time: snoozedUntilLabel })}
-        </span>
-      ) : state.isSettled ? (
-        <span
-          data-testid="chat-state-settled"
-          className="me-1 rounded-md border border-border px-1.5 py-px text-xs text-muted-foreground"
-        >
-          {t("Settled")}
-        </span>
       ) : null}
       <Menu>
         <Tooltip>
@@ -473,45 +336,6 @@ export function ChatActionsMenu({
             <CircleDotIcon />
             {t("Mark unread")}
           </MenuItem>
-          {state.supports.settlement ? (
-            state.isSettled ? (
-              <MenuItem onClick={() => void actions.unsettle(threadRef)}>
-                <UndoIcon />
-                {t("Un-settle chat")}
-              </MenuItem>
-            ) : (
-              <MenuItem disabled={!state.canSettle} onClick={() => void actions.settle(threadRef)}>
-                <CheckCheckIcon />
-                {t("Settle chat")}
-              </MenuItem>
-            )
-          ) : null}
-          {state.supports.snooze ? (
-            state.isSnoozed ? (
-              <MenuItem onClick={() => void actions.unsnooze(threadRef)}>
-                <SunIcon />
-                {t("Wake chat")}
-              </MenuItem>
-            ) : (
-              <MenuSub>
-                <MenuSubTrigger disabled={!state.canSnooze}>
-                  <AlarmClockIcon />
-                  {t("Snooze")}
-                </MenuSubTrigger>
-                <MenuSubPopup>
-                  {snoozePresets.map((preset) => (
-                    <MenuItem
-                      key={preset.id}
-                      onClick={() => void actions.snooze(threadRef, preset.snoozedUntil)}
-                    >
-                      <span className="flex-1">{snoozeLabel(preset.id)}</span>
-                      <span className="text-xs text-muted-foreground">{preset.whenLabel}</span>
-                    </MenuItem>
-                  ))}
-                </MenuSubPopup>
-              </MenuSub>
-            )
-          ) : null}
           <MenuSeparator />
           <MenuItem disabled={!state.canArchive} onClick={() => void actions.archive(threadRef)}>
             <ArchiveIcon />
